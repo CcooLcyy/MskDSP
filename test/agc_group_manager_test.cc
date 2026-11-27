@@ -194,8 +194,8 @@ void PublishDecimalPoint(FakeDataCenterState *state, uint32_t connId, const char
   ASSERT_TRUE(state->Publish(req).ok());
 }
 
-void PublishDirectionPoint(FakeDataCenterState *state, uint32_t connId, const char *tag, bool value,
-                           DataCenterProto::Quality quality = DataCenterProto::QUALITY_GOOD) {
+void PublishBoolPoint(FakeDataCenterState *state, uint32_t connId, const char *tag, bool value,
+                      DataCenterProto::Quality quality = DataCenterProto::QUALITY_GOOD) {
   DataCenterProto::PublishRequest req;
   req.set_conn_id(connId);
   req.set_tag(tag);
@@ -2000,7 +2000,7 @@ TEST(AgcGroupManagerTest, ExternalIncreaseBlockKeepsLatestAcceptedTotalInBothMod
     ASSERT_TRUE(manager.StopGroup(kGroup).ok());
     const auto connId = info.conn_id();
     PublishDoublePoint(&state, connId, "INV1_P_MEAS", 30);
-    PublishDirectionPoint(&state, connId, "ZZ_BLOCK_UP", true);
+    PublishBoolPoint(&state, connId, "ZZ_BLOCK_UP", true);
     PublishDoublePoint(&state, connId, "P_CMD", 80);
     ASSERT_TRUE(manager.StartGroup(kGroup).ok());
     ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 30));
@@ -2012,7 +2012,7 @@ TEST(AgcGroupManagerTest, ExternalIncreaseBlockKeepsLatestAcceptedTotalInBothMod
     ASSERT_TRUE(PointValueToDoubleForTest(initialWrites.front().value(), &firstSetpoint));
     EXPECT_DOUBLE_EQ(firstSetpoint, 30.0);
 
-    PublishDirectionPoint(&state, connId, "ZZ_BLOCK_UP", false, DataCenterProto::QUALITY_BAD);
+    PublishBoolPoint(&state, connId, "ZZ_BLOCK_UP", false, DataCenterProto::QUALITY_BAD);
     const auto secondMemberWrites = state.GetPublishCount(connId, "INV2_P_SET");
     const auto response = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 150);
     ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
@@ -2025,7 +2025,7 @@ TEST(AgcGroupManagerTest, ExternalIncreaseBlockKeepsLatestAcceptedTotalInBothMod
     EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
 
     const auto firstMemberWrites = state.GetPublishCount(connId, "INV1_P_SET");
-    PublishDirectionPoint(&state, connId, "ZZ_BLOCK_UP", false);
+    PublishBoolPoint(&state, connId, "ZZ_BLOCK_UP", false);
     ASSERT_TRUE(state.WaitForPublishCount(connId, "INV1_P_SET", firstMemberWrites + 1, std::chrono::seconds(8)));
     ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 75));
     EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 75));
@@ -2050,7 +2050,7 @@ TEST(AgcGroupManagerTest, ExternalDirectionBlockReleaseDoesNotApplyDeltaAgain) {
   ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
   const auto connId = info.conn_id();
   ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1u));
-  PublishDirectionPoint(&state, connId, "BLOCK_UP", true);
+  PublishBoolPoint(&state, connId, "BLOCK_UP", true);
   PublishDoublePoint(&state, connId, "INV1_P_MEAS", 20);
   PublishDoublePoint(&state, connId, "INV2_P_MEAS", 20);
   ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 40));
@@ -2062,7 +2062,7 @@ TEST(AgcGroupManagerTest, ExternalDirectionBlockReleaseDoesNotApplyDeltaAgain) {
   PublishDoublePoint(&state, connId, "INV2_P_MEAS", 21);
   ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 41));
   EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 20));
-  PublishDirectionPoint(&state, connId, "BLOCK_UP", false);
+  PublishBoolPoint(&state, connId, "BLOCK_UP", false);
   ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 25));
   EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 25));
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
@@ -2098,6 +2098,109 @@ TEST(AgcGroupManagerTest, CommunicationChangesRedistributeAndRestoreWithoutNewCo
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 50));
   EXPECT_TRUE(state.WaitForPublishCount(info.conn_id(), "INV1_P_SET", offlineCount + 1, std::chrono::seconds(5)));
   ASSERT_TRUE(manager.StopGroup("g-health-redistribute").ok());
+}
+
+// 验证：两种模式都暂停检修成员的设点下发，并在解除后沿用最新总目标重新分配。
+TEST(AgcGroupManagerTest, MaintenanceSuspendsWritesAndRestoresLatestTargetInBothModes) {
+  for (const auto mode : {AGVC::kEventTriggered<AGCProto::ControlMode>, AGVC::kPeriodicAllocation<AGCProto::ControlMode>}) {
+    SCOPED_TRACE(mode);
+    constexpr auto kGroup = "g-maintenance-redistribute";
+    constexpr auto kMaintenance = "INV1_MAINTENANCE";
+    constexpr auto kPublishTimeout = std::chrono::seconds(8);
+    FakeDataCenterState state;
+    GroupManager manager("AGC");
+    manager.setDataCenterStub(MakeStub(&state));
+    auto request = MakeGroupReq(kGroup);
+    auto *config = request.mutable_config();
+    config->set_control_mode(mode);
+    if (mode == AGVC::kPeriodicAllocation<AGCProto::ControlMode>) {
+      config->set_calculation_execution_period_seconds(1);
+      config->set_command_control_period_seconds(4);
+    }
+    for (auto &member : *config->mutable_members()) {
+      member.set_capacity_kw(100);
+      member.set_weight(1);
+    }
+    config->mutable_members(0)->mutable_maintenance_status()->set_tag(kMaintenance);
+    AGCProto::GroupInfo info;
+    ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+    ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+    const auto connId = info.conn_id();
+    PublishDoublePoint(&state, connId, "INV1_P_MEAS", 0);
+    PublishDoublePoint(&state, connId, "INV2_P_MEAS", 0);
+    PublishBoolPoint(&state, connId, kMaintenance, false);
+    PublishDoublePoint(&state, connId, "P_CMD", 80);
+    ASSERT_TRUE(manager.StartGroup(kGroup).ok());
+    ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1u));
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 40));
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 40));
+
+    const auto firstMemberWrites = state.GetPublishCount(connId, "INV1_P_SET");
+    auto secondMemberWrites = state.GetPublishCount(connId, "INV2_P_SET");
+    PublishBoolPoint(&state, connId, kMaintenance, true);
+    ASSERT_TRUE(state.WaitForPublishCount(connId, "INV2_P_SET", secondMemberWrites + 1, kPublishTimeout));
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 80));
+    EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), firstMemberWrites);
+
+    for (const double target : {90.0, 60.0}) {
+      SCOPED_TRACE(target);
+      secondMemberWrites = state.GetPublishCount(connId, "INV2_P_SET");
+      ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", target).status(),
+                DataCenterProto::COMMAND_ACCEPTED);
+      ASSERT_TRUE(state.WaitForPublishCount(connId, "INV2_P_SET", secondMemberWrites + 1, kPublishTimeout));
+      ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", target));
+      EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), firstMemberWrites);
+    }
+
+    PublishBoolPoint(&state, connId, kMaintenance, false);
+    ASSERT_TRUE(state.WaitForPublishCount(connId, "INV1_P_SET", firstMemberWrites + 1, kPublishTimeout));
+    EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 30));
+    EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 30));
+    ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  }
+}
+
+// 验证：检修状态缺失、非 BOOL 或坏质量时暂停设点，成员有效量测仍计入总功率和固定出力。
+TEST(AgcGroupManagerTest, InvalidMaintenanceInputWithholdsWritesButKeepsMeasuredPower) {
+  constexpr auto kGroup = "g-maintenance-invalid";
+  constexpr auto kMaintenance = "INV1_MAINTENANCE";
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  auto request = MakeGroupReq(kGroup);
+  auto *config = request.mutable_config();
+  for (auto &member : *config->mutable_members()) {
+    member.set_capacity_kw(100);
+    member.set_weight(1);
+  }
+  config->mutable_members(0)->mutable_maintenance_status()->set_tag(kMaintenance);
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1u));
+  PublishDoublePoint(&state, connId, "INV1_P_MEAS", 20);
+  PublishDoublePoint(&state, connId, "INV2_P_MEAS", 10);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 30));
+
+  PublishDoublePoint(&state, connId, "P_CMD", 80);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 60));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 0u);
+
+  PublishDoublePoint(&state, connId, kMaintenance, 0);
+  PublishDoublePoint(&state, connId, "P_CMD", 90);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 70));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 0u);
+
+  PublishBoolPoint(&state, connId, kMaintenance, false);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 45));
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 45));
+  const auto firstMemberWrites = state.GetPublishCount(connId, "INV1_P_SET");
+
+  PublishBoolPoint(&state, connId, kMaintenance, false, DataCenterProto::QUALITY_BAD);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 70));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), firstMemberWrites);
+  EXPECT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 30));
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
 }
 
 // 验证：周期分配排除通信正常但量测过期的成员，同值新采样后沿用总目标恢复分配。

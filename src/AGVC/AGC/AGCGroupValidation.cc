@@ -144,31 +144,31 @@ grpc::Status ValidateGroupConfig(const AGCProto::GroupConfig& config) {
     }
   }
 
-  std::unordered_set<std::string> directionOccupiedTags{config.p_cmd().signal().tag()};
+  std::unordered_set<std::string> controlInputOccupiedTags{config.p_cmd().signal().tag()};
   const auto addActiveBaseTag = [&](const AGCProto::ValueSpec &value) {
     if (value.mode() == AGCProto::VALUE_MODE_DELTA && value.delta_base() == AGCProto::DELTA_BASE_BASE_TAG) {
-      directionOccupiedTags.emplace(value.base_tag());
+      controlInputOccupiedTags.emplace(value.base_tag());
     }
   };
   addActiveBaseTag(config.p_cmd());
   for (const auto &member : config.members()) {
-    directionOccupiedTags.emplace(member.p_meas().tag());
-    directionOccupiedTags.emplace(member.p_set().signal().tag());
+    controlInputOccupiedTags.emplace(member.p_meas().tag());
+    controlInputOccupiedTags.emplace(member.p_set().signal().tag());
     addActiveBaseTag(member.p_set());
-    if (member.has_communication_state()) directionOccupiedTags.emplace(member.communication_state().tag());
+    if (member.has_communication_state()) controlInputOccupiedTags.emplace(member.communication_state().tag());
   }
   if (config.has_outputs()) {
-    directionOccupiedTags.emplace(config.outputs().p_total_meas().tag());
-    directionOccupiedTags.emplace(config.outputs().p_total_target().tag());
-    directionOccupiedTags.emplace(config.outputs().p_total_error().tag());
+    controlInputOccupiedTags.emplace(config.outputs().p_total_meas().tag());
+    controlInputOccupiedTags.emplace(config.outputs().p_total_target().tag());
+    controlInputOccupiedTags.emplace(config.outputs().p_total_error().tag());
   }
-  const auto validateDirectionInput = [&](const AGCProto::MemberConfig &member, const AGCProto::SignalSpec &input,
-                                         std::string_view name) -> grpc::Status {
+  const auto validateMemberBoolInput = [&](const AGCProto::MemberConfig &member, const AGCProto::SignalSpec &input,
+                                           std::string_view name) -> grpc::Status {
     const auto field = std::format("成员 {} {}遥信", member.member_name(), name);
     if (!member.controllable()) return makeInvalid(std::format("{}仅可用于可控成员", field));
     if (input.tag().empty()) return makeInvalid(std::format("{}标签不能为空", field));
     if (auto result = validateNoReservedDefaultTag(input.tag(), field); !result.ok()) return result;
-    if (!directionOccupiedTags.emplace(input.tag()).second) {
+    if (!controlInputOccupiedTags.emplace(input.tag()).second) {
       return makeInvalid(std::format("{}标签与控制组内其他点冲突: {}", field, input.tag()));
     }
     const auto scale = numeric::Scale(input);
@@ -180,11 +180,15 @@ grpc::Status ValidateGroupConfig(const AGCProto::GroupConfig& config) {
   };
   for (const auto &member : config.members()) {
     if (member.has_increase_block_input()) {
-      const auto result = validateDirectionInput(member, member.increase_block_input(), "禁止增出力");
+      const auto result = validateMemberBoolInput(member, member.increase_block_input(), "禁止增出力");
       if (!result.ok()) return result;
     }
     if (member.has_decrease_block_input()) {
-      const auto result = validateDirectionInput(member, member.decrease_block_input(), "禁止减出力");
+      const auto result = validateMemberBoolInput(member, member.decrease_block_input(), "禁止减出力");
+      if (!result.ok()) return result;
+    }
+    if (member.has_maintenance_status()) {
+      const auto result = validateMemberBoolInput(member, member.maintenance_status(), "检修状态");
       if (!result.ok()) return result;
     }
   }

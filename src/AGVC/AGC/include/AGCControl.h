@@ -35,7 +35,9 @@ struct ControlInput {
   // 空向量沿用未配置参与条件的旧组口径；非空时仅 true 的可控成员参与分配。
   // 缺少索引按不可用处理，不能把掉线成员的最后量测当作被动出力。
   std::vector<bool> memberAvailable;
-  // 仅配置量测有效期时，仍按原口径汇总不可控成员的出力。
+  // 检修限制独立于通信和量测资格，不移除仍然有效的有功量测。
+  std::vector<bool> memberMaintenanceBlocked;
+  // 未配置通信状态时，仍按原口径汇总不可控成员的出力。
   bool includePassiveMembersWithAvailability{false};
   // 成员外部方向闭锁：最近成功下发绝对值优先，首次使用有效量测。
   std::vector<MemberDirectionConstraint> memberDirectionConstraints;

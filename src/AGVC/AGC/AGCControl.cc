@@ -13,22 +13,36 @@ namespace {
 
 using Error = numeric::DecimalError;
 
+bool memberAvailable(const ControlInput &input, size_t index) {
+  return input.memberAvailable.empty() ||
+         (index < input.memberAvailable.size() && input.memberAvailable[index]);
+}
+
+bool memberMaintenanceBlocked(const ControlInput &input, size_t index) {
+  return index < input.memberMaintenanceBlocked.size() && input.memberMaintenanceBlocked[index];
+}
+
 bool memberParticipates(const AGCProto::GroupConfig &config,
                         const ControlInput &input, size_t index) {
   return config.members(static_cast<int>(index)).controllable() &&
-         (input.memberAvailable.empty() ||
-          (index < input.memberAvailable.size() && input.memberAvailable[index]));
+         memberAvailable(input, index) && !memberMaintenanceBlocked(input, index);
 }
 
 bool includePassiveMembers(const ControlInput &input) {
   return input.memberAvailable.empty() || input.includePassiveMembersWithAvailability;
 }
 
+bool hasValidMemberMeasurement(const ControlInput &input, size_t index) {
+  return index < input.memberMeasurementGood.size() && input.memberMeasurementGood[index] &&
+         index < input.hasMemberMeasRaw.size() && input.hasMemberMeasRaw[index] &&
+         index < input.memberMeasRaw.size();
+}
+
 bool memberContributesMeasurement(const AGCProto::GroupConfig &config,
                                   const ControlInput &input, size_t index) {
-  return config.members(static_cast<int>(index)).controllable()
-             ? memberParticipates(config, input, index)
-             : includePassiveMembers(input);
+  if (!config.members(static_cast<int>(index)).controllable()) return includePassiveMembers(input);
+  return memberAvailable(input, index) &&
+         (!memberMaintenanceBlocked(input, index) || hasValidMemberMeasurement(input, index));
 }
 
 std::expected<Decimal, Error> toPhysicalAbs(
@@ -253,8 +267,11 @@ DefaultPointOutput ComputeDefaultPointOutput(
     const AGCProto::GroupConfig &config, const ControlInput &input) {
   DefaultPointOutput out;
   const auto memberCount = static_cast<size_t>(config.members_size());
+  const bool hasParticipationInputs = !input.memberAvailable.empty() || !input.memberMaintenanceBlocked.empty();
   for (size_t index = 0; index < memberCount; ++index) {
     const auto &member = config.members(static_cast<int>(index));
+    const bool maintenanceFixed = member.controllable() && memberMaintenanceBlocked(input, index) &&
+                                  memberAvailable(input, index);
     if (member.controllable()) {
       auto minimum = numeric::Minimum(member);
       auto maximum = effectiveMemberMaxKw(member);
@@ -276,7 +293,7 @@ DefaultPointOutput ComputeDefaultPointOutput(
       }
       out.theoreticalLowerKw = *lower;
       out.theoreticalUpperKw = *upper;
-      if (!input.memberAvailable.empty() && memberParticipates(config, input, index)) {
+      if (hasParticipationInputs && memberParticipates(config, input, index)) {
         auto dynamicLower = out.dynamicLowerKw.Add(*minimum);
         auto dynamicUpper = out.dynamicUpperKw.Add(*maximum);
         if (dynamicLower.has_value() && dynamicUpper.has_value()) {
@@ -286,14 +303,13 @@ DefaultPointOutput ComputeDefaultPointOutput(
           out.dynamicQuality = DataCenterProto::QUALITY_BAD;
         }
       }
-      continue;
-    }
-
-    if (!includePassiveMembers(input)) {
+      if (!maintenanceFixed) continue;
+    } else if (!includePassiveMembers(input)) {
       continue;
     }
     ++out.uncontrollableMemberCount;
-    if (index < input.memberMeasRaw.size() &&
+    if ((!maintenanceFixed || hasValidMemberMeasurement(input, index)) &&
+        index < input.memberMeasRaw.size() &&
         index < input.hasMemberMeasRaw.size() &&
         input.hasMemberMeasRaw[index]) {
       auto measured = toPhysicalAbs(member.p_meas(),
@@ -312,8 +328,8 @@ DefaultPointOutput ComputeDefaultPointOutput(
   }
 
   // 旧组叠加固定可控容量；配置参与条件的组逐成员汇总当前可用容量。
-  auto lower = out.dynamicLowerKw.Add(input.memberAvailable.empty() ? out.theoreticalLowerKw : Decimal{});
-  auto upper = out.dynamicUpperKw.Add(input.memberAvailable.empty() ? out.theoreticalUpperKw : Decimal{});
+  auto lower = out.dynamicLowerKw.Add(hasParticipationInputs ? Decimal{} : out.theoreticalLowerKw);
+  auto upper = out.dynamicUpperKw.Add(hasParticipationInputs ? Decimal{} : out.theoreticalUpperKw);
   if (lower.has_value() && upper.has_value()) {
     out.dynamicLowerKw = *lower;
     out.dynamicUpperKw = *upper;
@@ -440,7 +456,8 @@ std::optional<ControlOutput> ComputeControlOutput(
   }
 
   for (size_t index = 0; index < memberCount; ++index) {
-    if (!includePassiveMembers(input) || config.members(static_cast<int>(index)).controllable()) {
+    if (!memberContributesMeasurement(config, input, index)) continue;
+    if (config.members(static_cast<int>(index)).controllable() && !memberMaintenanceBlocked(input, index)) {
       continue;
     }
     auto next = out.passiveKw.Add(measuredKw[index]);
@@ -536,10 +553,7 @@ std::optional<ControlOutput> ComputeControlOutput(
     if (!out.periodicReductionBaselineKw && !controllableIndexes.empty()) {
       bool hasValidMeasurements = true;
       for (size_t index = 0; index < memberCount; ++index) {
-        if (memberContributesMeasurement(config, input, index) &&
-            (index >= input.memberMeasurementGood.size() || !input.memberMeasurementGood[index] ||
-             index >= input.hasMemberMeasRaw.size() || !input.hasMemberMeasRaw[index] ||
-             index >= input.memberMeasRaw.size())) {
+        if (memberContributesMeasurement(config, input, index) && !hasValidMemberMeasurement(input, index)) {
           hasValidMeasurements = false;
           break;
         }
@@ -559,7 +573,7 @@ std::optional<ControlOutput> ComputeControlOutput(
                         ? allocateFromMeasurements(out.targetControllableKw, strategy, allocationMembers,
                                                    controllableIndexes, *baseline)
                         : strategy.AllocateDecimal(out.targetControllableKw, allocationMembers);
-  if (!input.memberAvailable.empty()) {
+  if (!input.memberAvailable.empty() || !input.memberMaintenanceBlocked.empty()) {
     LOG_DEBUG("AGC 按成员参与条件分配: group_name={}, 参与成员数={}, 配置成员数={}, 可控目标_kw={}",
               config.group_name(), controllableIndexes.size(), memberCount,
               out.targetControllableKw.ToFixedString());

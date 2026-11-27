@@ -644,24 +644,24 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
         }
 
         if (!periodicAllocation) {
-          std::chrono::steady_clock::time_point nextDirectionSnapshotRetry;
+          std::chrono::steady_clock::time_point nextMemberControlSnapshotRetry;
           while (true) {
             const bool signaled = trigger->signal.try_acquire_for(std::chrono::milliseconds(250));
             if (st.stop_requested()) {
               break;
             }
             checkMemberAvailabilityTimeouts(groupName);
-            const bool retryScheduled = nextDirectionSnapshotRetry.time_since_epoch().count() != 0;
-            if (retryScheduled && std::chrono::steady_clock::now() < nextDirectionSnapshotRetry) continue;
+            const bool retryScheduled = nextMemberControlSnapshotRetry.time_since_epoch().count() != 0;
+            if (retryScheduled && std::chrono::steady_clock::now() < nextMemberControlSnapshotRetry) continue;
             if (!retryScheduled && !signaled && !trigger->pending.load()) continue;
             if (!trigger->pending.exchange(false) && !retryScheduled) {
               continue;
             }
-            bool retryDirectionSnapshot = false;
-            controlTick(groupName, &retryDirectionSnapshot);
-            nextDirectionSnapshotRetry = retryDirectionSnapshot
-                                             ? std::chrono::steady_clock::now() + std::chrono::seconds(1)
-                                             : std::chrono::steady_clock::time_point{};
+            bool retryMemberControlSnapshot = false;
+            controlTick(groupName, &retryMemberControlSnapshot);
+            nextMemberControlSnapshotRetry = retryMemberControlSnapshot
+                                                 ? std::chrono::steady_clock::now() + std::chrono::seconds(1)
+                                                 : std::chrono::steady_clock::time_point{};
           }
           return;
         }
@@ -727,12 +727,13 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
                 std::ranges::any_of(measurement->second, [&](size_t index) {
                   const auto &member = it->second.config.members(static_cast<int>(index));
                   return member.measurement_validity_ms() != 0 || member.has_increase_block_input() ||
-                         member.has_decrease_block_input();
+                         member.has_decrease_block_input() || member.has_maintenance_status();
                 });
             const bool affectsControlTarget =
                 (!it->second.cmdTag.empty() && update.dst_tag() == it->second.cmdTag) ||
                 it->second.baseTags.contains(update.dst_tag()) ||
                 it->second.memberIndexesByCommunicationTag.contains(update.dst_tag()) ||
+                it->second.maintenanceInputByTag.contains(update.dst_tag()) ||
                 it->second.directionInputByTag.contains(update.dst_tag()) ||
                 affectsMemberControl;
             if (affectsControlTarget) {
@@ -1092,7 +1093,7 @@ grpc::Status GroupManager::ExecuteCommand(
   bool periodicAllocation = false;
   ControlInput input;
   uint64_t controlRevision = 0;
-  if (!primeMemberDirectionInputs(groupName)) {
+  if (!primeMemberControlInputs(groupName)) {
     response->set_status(DataCenterProto::COMMAND_REJECTED);
     response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
     response->set_reason("AGC 成员方向闭锁快照暂不可用");
@@ -1150,6 +1151,7 @@ grpc::Status GroupManager::ExecuteCommand(
     input.memberAvailable = it->second.memberAvailable;
     input.includePassiveMembersWithAvailability = it->second.memberIndexesByCommunicationTag.empty();
     copyMemberMeasurementsLocked(it->second, &input);
+    copyMemberMaintenanceInputsLocked(it->second, &input);
     if (periodicAllocation && it->second.hasCmdRaw && sameValue(it->second.cmdRaw, raw)) {
       input.periodicReductionBaselineKw = it->second.periodicReductionBaselineKw;
     }
@@ -1183,17 +1185,26 @@ grpc::Status GroupManager::ExecuteCommand(
   response->set_accepted_value(numeric::ToLegacyDouble(output.actualTargetKw));
 
   auto rejectedUnallocated = output.unallocatedKw;
-  if (std::ranges::any_of(input.memberDirectionConstraints, [](const auto &constraint) {
+  const bool maintenanceLimited = std::ranges::any_of(
+      input.memberMaintenanceBlocked, [](bool blocked) { return blocked; });
+  const bool directionLimited = std::ranges::any_of(
+      input.memberDirectionConstraints, [](const auto &constraint) {
         return constraint.increaseBlocked || constraint.decreaseBlocked;
-      })) {
-    // 外部成员闭锁只影响当前可下发值，不改变命令原有的越限判定。
+      });
+  if (maintenanceLimited || directionLimited) {
+    // 检修和外部闭锁可以暂时限制下发，越限校验保留原有通信、量测和静态约束。
     auto unrestrictedInput = input;
     unrestrictedInput.memberDirectionConstraints.clear();
+    if (maintenanceLimited) {
+      unrestrictedInput.memberMaintenanceBlocked.clear();
+      unrestrictedInput.hasDesiredTotalOverride = true;
+      unrestrictedInput.desiredTotalOverrideKw = output.desiredTotalKw;
+    }
     const auto unrestricted = ComputeControlOutput(config, unrestrictedInput, weightedStrategy_);
     if (!unrestricted) {
       response->set_status(DataCenterProto::COMMAND_REJECTED);
       response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
-      response->set_reason("AGC 控制计算无法验证未闭锁范围");
+      response->set_reason(maintenanceLimited ? "AGC 控制计算无法验证检修限制前的范围" : "AGC 控制计算无法验证未闭锁范围");
       return grpc::Status::OK;
     }
     rejectedUnallocated = unrestricted->unallocatedKw;
@@ -1241,7 +1252,9 @@ grpc::Status GroupManager::ExecuteCommand(
       it->second.hasCmdRaw = true;
       ++it->second.commandRevision;
       it->second.periodicReductionBaselineKw = output.periodicReductionBaselineKw;
-      it->second.hasDirectResolvedDesiredTotalKw = !input.memberAvailable.empty() || !input.memberDirectionConstraints.empty();
+      it->second.hasDirectResolvedDesiredTotalKw = !input.memberAvailable.empty() ||
+                                                   !input.memberMaintenanceBlocked.empty() ||
+                                                   !input.memberDirectionConstraints.empty();
       it->second.directResolvedCommandRevision = it->second.commandRevision;
       it->second.directResolvedDesiredTotalKw = output.desiredTotalKw;
       ++it->second.controlRevision;
@@ -1275,7 +1288,9 @@ grpc::Status GroupManager::ExecuteCommand(
     ++it->second.commandRevision;
     it->second.directResolvedCommandRevision = it->second.commandRevision;
     it->second.directResolvedDesiredTotalKw = output.desiredTotalKw;
-    it->second.hasDirectResolvedDesiredTotalKw = !input.memberAvailable.empty() || !input.memberDirectionConstraints.empty();
+    it->second.hasDirectResolvedDesiredTotalKw = !input.memberAvailable.empty() ||
+                                                 !input.memberMaintenanceBlocked.empty() ||
+                                                 !input.memberDirectionConstraints.empty();
     ++it->second.controlRevision;
     controlRevision = it->second.controlRevision;
     it->second.hasLastDesiredTotalKw = output.hasLastDesiredTotalKw;
@@ -1393,6 +1408,7 @@ std::unordered_set<std::string> GroupManager::collectAllTags(const AGCProto::Gro
 
   for (const auto &m : config.members()) {
     if (m.has_communication_state()) tags.emplace(m.communication_state().tag());
+    if (m.has_maintenance_status()) tags.emplace(m.maintenance_status().tag());
     if (m.has_increase_block_input()) tags.emplace(m.increase_block_input().tag());
     if (m.has_decrease_block_input()) tags.emplace(m.decrease_block_input().tag());
     if (m.has_p_meas() && !m.p_meas().tag().empty()) {
@@ -1416,8 +1432,10 @@ void GroupManager::rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets) 
   g->cmdTag.clear();
   g->memberIndexesByMeasTag.clear();
   g->memberIndexesByCommunicationTag.clear();
+  g->maintenanceInputByTag.clear();
+  g->memberMaintenanceRuntime.clear();
   g->directionInputByTag.clear();
-  g->directionInputsPrimed = false;
+  g->memberControlInputsPrimed = false;
   g->memberAvailable.clear();
   g->baseTags.clear();
   g->subscribeTags.clear();
@@ -1474,6 +1492,11 @@ void GroupManager::rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets) 
     };
     if (m.has_increase_block_input()) addDirectionInput(m.increase_block_input(), true);
     if (m.has_decrease_block_input()) addDirectionInput(m.decrease_block_input(), false);
+    if (m.has_maintenance_status()) {
+      const auto &tag = m.maintenance_status().tag();
+      g->maintenanceInputByTag.emplace(tag, static_cast<size_t>(i));
+      g->subscribeTags.emplace_back(tag);
+    }
     if (m.has_communication_state() && !m.communication_state().tag().empty()) {
       g->memberIndexesByCommunicationTag[m.communication_state().tag()].push_back(static_cast<size_t>(i));
       g->subscribeTags.push_back(m.communication_state().tag());
@@ -1488,6 +1511,8 @@ void GroupManager::rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets) 
       g->baseTags.emplace(m.p_set().base_tag());
     }
   }
+
+  if (!g->maintenanceInputByTag.empty()) g->memberMaintenanceRuntime.resize(memberCount);
 
   if (g->directionInputByTag.empty()) {
     g->memberDirectionRuntime.clear();
@@ -1636,22 +1661,26 @@ bool GroupManager::refreshMemberAvailabilityLocked(GroupRuntime *g) {
              g->config.group_name(), member.member_name(), available, communicationValid, measurementValid);
   }
   if (changed) {
-    ++g->controlRevision;
-    g->periodicReductionBaselineKw.reset();
-    std::fill(g->integralMemoryKw.begin(), g->integralMemoryKw.end(), Decimal{});
-    if (g->tuningStatus.state() == AGCProto::TUNING_STATE_RUNNING) {
-      g->tuningStatus.set_state(AGCProto::TUNING_STATE_FAILED);
-      g->tuningStatus.set_last_error("成员参与资格变化，自动调试已中止，请确认通信和量测后重新调试");
-      g->tuningStatus.clear_candidate_profile();
-      g->state = AGCProto::GROUP_STATE_STOPPED;
-      if (g->controlThread.joinable()) g->controlThread.request_stop();
-      if (g->dcSubscribeThread.joinable()) g->dcSubscribeThread.request_stop();
-      if (g->controlTrigger) g->controlTrigger->signal.release();
-      LOG_WARNING("AGC 成员参与条件中止自动调试: group_name={}", g->config.group_name());
-    }
+    invalidateMemberParticipationLocked(g, "成员参与资格变化，自动调试已中止，请确认通信和量测后重新调试");
     requestControlLocked(g->config.group_name(), g, "成员参与资格变化", "");
   }
   return changed;
+}
+
+void GroupManager::invalidateMemberParticipationLocked(GroupRuntime *g, const char *tuningError) {
+  ++g->controlRevision;
+  g->periodicReductionBaselineKw.reset();
+  std::fill(g->integralMemoryKw.begin(), g->integralMemoryKw.end(), Decimal{});
+  if (g->tuningStatus.state() != AGCProto::TUNING_STATE_RUNNING) return;
+
+  g->tuningStatus.set_state(AGCProto::TUNING_STATE_FAILED);
+  g->tuningStatus.set_last_error(tuningError);
+  g->tuningStatus.clear_candidate_profile();
+  g->state = AGCProto::GROUP_STATE_STOPPED;
+  if (g->controlThread.joinable()) g->controlThread.request_stop();
+  if (g->dcSubscribeThread.joinable()) g->dcSubscribeThread.request_stop();
+  if (g->controlTrigger) g->controlTrigger->signal.release();
+  LOG_WARNING("AGC 成员参与条件中止自动调试: group_name={}", g->config.group_name());
 }
 
 void GroupManager::checkMemberAvailabilityTimeouts(const std::string &groupName) {
@@ -1670,17 +1699,20 @@ void GroupManager::checkMemberAvailabilityTimeouts(const std::string &groupName)
   }
 }
 
-bool GroupManager::primeMemberDirectionInputs(const std::string &groupName) {
-  // 调用方持有输出锁；首轮下发前读取方向输入，不依赖流式快照的标签顺序。
+bool GroupManager::primeMemberControlInputs(const std::string &groupName) {
+  // 调用方持有输出锁，首轮下发使用成员状态和量测快照，不依赖流式快照的标签顺序。
   uint32_t connId = 0;
+  bool hasDirectionInputs = false;
   std::vector<std::string> tags;
   std::shared_ptr<ControlTrigger> trigger;
   {
     std::lock_guard lock(mu_);
     const auto it = groupsByName_.find(groupName);
     if (it == groupsByName_.end() || it->second.state != AGCProto::GROUP_STATE_RUNNING ||
-        it->second.directionInputByTag.empty() || it->second.directionInputsPrimed) return true;
+        it->second.memberControlInputsPrimed) return true;
     const auto &group = it->second;
+    hasDirectionInputs = !group.directionInputByTag.empty();
+    if (!hasDirectionInputs && group.maintenanceInputByTag.empty()) return true;
     connId = group.connId;
     trigger = group.controlTrigger;
     std::unordered_set<std::string> uniqueTags;
@@ -1688,14 +1720,23 @@ bool GroupManager::primeMemberDirectionInputs(const std::string &groupName) {
       uniqueTags.emplace(tag);
       uniqueTags.emplace(group.config.members(static_cast<int>(binding.memberIndex)).p_meas().tag());
     }
+    for (const auto &[tag, index] : group.maintenanceInputByTag) {
+      uniqueTags.emplace(tag);
+      uniqueTags.emplace(group.config.members(static_cast<int>(index)).p_meas().tag());
+    }
     tags.assign(uniqueTags.begin(), uniqueTags.end());
   }
 
   DataCenterProto::GetLatestResponse snapshot;
   const auto status = dataCenter_.GetLatest(connId, tags, &snapshot);
-  if (!status.ok()) {
+  if (!status.ok() && hasDirectionInputs) {
     LOG_WARNING("AGC 读取成员方向闭锁启动快照失败，暂缓下发: group_name={}, 原因={}", groupName, status.error_message());
     return false;
+  }
+  if (!status.ok()) {
+    LOG_WARNING("AGC 读取成员检修状态启动快照失败，沿用已收到的订阅输入: group_name={}, 原因={}",
+                groupName, status.error_message());
+    snapshot.Clear();
   }
 
   std::lock_guard lock(mu_);
@@ -1703,16 +1744,25 @@ bool GroupManager::primeMemberDirectionInputs(const std::string &groupName) {
   if (it == groupsByName_.end() || it->second.controlTrigger != trigger || it->second.connId != connId) return false;
   auto &group = it->second;
   for (const auto &update : snapshot.updates()) {
-    if (group.directionInputByTag.contains(update.dst_tag())) {
+    if (const auto maintenance = group.maintenanceInputByTag.find(update.dst_tag());
+        maintenance != group.maintenanceInputByTag.end()) {
+      handleMemberMaintenanceInputLocked(&group, maintenance->second, update);
+    } else if (group.directionInputByTag.contains(update.dst_tag())) {
       handleMemberDirectionInputLocked(&group, update);
     } else if (const auto measurement = group.memberIndexesByMeasTag.find(update.dst_tag());
                measurement != group.memberIndexesByMeasTag.end()) {
-      for (const auto index : measurement->second) {
-        handleMemberDirectionMeasurementLocked(&group, index, update);
+      if (std::ranges::any_of(measurement->second, [&](size_t index) {
+            return group.config.members(static_cast<int>(index)).has_maintenance_status();
+          })) {
+        handleUpdateLocked(&group, update);
+      } else {
+        for (const auto index : measurement->second) {
+          handleMemberDirectionMeasurementLocked(&group, index, update);
+        }
       }
     }
   }
-  group.directionInputsPrimed = true;
+  group.memberControlInputsPrimed = true;
   return true;
 }
 
@@ -1723,6 +1773,47 @@ void GroupManager::copyMemberMeasurementsLocked(const GroupRuntime &g, ControlIn
   for (const auto &measurement : g.memberMeasurementValidity) {
     input->memberMeasurementGood.push_back(measurement.good);
   }
+}
+
+bool GroupManager::isMemberMaintenanceBlocked(const GroupRuntime &g, size_t index) {
+  return g.config.members(static_cast<int>(index)).has_maintenance_status() &&
+         (index >= g.memberMaintenanceRuntime.size() || g.memberMaintenanceRuntime[index].status.value_or(true));
+}
+
+void GroupManager::copyMemberMaintenanceInputsLocked(const GroupRuntime &g, ControlInput *input) {
+  if (g.maintenanceInputByTag.empty()) return;
+  const auto memberCount = static_cast<size_t>(g.config.members_size());
+  input->memberMaintenanceBlocked.resize(memberCount);
+  for (size_t index = 0; index < memberCount; ++index) {
+    input->memberMaintenanceBlocked[index] = isMemberMaintenanceBlocked(g, index);
+  }
+}
+
+bool GroupManager::handleMemberMaintenanceInputLocked(
+    GroupRuntime *g, size_t index, const DataCenterProto::PointUpdate &update) {
+  auto &runtime = g->memberMaintenanceRuntime[index];
+  if (update.ts_ms() < runtime.sourceTsMs) return false;
+  runtime.sourceTsMs = update.ts_ms();
+  std::optional<bool> status;
+  if (update.value().has_bool_value() && update.quality() == DataCenterProto::QUALITY_GOOD &&
+      (!update.has_quality_flags() || update.quality_flags() == 0)) {
+    status = update.value().bool_value();
+  }
+  if (status == runtime.status) return false;
+  const bool wasBlocked = runtime.status.value_or(true);
+  const bool blocked = status.value_or(true);
+  runtime.status = status;
+  LOG_INFO("AGC 成员检修状态更新: group_name={}, member_name={}, tag={}, 状态={}",
+           g->config.group_name(), g->config.members(static_cast<int>(index)).member_name(),
+           update.dst_tag(), !status ? "输入无效，暂停设点" : (blocked ? "检修，暂停设点" : "非检修"));
+  if (wasBlocked == blocked) return false;
+
+  g->hasLastMemberTargetKw[index] = false;
+  g->hasLastPublishedMemberSetpoint[index] = false;
+  g->hasPublishedMemberTargetKw[index] = false;
+  g->hasLastControlMemberMeasKw[index] = false;
+  invalidateMemberParticipationLocked(g, "成员检修参与资格变化，自动调试已中止，请确认检修状态后重新调试");
+  return true;
 }
 
 void GroupManager::copyMemberDirectionInputsLocked(const GroupRuntime &g, ControlInput *input) {
@@ -1786,6 +1877,9 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
     return false;
   }
   const auto &tag = update.dst_tag();
+  if (const auto maintenance = g->maintenanceInputByTag.find(tag); maintenance != g->maintenanceInputByTag.end()) {
+    return handleMemberMaintenanceInputLocked(g, maintenance->second, update);
+  }
   if (g->directionInputByTag.contains(tag)) {
     return handleMemberDirectionInputLocked(g, update);
   }
@@ -1845,7 +1939,8 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
   bool checkAvailability = false;
   for (const auto idx : measurement->second) {
     changed |= handleMemberDirectionMeasurementLocked(g, idx, update);
-    const auto validityMs = g->config.members(static_cast<int>(idx)).measurement_validity_ms();
+    const auto &member = g->config.members(static_cast<int>(idx));
+    const auto validityMs = member.measurement_validity_ms();
     auto &validity = g->memberMeasurementValidity[idx];
     if (validityMs != 0) {
       if (sourceTs <= 0 || sourceTs > nowMs || sourceTs < validity.sourceTsMs ||
@@ -1861,6 +1956,11 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
       checkAvailability = true;
       if (!validity.good) continue;
     } else {
+      if (member.has_maintenance_status()) {
+        if (sourceTs < validity.sourceTsMs) continue;
+        validity.sourceTsMs = sourceTs;
+        if (isMemberMaintenanceBlocked(*g, idx) && validity.good != good) changed = true;
+      }
       validity.good = good;
     }
     if (hasRaw) {
@@ -1888,8 +1988,8 @@ void GroupManager::publishDefaultLimitPoints(const std::string &groupName, std::
     refreshMemberAvailabilityLocked(&it->second);
     input.memberAvailable = it->second.memberAvailable;
     input.includePassiveMembersWithAvailability = it->second.memberIndexesByCommunicationTag.empty();
-    input.hasMemberMeasRaw = it->second.hasMemberMeasRaw;
-    input.memberMeasRaw = it->second.memberMeasRaw;
+    copyMemberMeasurementsLocked(it->second, &input);
+    copyMemberMaintenanceInputsLocked(it->second, &input);
   }
   if (connId == 0) {
     return;
@@ -1971,9 +2071,11 @@ void GroupManager::publishDirectionBlockPoints(const std::string &groupName, std
     }
     connId = it->second.connId;
     auto effectiveConfig = it->second.config;
-    if (!it->second.memberAvailable.empty()) {
-      for (int i = 0; i < effectiveConfig.members_size(); ++i) {
-        if (!it->second.memberAvailable[static_cast<size_t>(i)]) effectiveConfig.mutable_members(i)->set_controllable(false);
+    for (int i = 0; i < effectiveConfig.members_size(); ++i) {
+      const auto index = static_cast<size_t>(i);
+      if ((!it->second.memberAvailable.empty() && !it->second.memberAvailable[index]) ||
+          isMemberMaintenanceBlocked(it->second, index)) {
+        effectiveConfig.mutable_members(i)->set_controllable(false);
       }
     }
     output = ComputeDirectionBlockOutput(effectiveConfig,
@@ -2095,7 +2197,8 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
       if (refreshMemberAvailabilityLocked(&runtime)) {
         return false;
       }
-      if (!runtime.memberAvailable.empty() && !runtime.memberAvailable[i]) continue;
+      if ((!runtime.memberAvailable.empty() && !runtime.memberAvailable[i]) ||
+          isMemberMaintenanceBlocked(runtime, i)) continue;
       if (i >= runtime.hasLastPublishedMemberSetpoint.size() ||
           i >= runtime.lastPublishedMemberSetpointKw.size() ||
           i >= runtime.lastMemberSetpointPublishedAt.size() ||
@@ -2178,7 +2281,7 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
   return allSucceeded;
 }
 
-void GroupManager::controlTick(const std::string &groupName, bool *retryDirectionSnapshot) {
+void GroupManager::controlTick(const std::string &groupName, bool *retryMemberControlSnapshot) {
   std::shared_ptr<std::mutex> outputMutex;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -2192,14 +2295,15 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryDirectio
     return;
   }
   std::unique_lock<std::mutex> outputLock(*outputMutex);
-  if (!primeMemberDirectionInputs(groupName)) {
-    if (retryDirectionSnapshot != nullptr) *retryDirectionSnapshot = true;
+  if (!primeMemberControlInputs(groupName)) {
+    if (retryMemberControlSnapshot != nullptr) *retryMemberControlSnapshot = true;
     return;
   }
 
   AGCProto::GroupConfig config;
   uint32_t connId = 0;
   bool functionEnabled = true;
+  bool stableDeltaTarget = false;
   ControlInput input;
   uint64_t controlRevision = 0;
   uint64_t commandRevision = 0;
@@ -2226,6 +2330,7 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryDirectio
     input.memberAvailable = it->second.memberAvailable;
     input.includePassiveMembersWithAvailability = it->second.memberIndexesByCommunicationTag.empty();
     copyMemberMeasurementsLocked(it->second, &input);
+    copyMemberMaintenanceInputsLocked(it->second, &input);
     input.periodicReductionBaselineKw = it->second.periodicReductionBaselineKw;
     copyMemberDirectionInputsLocked(it->second, &input);
     input.hasLastMemberTargetKw = it->second.hasLastMemberTargetKw;
@@ -2235,9 +2340,10 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryDirectio
     input.controlProfile = it->second.controlProfile;
     input.integralMemoryKw = it->second.integralMemoryKw;
     input.enableFeedbackCorrection = !isPeriodicAllocationMode(config);
-    const bool stableDeltaTarget = config.p_cmd().mode() == AGCProto::VALUE_MODE_DELTA &&
-                                   (!input.memberAvailable.empty() || !input.memberDirectionConstraints.empty() || (isPeriodicAllocationMode(config) &&
-                                    config.p_cmd().delta_base() == AGCProto::DELTA_BASE_LAST_TARGET));
+    stableDeltaTarget = config.p_cmd().mode() == AGCProto::VALUE_MODE_DELTA &&
+                        (!input.memberAvailable.empty() || !input.memberMaintenanceBlocked.empty() ||
+                         !input.memberDirectionConstraints.empty() ||
+                         (isPeriodicAllocationMode(config) && config.p_cmd().delta_base() == AGCProto::DELTA_BASE_LAST_TARGET));
     if (stableDeltaTarget && it->second.hasDirectResolvedDesiredTotalKw &&
         it->second.directResolvedCommandRevision == it->second.commandRevision) {
       input.hasDesiredTotalOverride = true;
@@ -2256,6 +2362,7 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryDirectio
     for (int i = 0; i < config.members_size(); ++i) {
       const auto &member = config.members(i);
       if (!member.controllable() || (!input.memberAvailable.empty() && !input.memberAvailable[static_cast<size_t>(i)]) ||
+          isMemberMaintenanceBlocked(it->second, static_cast<size_t>(i)) ||
           static_cast<size_t>(i) >= it->second.memberMeasRaw.size() ||
           static_cast<size_t>(i) >= it->second.hasMemberMeasRaw.size() || !it->second.hasMemberMeasRaw[static_cast<size_t>(i)]) {
         continue;
@@ -2356,9 +2463,6 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryDirectio
   }
   const auto &output = *outputOpt;
 
-  const bool stableDeltaTarget = config.p_cmd().mode() == AGCProto::VALUE_MODE_DELTA &&
-                                 (!input.memberAvailable.empty() || !input.memberDirectionConstraints.empty() || (isPeriodicAllocationMode(config) &&
-                                  config.p_cmd().delta_base() == AGCProto::DELTA_BASE_LAST_TARGET));
   if (stableDeltaTarget && !input.hasDesiredTotalOverride) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = groupsByName_.find(groupName);
@@ -2587,13 +2691,14 @@ grpc::Status GroupManager::StartTuning(
   if (!status.ok()) {
     return status;
   }
-  if (!it->second.memberAvailable.empty()) {
+  if (!it->second.memberAvailable.empty() || !it->second.maintenanceInputByTag.empty()) {
     // 停止态没有实时订阅，启动调试前读取带源时间戳的参与条件快照。
     const auto connId = it->second.connId;
     const auto configSnapshot = it->second.config.SerializeAsString();
     const auto revision = it->second.controlRevision;
     std::vector<std::string> availabilityTags;
     for (const auto &[tag, indexes] : it->second.memberIndexesByCommunicationTag) availabilityTags.push_back(tag);
+    for (const auto &[tag, index] : it->second.maintenanceInputByTag) availabilityTags.push_back(tag);
     for (const auto &member : it->second.config.members()) {
       if (member.measurement_validity_ms() != 0) availabilityTags.push_back(member.p_meas().tag());
     }
@@ -2607,11 +2712,18 @@ grpc::Status GroupManager::StartTuning(
         it->second.controlRevision != revision || it->second.config.SerializeAsString() != configSnapshot) {
       return makePreconditionFailed("成员参与条件读取失败或控制组已变化，请重新开始调试");
     }
+    std::fill(it->second.memberMaintenanceRuntime.begin(), it->second.memberMaintenanceRuntime.end(),
+              GroupRuntime::MemberMaintenanceRuntime{});
     for (const auto &update : snapshot.updates()) handleUpdateLocked(&it->second, update);
     refreshMemberAvailabilityLocked(&it->second);
     for (int index = 0; index < it->second.config.members_size(); ++index) {
-      if (it->second.config.members(index).controllable() && !it->second.memberAvailable[static_cast<size_t>(index)]) {
+      if (!it->second.config.members(index).controllable()) continue;
+      const auto memberIndex = static_cast<size_t>(index);
+      if (!it->second.memberAvailable.empty() && !it->second.memberAvailable[memberIndex]) {
         return makePreconditionFailed("存在通信或有功量测无效的可控成员，不能开始自动调试");
+      }
+      if (isMemberMaintenanceBlocked(it->second, memberIndex)) {
+        return makePreconditionFailed("存在检修或检修状态无效的可控成员，不能开始自动调试");
       }
     }
   }
@@ -2663,6 +2775,7 @@ grpc::Status GroupManager::StartTuning(
   it->second.tuningEnteredRangeAt = {};
   it->second.tuningInRange = false;
   const auto availableBeforeStart = it->second.memberAvailable;
+  const auto maintenanceBeforeStart = it->second.memberMaintenanceRuntime;
   const auto healthyBeforeStart = it->second.memberCommunicationHealthy;
   const auto sourceTsBeforeStart = it->second.memberCommunicationSourceTs;
   const auto receivedBeforeStart = it->second.memberCommunicationReceivedAt;
@@ -2670,6 +2783,7 @@ grpc::Status GroupManager::StartTuning(
   const auto measurementValidityBeforeStart = it->second.memberMeasurementValidity;
   startThreadsLocked(groupName, &it->second);
   it->second.memberAvailable = availableBeforeStart;
+  it->second.memberMaintenanceRuntime = maintenanceBeforeStart;
   it->second.memberCommunicationHealthy = healthyBeforeStart;
   it->second.memberCommunicationSourceTs = sourceTsBeforeStart;
   it->second.memberCommunicationReceivedAt = receivedBeforeStart;

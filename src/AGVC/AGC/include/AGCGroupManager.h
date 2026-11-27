@@ -83,6 +83,12 @@ private:
     std::string cmdTag;
     std::unordered_map<std::string, std::vector<size_t>> memberIndexesByMeasTag;
     std::unordered_map<std::string, std::vector<size_t>> memberIndexesByCommunicationTag;
+    struct MemberMaintenanceRuntime {
+      std::optional<bool> status;
+      int64_t sourceTsMs{0};
+    };
+    std::unordered_map<std::string, size_t> maintenanceInputByTag;
+    std::vector<MemberMaintenanceRuntime> memberMaintenanceRuntime;
     struct DirectionInputBinding {
       size_t memberIndex;
       bool blocksIncrease;
@@ -95,7 +101,7 @@ private:
     };
     std::unordered_map<std::string, DirectionInputBinding> directionInputByTag;
     std::vector<MemberDirectionRuntime> memberDirectionRuntime;
-    bool directionInputsPrimed{false};
+    bool memberControlInputsPrimed{false};
     std::vector<bool> memberAvailable;
     std::vector<bool> memberCommunicationHealthy;
     std::vector<int64_t> memberCommunicationSourceTs;
@@ -184,15 +190,19 @@ private:
                               bool *publishedAny = nullptr);
 
   bool handleUpdateLocked(GroupRuntime *g, const DataCenterProto::PointUpdate &update);
-  bool primeMemberDirectionInputs(const std::string &groupName);
+  bool primeMemberControlInputs(const std::string &groupName);
   static void copyMemberMeasurementsLocked(const GroupRuntime &g, ControlInput *input);
+  static bool isMemberMaintenanceBlocked(const GroupRuntime &g, size_t index);
+  static void copyMemberMaintenanceInputsLocked(const GroupRuntime &g, ControlInput *input);
+  bool handleMemberMaintenanceInputLocked(GroupRuntime *g, size_t index, const DataCenterProto::PointUpdate &update);
   static void copyMemberDirectionInputsLocked(const GroupRuntime &g, ControlInput *input);
   static bool handleMemberDirectionInputLocked(GroupRuntime *g, const DataCenterProto::PointUpdate &update);
   static bool handleMemberDirectionMeasurementLocked(
       GroupRuntime *g, size_t index, const DataCenterProto::PointUpdate &update);
   bool refreshMemberAvailabilityLocked(GroupRuntime *g);
+  void invalidateMemberParticipationLocked(GroupRuntime *g, const char *tuningError);
   void checkMemberAvailabilityTimeouts(const std::string &groupName);
-  void controlTick(const std::string &groupName, bool *retryDirectionSnapshot = nullptr);
+  void controlTick(const std::string &groupName, bool *retryMemberControlSnapshot = nullptr);
 
   static bool pointValueToDecimal(const DataCenterProto::PointValue &v, Decimal *out);
 
