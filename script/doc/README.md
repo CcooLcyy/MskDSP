@@ -88,18 +88,25 @@ MSKDSP_VERSION=<version> bash script/make_image.sh
 - 依赖容器 `x64` 与 `VCPKG_ROOT` 等环境（脚本内默认 `/data/3rdlibs/vcpkg`）。
 - 输出 tar 可用于 `make_exe.sh` 生成自解压脚本。
 
-## GitLab CI 与共享镜像身份校验
+## GitHub Actions 与平台发布
+
+- 向 GitHub 仓库推送包含 `.github/workflows/ci.yml` 的分支提交时，x64 和 ARM64 在各自的原生 Runner 编译并运行完整 CTest。两个架构和独立契约检查通过后，流水线生成并保存双架构安装包，再尝试发布到平台各自架构的 CI 通道。
+- 每种架构的 CI 通道由所有分支共享。发布前核对该分支当前远端 HEAD。分支已推进的构建仍可下载其 Actions 产物，只有分支 HEAD 与构建 SHA 一致的包才有资格更新 CI 通道。另一分支的合格发布可以替换通道推荐版本，包括切换回较低的基础版本。
+- 推送受保护的 `v主版本.次版本.修订版本` 标签时，标签必须与该提交的 `VERSION` 一致。流水线直接验证标签和它指向的提交，可以从任意分支的提交发布。两个架构均保留 Actions 产物，平台 Stable 发布 ARM64 安装包。
+- 平台发布复用当前运行已验证的冻结包，核对来源、架构、文件大小和 SHA256，通过已有 `ci` 环境向平台 gRPC 发布。设备安装由后续流程处理。
+
+## 历史 GitLab CI 与共享镜像身份校验
 
 ### 用途
-当前发布入口为 `.gitlab-ci.yml` 和 `script/gitlab/`：两种架构完成编译、完整 CTest 与
-独立 BuildKit 打包后，生成 `release/<arch>/` 安装包、`metadata.json` 和 `SHA256SUMS`。
+GitLab 使用 `.gitlab-ci.yml` 和 `script/gitlab/` 执行 x64 原生编译及完整 CTest、ARM64 交叉编译与
+独立 BuildKit 打包，生成 `release/<arch>/` 安装包、`metadata.json` 和 `SHA256SUMS`。
 发布作业消费冻结文件，通过 `platform_client.py` 续传入库，再发布对应 CI 通道，
 不执行设备安装。完整流程见 [GitLab CI 接入方案](../../doc/GitLab-CI接入方案.md)。
 
-共享文件 `script/workflow/write_lower_update_manifest.py` 保留：GitLab 的
-`lower_metadata.py` 导入其 `read_image_config_id`，校验 Docker/OCI 归档平台与镜像 config 摘要。
+GitHub 和 GitLab 的 `lower_metadata.py` 都使用 `script/workflow/write_lower_update_manifest.py` 中的
+`read_image_config_id` 校验 Docker/OCI 归档平台与镜像 config 摘要。
 兼容清单生成 CLI 及功能测试继续保留；当前 CI 的公开 `latest.json` 和下载校验文件由平台生成。
-旧 GitHub Actions、R2 上传与 SSH 静态目录同步入口已移除。
+GitHub Actions 直接向平台发布。R2 上传与 SSH 静态目录同步属于历史发布链路。
 
 静态发布链路面向上位机使用：下位机不直接访问静态文件服务器，上位机读取 `latest.json` 后下载安装包，再下发到下位机执行安装。
 
@@ -131,7 +138,7 @@ GitLab 打包阶段从 BuildKit 导出的普通 Docker 归档读取镜像配置�
 ```
 
 实际安装包及 `SHA256SUMS` URL 取自清单，不能再拼接旧 R2 静态目录。
-Beta/Stable 从已通过 CI 的 ARM64 安装包晋升，不重新构建；x64 仅支持 CI 通道。
+平台 Stable 的安装包采用 ARM64。x64 发布使用 CI 通道。
 
 ## new_module.sh（模块脚手架）
 

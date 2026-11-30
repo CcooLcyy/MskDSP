@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""通过仅存于子进程环境的 CI 认证获取固定平台协议，不修改项目子模块。"""
+"""从当前 CI 的协议源获取固定平台协议，不修改项目子模块。"""
 import argparse
 import base64
 import os
@@ -10,6 +10,8 @@ import sys
 from urllib.parse import urlsplit
 
 PIN = "b8938c98525e2226af25e4ee341dfb1833208e5a"
+GITHUB_PIN = "a9723c5ebade10a5588da59bdfc0c51123bfdf67"
+GITHUB_REPOSITORY = "https://github.com/CcooLcyy/MskDSPPlatformProto.git"
 
 
 class InitError(ValueError):
@@ -46,17 +48,38 @@ def validate_protocol(destination):
         raise InitError("固定协议提交缺少软件仓库协议")
 
 
+def public_protocol_environment(environ):
+    """公开 GitHub 请求与 GitLab 作业令牌、进程级 Git 配置隔离。"""
+    environment = dict(environ)
+    environment.pop("CI_JOB_TOKEN", None)
+    environment.pop("GIT_CONFIG_PARAMETERS", None)
+    for name in list(environment):
+        if name.startswith("GIT_CONFIG_KEY_") or name.startswith("GIT_CONFIG_VALUE_"):
+            environment.pop(name)
+    environment.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="1",
+                       GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader", GIT_CONFIG_VALUE_0="")
+    return environment
+
+
 def initialize(destination, environ=None):
-    server, environment = auth_environment(os.environ if environ is None else environ)
-    pin_file = Path(__file__).with_name("platform-proto.ref")
-    if pin_file.read_text(encoding="utf-8").strip() != PIN or not re.fullmatch(r"[a-f0-9]{40}", PIN):
+    environ = os.environ if environ is None else environ
+    if environ.get("GITHUB_ACTIONS") == "true":
+        pin, repository = GITHUB_PIN, GITHUB_REPOSITORY
+        pin_file = Path(__file__).resolve().parents[1] / "github/platform-proto.ref"
+        environment = public_protocol_environment(environ)
+    else:
+        pin = PIN
+        pin_file = Path(__file__).with_name("platform-proto.ref")
+        server, environment = auth_environment(environ)
+        repository = server + "/mskdsp/mskdspplatformproto.git"
+    if pin_file.read_text(encoding="utf-8").strip() != pin or not re.fullmatch(r"[a-f0-9]{40}", pin):
         raise InitError("平台协议固定提交不一致")
     destination = Path(destination).absolute()
     marker = destination / ".git/mskdsp-lower-protocol-cache"
     if destination.is_symlink() or destination.exists() and not destination.is_dir():
         raise InitError("协议目标必须为独立临时目录")
     if destination.exists() and any(destination.iterdir()):
-        if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != PIN:
+        if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != pin:
             raise InitError("拒绝覆盖未由本脚本创建的已有目录或仓库")
     destination.mkdir(parents=True, exist_ok=True)
 
@@ -64,16 +87,15 @@ def initialize(destination, environ=None):
         result = subprocess.run(["git", *arguments], cwd=destination, env=environment,
                                 text=True, capture_output=True, timeout=180, check=False)
         if result.returncode:
-            raise InitError("获取平台固定协议失败，请检查网络、作业令牌及 allowlist")
+            raise InitError("获取平台固定协议失败，请检查网络、固定提交及 CI 访问配置")
         return result.stdout.strip()
 
     if not (destination / ".git").exists():
         run(["init"])
-        marker.write_text(PIN + "\n", encoding="utf-8")
-    repository = server + "/mskdsp/mskdspplatformproto.git"
-    run(["fetch", "--no-tags", "--depth=1", repository, PIN])
-    run(["checkout", "--detach", "--force", PIN])
-    if run(["rev-parse", "HEAD"]) != PIN:
+        marker.write_text(pin + "\n", encoding="utf-8")
+    run(["fetch", "--no-tags", "--depth=1", repository, pin])
+    run(["checkout", "--detach", "--force", pin])
+    if run(["rev-parse", "HEAD"]) != pin:
         raise InitError("平台协议检出提交与固定提交不一致")
     validate_protocol(destination)
     return destination
@@ -93,7 +115,8 @@ def main(argv=None):
     except Exception:
         print("平台协议初始化失败，请检查固定提交、网络及 CI 作业访问授权；底层输出已隐藏", file=sys.stderr)
         return 1
-    print("平台固定协议已准备完成：" + PIN)
+    pin = GITHUB_PIN if os.environ.get("GITHUB_ACTIONS") == "true" else PIN
+    print("平台固定协议已准备完成：" + pin)
     return 0
 
 

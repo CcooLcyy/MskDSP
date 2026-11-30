@@ -4,14 +4,72 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import platform_client as client
+from lower_metadata import create_identity, package_identity
+from test_github_environment import github_environment
 
 
 class IdentityTests(unittest.TestCase):
+    # 任意 GitHub 分支使用自身冻结的 CI 包和远端 HEAD，支持同一运行补发。
+    def test_github_branch_release_keeps_exact_frozen_origin(self):
+        for branch in ("0.4.1", "feature/$literal;branch", "beta/0.4.0", "release/0.3"):
+            with self.subTest(branch=branch):
+                ref = "refs/heads/" + branch
+                environment = github_environment(GITHUB_REF=ref, GITHUB_REF_NAME=branch)
+                identity = create_identity("0.4.1", "x64", environment)
+                self.assertEqual(identity["channel"], "ci")
+                frozen = package_identity(identity, environment | {"LOWER_JOB_PHASE": "package"})
+                archive = self.root / ("mskdsp-" + frozen["package_version"])
+                archive.write_bytes(b"installer-bytes")
+                self.data.update(frozen, file_name=archive.name, size=archive.stat().st_size,
+                                 sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+                self.write()
+                publish = environment | {"LOWER_JOB_PHASE": "publish", "GITHUB_RUN_ATTEMPT": "2",
+                                         "LOWER_PACKAGE_RUN_ATTEMPT": "1"}
+                _, metadata = client.load_metadata(self.path, publish)
+                expected = metadata["source_sha"] + "\t" + ref + "\n"
+                with patch.object(client.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, expected)) as run:
+                    client.check_current_head(metadata, publish)
+                    self.assertEqual(run.call_args.args[0][-1], ref)
+                    self.assertNotIn("CI_JOB_TOKEN", run.call_args.kwargs["env"])
+                    run.return_value.stdout = "b" * 40 + "\t" + ref + "\n"
+                    with self.assertRaises(client.ClientError):
+                        client.check_current_head(metadata, publish)
+                for changes in ({"GITHUB_RUN_ID": "101"}, {"LOWER_PACKAGE_RUN_ATTEMPT": "2"},
+                                {"GITHUB_REF_NAME": "main", "GITHUB_REF": "refs/heads/main"}):
+                    with self.assertRaises(client.ClientError):
+                        client.load_metadata(self.path, publish | changes)
+
+    # 正式标签采用远端标签提交核对，无需分支名称或 HEAD 关系。
+    def test_github_protected_tag_requires_exact_remote_commit(self):
+        ref = "refs/tags/v0.4.1"
+        environment = github_environment(GITHUB_REF_TYPE="tag", GITHUB_REF=ref, GITHUB_REF_NAME="v0.4.1",
+                                         GITHUB_REF_PROTECTED="true", LOWER_JOB_ARCH="arm64")
+        identity = create_identity("0.4.1", "arm64", environment)
+        for changes in ({"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+            with self.assertRaises(ValueError):
+                create_identity("0.4.1", "arm64", environment | changes)
+        with self.assertRaises(ValueError):
+            create_identity("0.4.2", "arm64", environment)
+        publish = environment | {"LOWER_JOB_PHASE": "publish"}
+        sha = identity["source_sha"]
+        for response in (f"{sha}\t{ref}\n", f"{'c' * 40}\t{ref}\n{sha}\t{ref}^{{}}\n"):
+            with self.subTest(response=response), patch.object(client.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = response
+                client.check_current_head(identity, publish)
+                self.assertEqual(run.call_args.args[0][-2:], [ref, ref + "^{}"])
+                run.return_value.stdout = f"{'d' * 40}\t{ref}\n"
+                with self.assertRaises(client.ClientError):
+                    client.check_current_head(identity, publish)
+                with self.assertRaises(client.ClientError):
+                    client.check_current_head(identity, publish | {"GITHUB_REF_PROTECTED": "false"})
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -222,6 +280,10 @@ class GrpcContractTests(unittest.TestCase):
     def test_real_outdated_branch_never_publishes(self):
         self.exercise("stale")
 
+    # GitHub 发布仅依赖发布确认，首个响应丢失时重试并等待成功响应。
+    def test_real_publish_response_only_requires_acknowledgement(self):
+        self.exercise("success", response_only=True)
+
     # Beta 契约复用完整性失败、过期分支与丢失发布响应等原始断言。
     def test_real_beta_channel_contract(self):
         for scenario in ("success", "interrupt", "invalid", "stale"):
@@ -234,7 +296,7 @@ class GrpcContractTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.exercise(scenario, channel="stable")
 
-    def exercise(self, scenario, channel="ci"):
+    def exercise(self, scenario, channel="ci", *, response_only=False):
         import grpc
         from concurrent.futures import ThreadPoolExecutor
         if channel == "beta":
@@ -310,10 +372,12 @@ class GrpcContractTests(unittest.TestCase):
                         return messages.PublishReleaseResponse(package=self.package())
 
                     def GetPackage(self, request, context):
+                        assert not response_only
                         assert state["published"]
                         return messages.GetPackageResponse(package=self.package())
 
                     def ListPackages(self, request, context):
+                        assert not response_only
                         assert request.channel == channel and request.platform == metadata["platform"]
                         return messages.ListPackagesResponse(packages=[self.package()] if state["published"] else [])
 
@@ -332,8 +396,9 @@ class GrpcContractTests(unittest.TestCase):
                                 raise client.ClientError("远端分支已变化")
 
                         def transfer():
+                            catalog = None if response_only else services.SoftwareCatalogServiceStub(rpc_channel)
                             return client.transfer(services.SoftwarePublishServiceStub(rpc_channel),
-                                                   services.SoftwareCatalogServiceStub(rpc_channel), messages,
+                                                   catalog, messages,
                                                    archive, metadata, "test-token", before_publish=before,
                                                    retry_delay=0, chunk_size=3)
 
@@ -347,6 +412,8 @@ class GrpcContractTests(unittest.TestCase):
                             self.assertEqual(result["package_id"], "package-1")
                             self.assertEqual(result["state"], "published")
                             self.assertTrue(heads)
+                            if response_only:
+                                self.assertEqual(state["publish_calls"], 2)
                             if scenario == "interrupt":
                                 self.assertEqual(state["streams"], 2)
                 finally:
