@@ -257,6 +257,7 @@ jobs:
           path: ${{ runner.temp }}/lower-package
       - name: 通过 gRPC 入库和发布正式版
         env:
+          PLATFORM_STREAM_UPLOAD_TIMEOUT: '1800'
           PLATFORM_UPLOAD_TOKEN: ${{ secrets.PLATFORM_UPLOAD_TOKEN }}
           PLATFORM_GRPC_ENDPOINT: ${{ vars.PLATFORM_GRPC_ENDPOINT }}
           PLATFORM_GRPC_PLAINTEXT: ${{ vars.PLATFORM_GRPC_PLAINTEXT }}

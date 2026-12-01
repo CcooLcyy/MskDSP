@@ -62,6 +62,12 @@ class HostedActionsTest(unittest.TestCase):
         for name in ("build", "checks", "package"):
             self.assertNotIn("PLATFORM_UPLOAD_TOKEN", str(self.jobs[name]))
 
+    # 正式 ARM64 安装包使用 1800 秒单次流式上传时限。
+    def test_stable_arm64_publish_stream_upload_timeout(self):
+        job = self.jobs["publish-stable"]
+        publish = next(step for step in job["steps"] if step.get("run") == "bash script/github/publish.sh")
+        self.assertEqual(publish["env"]["PLATFORM_STREAM_UPLOAD_TIMEOUT"], "1800")
+
     # 单架构补发优先使用本次归档，缺失时只使用同运行、同架构的历史归档。
     def test_ci_publish_selects_frozen_package_on_job_rerun(self):
         job = self.jobs["publish-ci"]
