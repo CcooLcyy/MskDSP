@@ -45,7 +45,7 @@ class HostedActionsTest(unittest.TestCase):
             self.assertFalse(job["concurrency"].get("cancel-in-progress", False))
             self.assertEqual(job["environment"], "ci")
 
-    # 所有分支共用 CI 通道，正式包仅由推送受保护的标签发布 ARM64。
+    # 所有分支共用 CI 通道，正式 ARM64 包来自受保护的标签。
     def test_release_routes_and_secret_boundaries(self):
         events = self.workflow.get("on", self.workflow.get(True))
         self.assertEqual(set(events), {"push", "workflow_dispatch"})
@@ -62,6 +62,18 @@ class HostedActionsTest(unittest.TestCase):
         self.assertNotIn("concurrency", self.workflow)
         for name in ("build", "checks", "package"):
             self.assertNotIn("PLATFORM_UPLOAD_TOKEN", str(self.jobs[name]))
+
+    def test_v041_recovery_uses_only_the_original_tag_artifact(self):
+        recovery = self.jobs["recover-v041"]
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.recover_v041", recovery["if"])
+        self.assertIn("github.ref == 'refs/heads/0.4.1'", recovery["if"])
+        self.assertEqual(recovery["concurrency"], self.jobs["publish-stable"]["concurrency"])
+        step = next(step for step in recovery["steps"] if step.get("name") == "核对并取回原始 ARM64 安装包")
+        self.assertLess(step["run"].index("git ls-remote"), step["run"].index("artifacts/$ARTIFACT_ID/zip"))
+        self.assertLess(step["run"].index("sha256sum --check"), step["run"].index("unzip"))
+        publish = next(step["run"] for step in recovery["steps"] if "publish_archive(archive" in step.get("run", ""))
+        self.assertLess(publish.index("load_frozen_archive("), publish.index("publish_archive(archive"))
+        self.assertIn("upload_timeout=1800", publish)
 
     # 单架构补发优先使用本次归档，缺失时只使用同运行、同架构的历史归档。
     def test_ci_publish_selects_frozen_package_on_job_rerun(self):

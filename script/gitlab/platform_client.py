@@ -54,8 +54,7 @@ def repository_url(value):
             and not any(char.isspace() or ord(char) < 32 for char in value) and "\\" not in value)
 
 
-def load_metadata(metadata_path, environ=None):
-    environment = source_environment(os.environ if environ is None else environ)
+def read_frozen_metadata(metadata_path):
     path = Path(metadata_path).absolute()
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024:
         raise ClientError("缺少合法的冻结元数据文件")
@@ -75,6 +74,20 @@ def load_metadata(metadata_path, environ=None):
             or not re.fullmatch(r"[a-f0-9]{40}", str(data["source_sha"]))
             or not repository_url(str(data["source_repository"]))):
         raise ClientError("下位机冻结身份、文件或摘要不合法")
+    return path, data, fields
+
+
+def load_frozen_archive(path, data, fields):
+    archive = path.parent / data["file_name"]
+    if (archive.is_symlink() or not archive.is_file() or archive.stat().st_size != data["size"]
+            or sha256_file(archive) != data["sha256"]):
+        raise ClientError("安装包文件、大小或 SHA256 与冻结元数据不一致")
+    return archive, {name: data[name] for name in fields if name != "pipeline_id"}
+
+
+def load_metadata(metadata_path, environ=None):
+    environment = source_environment(os.environ if environ is None else environ)
+    path, data, fields = read_frozen_metadata(metadata_path)
     if environment.get("GITHUB_ACTIONS") == "true":
         current_attempt = environment["GITHUB_RUN_ATTEMPT"]
         package_attempt = environment.get("LOWER_PACKAGE_RUN_ATTEMPT", current_attempt)
@@ -110,11 +123,7 @@ def load_metadata(metadata_path, environ=None):
             raise ValueError()
     except (TypeError, ValueError, AttributeError):
         raise ClientError("构建时间必须为带 UTC 时区的 RFC3339 时间") from None
-    archive = path.parent / data["file_name"]
-    if (archive.is_symlink() or not archive.is_file() or archive.stat().st_size != data["size"]
-            or sha256_file(archive) != data["sha256"]):
-        raise ClientError("安装包文件、大小或 SHA256 与冻结元数据不一致")
-    return archive, {name: data[name] for name in fields if name != "pipeline_id"}
+    return load_frozen_archive(path, data, fields)
 
 
 def check_current_head(metadata, environ=None):
@@ -368,7 +377,13 @@ def transfer(publisher, catalog, messages, archive, metadata, token, *, before_p
 def upload(metadata, proto_root=Path(".ci/platform-proto"), timeout=60, publish_response_only=False,
            upload_timeout=None):
     archive, identity = load_metadata(metadata)
-    check_current_head(identity)
+    return publish_archive(archive, identity, lambda: check_current_head(identity), proto_root,
+                           timeout, publish_response_only, upload_timeout)
+
+
+def publish_archive(archive, identity, check_source, proto_root=Path(".ci/platform-proto"), timeout=60,
+                    publish_response_only=False, upload_timeout=None):
+    check_source()
     plaintext = os.environ.get("PLATFORM_GRPC_PLAINTEXT", "0") == "1"
     allow_public_plaintext = os.environ.get("PLATFORM_GRPC_ALLOW_PUBLIC_PLAINTEXT") == "1"
     endpoint = validate_endpoint(os.environ.get("PLATFORM_GRPC_ENDPOINT", ""), plaintext=plaintext,
@@ -394,7 +409,7 @@ def upload(metadata, proto_root=Path(".ci/platform-proto"), timeout=60, publish_
                 catalog = None if publish_response_only else services.SoftwareCatalogServiceStub(channel)
                 return transfer(services.SoftwarePublishServiceStub(channel), catalog,
                                 messages, archive, identity, os.environ.get("PLATFORM_UPLOAD_TOKEN", ""),
-                                before_publish=lambda: check_current_head(identity), timeout=timeout,
+                                before_publish=check_source, timeout=timeout,
                                 upload_timeout=upload_timeout,
                                 after_publish=(lambda: confirm_manifest(public_base, identity, timeout=timeout)) if public_base else None)
 
