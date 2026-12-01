@@ -5,11 +5,6 @@ on:
     branches: ['**']
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
-    inputs:
-      recover_v041:
-        description: 续传 v0.4.1 标签流水线的原始 ARM64 安装包
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -27,7 +22,7 @@ defaults:
 jobs:
   build:
     name: ${{ matrix.arch }} 原生编译与完整测试
-    if: ${{ !inputs.recover_v041 && (github.event_name != 'push' || !github.event.deleted) }}
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     # 两个架构没有相互依赖，失败也继续保留另一架构的真实验证结果。
@@ -263,125 +258,10 @@ jobs:
           path: ${{ runner.temp }}/lower-package
       - name: 通过 gRPC 入库和发布正式版
         env:
-          PLATFORM_STREAM_UPLOAD_TIMEOUT: '300'
+          PLATFORM_STREAM_UPLOAD_TIMEOUT: '1800'
           PLATFORM_UPLOAD_TOKEN: ${{ secrets.PLATFORM_UPLOAD_TOKEN }}
           PLATFORM_GRPC_ENDPOINT: ${{ vars.PLATFORM_GRPC_ENDPOINT }}
           PLATFORM_GRPC_PLAINTEXT: ${{ vars.PLATFORM_GRPC_PLAINTEXT }}
           PLATFORM_GRPC_ALLOW_PUBLIC_PLAINTEXT: ${{ vars.PLATFORM_GRPC_ALLOW_PUBLIC_PLAINTEXT }}
           PLATFORM_GRPC_CA_B64: ${{ secrets.PLATFORM_GRPC_CA_B64 }}
         run: bash script/github/publish.sh
-
-  recover-v041:
-    name: 续传并补发 v0.4.1 ARM64 原安装包
-    needs: checks
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.recover_v041
-      && github.repository == 'CcooLcyy/MskDSP' && github.ref == 'refs/heads/0.4.1'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    environment: ci
-    concurrency:
-      group: lower-publish-stable-arm64
-      queue: max
-    permissions:
-      contents: read
-      actions: read
-    env:
-      STABLE_TAG: v0.4.1
-      STABLE_SHA: b33a16023347bdd3ff2524406e321494bb56af35
-      SOURCE_RUN: '46589984052'
-      SOURCE_RUN_NUMBER: '212'
-      ARTIFACT_ID: '15459344193'
-      ARTIFACT_SHA256: 38fda8a46d1e54fccf5f648eb91454f0c6cdb426cff02e965e629d247d06b4a9
-    steps:
-      - name: 检出发布工具
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - name: 核对并取回原始 ARM64 安装包
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions"
-          gh api "$api/runs/$SOURCE_RUN" | jq -e --arg tag "$STABLE_TAG" --arg sha "$STABLE_SHA" \
-            --arg repo "$GITHUB_REPOSITORY" --argjson run_number "$SOURCE_RUN_NUMBER" '
-              .event == "push" and .head_branch == $tag and .head_sha == $sha
-              and .head_repository.full_name == $repo and .path == ".github/workflows/ci.yml"
-              and .run_attempt == 1 and .run_number == $run_number and .conclusion == "failure"
-            ' >/dev/null
-          gh api "$api/runs/$SOURCE_RUN/attempts/1/jobs" | jq -e '
-            [.jobs[] | select(.conclusion == "success") | .name] as $passed
-            | ((["x64 原生编译与完整测试", "arm64 原生编译与完整测试",
-                 "网络、安装器与发布契约检查", "x64 原生镜像与安装包", "arm64 原生镜像与安装包"] - $passed) == [])
-              and any(.jobs[]; .name == "发布 ARM64 Stable 到平台"
-                and any(.steps[]; .name == "通过 gRPC 入库和发布正式版" and .conclusion == "failure"))
-          ' >/dev/null
-          tag_ref="refs/tags/$STABLE_TAG^{}"
-          test "$(git ls-remote --exit-code origin "$tag_ref")" = "$(printf '%s\t%s' "$STABLE_SHA" "$tag_ref")"
-          gh api "$api/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/lower-stable.zip"
-          echo "$ARTIFACT_SHA256  $RUNNER_TEMP/lower-stable.zip" | sha256sum --check
-          unzip -q "$RUNNER_TEMP/lower-stable.zip" 'lower-package-arm64.tar' -d "$RUNNER_TEMP"
-          tar -xf "$RUNNER_TEMP/lower-package-arm64.tar" release/arm64
-
-      - name: 准备平台发布依赖
-        run: |
-          python3 -m venv "$RUNNER_TEMP/lower-recovery-python"
-          source "$RUNNER_TEMP/lower-recovery-python/bin/activate"
-          python -m pip install grpcio grpcio-tools
-          python -B script/gitlab/init_platform_proto.py
-
-      - name: 校验 SHA256 并续传到平台 Stable
-        env:
-          PLATFORM_UPLOAD_TOKEN: ${{ secrets.PLATFORM_UPLOAD_TOKEN }}
-          PLATFORM_GRPC_ENDPOINT: ${{ vars.PLATFORM_GRPC_ENDPOINT }}
-          PLATFORM_GRPC_PLAINTEXT: ${{ vars.PLATFORM_GRPC_PLAINTEXT }}
-          PLATFORM_GRPC_ALLOW_PUBLIC_PLAINTEXT: ${{ vars.PLATFORM_GRPC_ALLOW_PUBLIC_PLAINTEXT }}
-          PLATFORM_GRPC_CA_B64: ${{ secrets.PLATFORM_GRPC_CA_B64 }}
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/lower-recovery-python/bin/activate"
-          if [[ -n "${PLATFORM_GRPC_CA_B64:-}" ]]; then
-            umask 077
-            export PLATFORM_GRPC_CA_FILE="$RUNNER_TEMP/lower-recovery-ca.pem"
-            printf '%s' "$PLATFORM_GRPC_CA_B64" | base64 -d > "$PLATFORM_GRPC_CA_FILE"
-            trap 'rm -f -- "$PLATFORM_GRPC_CA_FILE"' EXIT
-          fi
-          PYTHONPATH=script/gitlab python -B - <<'PY'
-          import os
-          from pathlib import Path
-          import subprocess
-
-          from init_platform_proto import public_protocol_environment
-          from platform_client import load_frozen_archive, publish_archive, read_frozen_metadata
-
-          repository = "https://github.com/CcooLcyy/MskDSP"
-          expected = {
-              "version": "0.4.1",
-              "package_version": "0.4.1-linux-arm64",
-              "platform": "linux-arm64",
-              "channel": "stable",
-              "source_repository": repository,
-              "source_ref": os.environ["STABLE_TAG"],
-              "source_sha": os.environ["STABLE_SHA"],
-              "pipeline_id": os.environ["SOURCE_RUN"],
-              "pipeline_iid": os.environ["SOURCE_RUN_NUMBER"],
-              "github_run_attempt": "1",
-          }
-          path, data, fields = read_frozen_metadata(Path("release/arm64/metadata.json"))
-          if any(data.get(field) != value for field, value in expected.items()):
-              raise SystemExit("下位机原安装包身份与正式标签流水线不一致")
-          archive, identity = load_frozen_archive(path, data, fields)
-
-          def check_source():
-              ref = "refs/tags/" + expected["source_ref"] + "^{}"
-              result = subprocess.run(["git", "ls-remote", "--exit-code", repository + ".git", ref],
-                                      env=public_protocol_environment(os.environ),
-                                      capture_output=True, text=True, timeout=60, check=True)
-              if result.stdout.strip() != expected["source_sha"] + "\t" + ref:
-                  raise SystemExit("远端正式标签与原安装包提交不一致")
-
-          result = publish_archive(archive, identity, check_source, publish_response_only=True, upload_timeout=1800)
-          print("下位机 Stable 发布完成：package_id=" + result["package_id"])
-          PY
