@@ -91,7 +91,8 @@ grpc::Status parseEndpoint(const IEC104Proto::Endpoint& ep, bool allowAny, tcp::
 }
 }  // namespace
 
-TcpLink::TcpLink(IEC104Proto::LinkConfig config) : config_(normalizeConfig(config)) {}
+TcpLink::TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming) :
+  config_(normalizeConfig(config)), alarmTiming_(alarmTiming) {}
 
 TcpLink::~TcpLink() {
   Stop();
@@ -183,6 +184,8 @@ void TcpLink::Stop() {
   {
     std::lock_guard<std::mutex> lock(mu_);
     session_.reset();
+    currentSessionTransferring_ = false;
+    alarmTimer_.cancel();
     acceptor_.reset();
     resolver_.reset();
     reconnectTimer_.reset();
@@ -334,7 +337,14 @@ void TcpLink::SetConnectionStateCallback(ConnectionStateCallback cb) {
   onConnectionState_ = std::move(cb);
 }
 
+void TcpLink::SetAlarmCallbacks(AlarmRaisedCallback onRaised, StartDtCallback onStartDt) {
+  std::lock_guard<std::mutex> lock(mu_);
+  onAlarmRaised_ = std::move(onRaised);
+  onStartDt_ = std::move(onStartDt);
+}
+
 void TcpLink::run(std::stop_token st) {
+  ioStopToken_ = st;
   boost::asio::executor_work_guard<boost::asio::io_context::executor_type> guard(io_.get_executor());
   std::stop_callback cb(st, [this]() {
     boost::system::error_code ec;
@@ -346,6 +356,13 @@ void TcpLink::run(std::stop_token st) {
     }
     io_.stop();
   });
+  if (st.stop_requested()) {
+    return;
+  }
+
+  if (config_.role() == IEC104Proto::ROLE_CLIENT || config_.require_peer_online()) {
+    armAlarm(mskdsp::alarm::Kind::Iec104ConnectTimeout, alarmTiming_.firstStartDt);
+  }
 
   if (config_.role() == IEC104Proto::ROLE_SERVER) {
     if (!acceptor_) {
@@ -361,10 +378,13 @@ void TcpLink::run(std::stop_token st) {
 }
 
 void TcpLink::startAccept() {
-  if (!acceptor_) {
+  if (!acceptor_ || ioStopToken_.stop_requested()) {
     return;
   }
-  acceptor_->async_accept([this](const boost::system::error_code& ec, tcp::socket socket) {
+  acceptor_->async_accept([this, stop = ioStopToken_](const boost::system::error_code& ec, tcp::socket socket) {
+    if (stop.stop_requested()) {
+      return;
+    }
     if (ec) {
       if (ec != boost::asio::error::operation_aborted) {
         LOG_WARNING("IEC104 接收连接失败: conn_name={}, 错误={}", config_.conn_name(), ec.message());
@@ -407,27 +427,7 @@ void TcpLink::startAccept() {
     }
 
     auto newSession = std::make_shared<TcpSession>(io_, config_, false);
-    newSession->SetConnectionStateCallback(
-        [this, weakSession = std::weak_ptr<TcpSession>(newSession)](IEC104Proto::ConnectionState state) {
-          if (auto session = weakSession.lock()) {
-            handleSessionConnectionState(session, state);
-          }
-        });
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (session_) {
-        session_->Stop();
-      }
-      session_ = newSession;
-      session_->SetPointValueCallback(onPointValue_);
-      session_->SetInterrogationSnapshotProvider(interrogationSnapshotProvider_);
-      session_->SetActivationSnapshotProvider(activationSnapshotProvider_);
-      session_->SetSoeReplayProvider(soeReplayProvider_);
-      session_->SetSoeAcknowledgedCallback(onSoeAcknowledged_);
-      session_->SetTimeSyncCallback(onTimeSync_);
-      session_->SetCommandCallback(onCommand_);
-      session_->SetCommandExecutionModeCallback(onCommandExecutionMode_);
-    }
+    setSession(newSession);
     newSession->Start(std::move(socket));
 
     startAccept();
@@ -438,7 +438,7 @@ void TcpLink::startConnect() {
   if (!resolver_) {
     return;
   }
-  if (thread_.get_stop_token().stop_requested()) {
+  if (ioStopToken_.stop_requested()) {
     return;
   }
   setConnectionState(IEC104Proto::CONNECTION_STATE_CONNECTING);
@@ -446,7 +446,10 @@ void TcpLink::startConnect() {
   auto host = config_.remote().ip();
   auto port = std::to_string(config_.remote().port());
 
-  resolver_->async_resolve(host, port, [this](const boost::system::error_code& ec, tcp::resolver::results_type results) {
+  resolver_->async_resolve(host, port, [this, stop = ioStopToken_](const boost::system::error_code& ec, tcp::resolver::results_type results) {
+    if (stop.stop_requested()) {
+      return;
+    }
     if (ec) {
       LOG_WARNING("IEC104 解析远端地址失败: conn_name={}, 远端={}:{}, 错误={}",
                   config_.conn_name(),
@@ -457,7 +460,10 @@ void TcpLink::startConnect() {
       return;
     }
     auto sock = std::make_shared<tcp::socket>(io_);
-    asio::async_connect(*sock, results, [this, sock](const boost::system::error_code& ec, const tcp::endpoint&) {
+    asio::async_connect(*sock, results, [this, sock, stop](const boost::system::error_code& ec, const tcp::endpoint&) {
+      if (stop.stop_requested()) {
+        return;
+      }
       if (ec) {
         LOG_WARNING("IEC104 连接远端失败: conn_name={}, 远端={}:{}, 错误={}",
                     config_.conn_name(),
@@ -486,28 +492,7 @@ void TcpLink::startConnect() {
                  remote.port());
       }
       auto newSession = std::make_shared<TcpSession>(io_, config_, true);
-      newSession->SetClosedCallback([this]() { scheduleReconnect(kDefaultReconnectDelay); });
-      newSession->SetConnectionStateCallback(
-          [this, weakSession = std::weak_ptr<TcpSession>(newSession)](IEC104Proto::ConnectionState state) {
-            if (auto session = weakSession.lock()) {
-              handleSessionConnectionState(session, state);
-            }
-          });
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (session_) {
-          session_->Stop();
-        }
-        session_ = newSession;
-        session_->SetPointValueCallback(onPointValue_);
-        session_->SetInterrogationSnapshotProvider(interrogationSnapshotProvider_);
-        session_->SetActivationSnapshotProvider(activationSnapshotProvider_);
-        session_->SetSoeReplayProvider(soeReplayProvider_);
-        session_->SetSoeAcknowledgedCallback(onSoeAcknowledged_);
-        session_->SetTimeSyncCallback(onTimeSync_);
-        session_->SetCommandCallback(onCommand_);
-        session_->SetCommandExecutionModeCallback(onCommandExecutionMode_);
-      }
+      setSession(newSession);
       newSession->Start(std::move(*sock));
     });
   });
@@ -517,7 +502,7 @@ void TcpLink::scheduleReconnect(std::chrono::milliseconds delay) {
   if (config_.role() != IEC104Proto::ROLE_CLIENT) {
     return;
   }
-  if (thread_.get_stop_token().stop_requested()) {
+  if (ioStopToken_.stop_requested()) {
     return;
   }
   setConnectionState(IEC104Proto::CONNECTION_STATE_CONNECTING);
@@ -526,8 +511,8 @@ void TcpLink::scheduleReconnect(std::chrono::milliseconds delay) {
   }
   reconnectTimer_->expires_after(delay);
   LOG_DEBUG("IEC104 计划重连: conn_name={}, delay_ms={}", config_.conn_name(), delay.count());
-  reconnectTimer_->async_wait([this](const boost::system::error_code& ec) {
-    if (ec) {
+  reconnectTimer_->async_wait([this, stop = ioStopToken_](const boost::system::error_code& ec) {
+    if (ec || stop.stop_requested()) {
       return;
     }
     startConnect();
@@ -535,8 +520,80 @@ void TcpLink::scheduleReconnect(std::chrono::milliseconds delay) {
 }
 
 void TcpLink::setSession(std::shared_ptr<TcpSession> session) {
+  const std::weak_ptr<TcpSession> weakSession(session);
+  session->SetConnectionStateCallback([this, weakSession](IEC104Proto::ConnectionState state) {
+    if (auto current = weakSession.lock()) {
+      handleSessionConnectionState(current, state);
+    }
+  });
+  session->SetDataTransferCallback([this, weakSession](bool active) {
+    if (auto current = weakSession.lock()) {
+      handleSessionDataTransfer(current, active);
+    }
+  });
+  if (config_.role() == IEC104Proto::ROLE_CLIENT) {
+    session->SetClosedCallback([this, weakSession, stop = ioStopToken_]() {
+      if (auto closed = weakSession.lock(); !stop.stop_requested() && closed && closed == this->session()) {
+        scheduleReconnect(kDefaultReconnectDelay);
+      }
+    });
+  }
+
   std::lock_guard<std::mutex> lock(mu_);
+  if (session_) {
+    markSessionInterrupted();
+    session_->Stop();
+  }
   session_ = std::move(session);
+  session_->SetPointValueCallback(onPointValue_);
+  session_->SetInterrogationSnapshotProvider(interrogationSnapshotProvider_);
+  session_->SetActivationSnapshotProvider(activationSnapshotProvider_);
+  session_->SetSoeReplayProvider(soeReplayProvider_);
+  session_->SetSoeAcknowledgedCallback(onSoeAcknowledged_);
+  session_->SetTimeSyncCallback(onTimeSync_);
+  session_->SetCommandCallback(onCommand_);
+  session_->SetCommandExecutionModeCallback(onCommandExecutionMode_);
+}
+
+void TcpLink::handleSessionDataTransfer(const std::shared_ptr<TcpSession>& session, bool active) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (session_ != session || ioStopToken_.stop_requested()) {
+    return;
+  }
+  currentSessionTransferring_ = active;
+  if (!active) {
+    return;
+  }
+  // 已进入就绪队列的旧定时器即使取消也可能返回成功，版本号使其失效。
+  ++alarmGeneration_;
+  alarmTimer_.cancel();
+  if (onStartDt_) {
+    onStartDt_();
+  }
+}
+
+void TcpLink::markSessionInterrupted() {
+  if (!currentSessionTransferring_ || ioStopToken_.stop_requested()) {
+    return;
+  }
+  currentSessionTransferring_ = false;
+  armAlarm(mskdsp::alarm::Kind::Iec104Interrupted, alarmTiming_.interruption);
+}
+
+void TcpLink::armAlarm(mskdsp::alarm::Kind kind, std::chrono::steady_clock::duration timeout) {
+  const auto generation = ++alarmGeneration_;
+  alarmTimer_.expires_after(timeout);
+  alarmTimer_.async_wait([this, stop = ioStopToken_, generation, kind](const boost::system::error_code& ec) {
+    if (ec || stop.stop_requested() || generation != alarmGeneration_) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!stop.stop_requested() && !currentSessionTransferring_ && onAlarmRaised_) {
+      LOG_WARNING("IEC104 链路告警触发: conn_name={}, 告警={}", config_.conn_name(),
+                  kind == mskdsp::alarm::Kind::Iec104Interrupted ? "链路中断" : "建链超时");
+      onAlarmRaised_(kind);
+    }
+  });
 }
 
 void TcpLink::handleSessionConnectionState(const std::shared_ptr<TcpSession>& session,
@@ -544,12 +601,15 @@ void TcpLink::handleSessionConnectionState(const std::shared_ptr<TcpSession>& se
   ConnectionStateCallback callback;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!session_ || session_.get() != session.get()) {
+    if (session_ != session || ioStopToken_.stop_requested()) {
       LOG_DEBUG("IEC104 忽略非当前会话的连接状态回调: conn_name={}, 状态={}",
                 config_.conn_name(),
                 state == IEC104Proto::CONNECTION_STATE_CONNECTED ? "已连接" :
                     state == IEC104Proto::CONNECTION_STATE_CONNECTING ? "连接中" : "已断开");
       return;
+    }
+    if (state == IEC104Proto::CONNECTION_STATE_DISCONNECTED) {
+      markSessionInterrupted();
     }
     if (connectionState_ == state) {
       return;

@@ -173,6 +173,9 @@ private:
     MqttKey mqttKey;
     uint32_t connId = 0;
     uint64_t communicationGeneration = 0;
+    uint32_t failedAcquisitionRounds = 0;
+    // 每次启动后的首轮有效采样也检查上次运行是否遗留活动告警。
+    bool acquisitionRecoveryPending = true;
     // 按连接串行发布，避免一个连接等待 DataCenter 时阻塞其他连接心跳。
     std::shared_ptr<std::mutex> communicationPublishMutex = std::make_shared<std::mutex>();
     ModbusRTUProto::LinkState state = ModbusRTUProto::LINK_STATE_STOPPED;

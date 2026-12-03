@@ -202,6 +202,10 @@ target_link_libraries(configDatabase_test PRIVATE
 
 mskdsp_add_isolated_test(configDatabase_test)
 
+add_executable(alarm_store_test alarm_store_test.cc)
+target_link_libraries(alarm_store_test PRIVATE GTest::gtest_main moduleManager)
+mskdsp_add_isolated_test(alarm_store_test)
+
 add_executable(decimal20_test
   decimal20_test.cc
 )

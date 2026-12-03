@@ -35,6 +35,7 @@
 
 #include "Logger.h"
 #include "ModuleInterface.h"
+#include "AlarmService.h"
 #include "ModuleManager.pb.h"
 #include "ModuleManagerGrpcService.h"
 #include "mskdsp/ConfigDatabase.h"
@@ -867,8 +868,9 @@ bool validateManifest(const ModuleManagerProto::ModuleManifest &manifest, const 
 
 namespace ModuleManager {
 ModuleManager::ModuleManager() :
+  ModuleInterface::ModuleInterface(),
   moduleManagerService_(std::make_shared<ModuleManagerServiceImpl>()),
-  ModuleInterface::ModuleInterface() {
+  alarmService_(mskdsp::alarm::MakeService()) {
   initLibInfo(moduleManagerLibInfo);
   releasePort(metaData_.outerGRPCServer);
   metaData_.outerGRPCServer = std::string("0.0.0.0:17000");
@@ -897,7 +899,7 @@ void ModuleManager::start(std::stop_token stopToken) {
   logElapsed("模块管理器注入到服务完成");
   auto grpcBuildBegin = std::chrono::steady_clock::now();
   LOG_INFO("开始构建 gRPC 服务");
-  grpcServerBuilder(moduleManagerService_);
+  grpcServerBuilder(std::vector<std::shared_ptr<grpc::Service>>{moduleManagerService_, alarmService_});
   LOG_INFO("完成构建 gRPC 服务，耗时: {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grpcBuildBegin).count());
   logElapsed("gRPC 服务构建完成");
   logLoadedRuntimeLibs("gRPC 服务启动后", metaData_.name, true);
@@ -920,6 +922,7 @@ void ModuleManager::start(std::stop_token stopToken) {
   while (!stopToken.stop_requested()) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
   }
+  shutdownServers();
 }
 void ModuleManager::ensureModuleInfos() {
   if (moduleInfosBuilding_.load()) {

@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <format>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "AlarmService.h"
 #include "IEC104LinkStore.h"
 #include "IEC104PointTableStore.h"
 #include "IEC104SoeStore.h"
@@ -25,6 +27,13 @@ grpc::Status makeNotFound(const std::string &connName) {
 constexpr uint32_t kMaxAsduBytes = 249;
 constexpr uint32_t kMinMeasuredValueAsduBytes = 21;
 constexpr const char *kDefaultTimeSyncTag = "__time_sync__";
+constexpr std::string_view kAlarmModuleName = "IEC104";
+
+void closeLinkAlarms(std::string_view connName, mskdsp::alarm::EndReason reason) {
+  using mskdsp::alarm::Kind;
+  mskdsp::alarm::Close(kAlarmModuleName, connName, Kind::Iec104Interrupted, reason);
+  mskdsp::alarm::Close(kAlarmModuleName, connName, Kind::Iec104ConnectTimeout, reason);
+}
 
 std::vector<std::string> buildDataCenterTags(const IEC104::PointTable &pointTable, const IEC104Proto::LinkConfig &config) {
   auto tags = pointTable.Tags();
@@ -73,6 +82,7 @@ void detachTransportCallbacks(TcpLink *transport) {
     return;
   }
   transport->SetConnectionStateCallback(nullptr);
+  transport->SetAlarmCallbacks({}, {});
   transport->SetPointValueCallback(nullptr);
   transport->SetInterrogationSnapshotProvider(nullptr);
   transport->SetSoeReplayProvider(nullptr);
@@ -953,6 +963,9 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
     if (oldConnName == newConnName) {
       return fillLinkInfoLocked(it->second, out);
     }
+    if (pendingCreateByName_.contains(oldConnName)) {
+      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路正在改名");
+    }
     if (linksByName_.contains(newConnName) ||
         pendingCreateByName_.contains(newConnName) ||
         reservedServerListenByName_.contains(newConnName)) {
@@ -968,6 +981,8 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
     if (it->second.CancelServerBindRetry()) {
       LOG_INFO("IEC104 链路改名，取消监听重试: conn_name={}", oldConnName);
     }
+    // 改名期间禁止用旧名称启动传输，避免旧回调在告警来源迁移后重新创建旧来源。
+    pendingCreateByName_.insert(oldConnName);
     pendingCreateByName_.insert(newConnName);
     reservedRenameName = true;
     expectedConnId = it->second.connId;
@@ -975,11 +990,12 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
     pointTablesConfig = dumpPointTablesConfigLocked();
   }
 
-  auto releaseRenameReservation = [this, &newConnName, &reservedRenameName]() {
+  auto releaseRenameReservation = [this, &oldConnName, &newConnName, &reservedRenameName]() {
     if (!reservedRenameName) {
       return;
     }
     std::lock_guard<std::mutex> lock(mu_);
+    pendingCreateByName_.erase(oldConnName);
     pendingCreateByName_.erase(newConnName);
     reservedRenameName = false;
   };
@@ -1067,6 +1083,7 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
 
   {
     std::lock_guard<std::mutex> lock(mu_);
+    pendingCreateByName_.erase(oldConnName);
     pendingCreateByName_.erase(newConnName);
     reservedRenameName = false;
 
@@ -1100,6 +1117,7 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
     if (!status.ok()) {
       return status;
     }
+    mskdsp::alarm::RenameSource(kAlarmModuleName, oldConnName, newConnName);
   }
 
   LOG_INFO("IEC104 链路改名成功: old_conn_name={}, new_conn_name={}, conn_id={}",
@@ -1281,6 +1299,9 @@ grpc::Status LinkManager::startLink(const std::string &connName, StartMode mode,
   if (it == linksByName_.end()) {
     return makeNotFound(connName);
   }
+  if (pendingCreateByName_.contains(connName)) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路正在改名");
+  }
   auto &link = it->second;
   // 重试名单在锁外遍历。真正启动前在锁内再次检查，避免重新启动已取消重试的链路。
   if (mode == StartMode::Retry && (!retrySince || link.serverBindRetrySince != retrySince)) {
@@ -1331,6 +1352,14 @@ grpc::Status LinkManager::startLink(const std::string &connName, StartMode mode,
   detachTransportCallbacks(link.transport.get());
   staleTransport = std::move(link.transport);
   link.transport = std::make_unique<TcpLink>(link.config);
+  link.transport->SetAlarmCallbacks([name = connName](mskdsp::alarm::Kind kind) {
+    const auto detail = kind == mskdsp::alarm::Kind::Iec104Interrupted
+                            ? "IEC104 链路意外中断后 5 秒内未恢复 STARTDT"
+                            : "IEC104 链路启动后 30 秒内未完成首次 STARTDT";
+    mskdsp::alarm::Raise(kAlarmModuleName, name, kind, detail);
+  }, [name = connName] {
+    closeLinkAlarms(name, mskdsp::alarm::EndReason::Recovered);
+  });
   configureTransportCallbacksLocked(connName, &link);
 
   boost::system::error_code bindError;
@@ -1409,6 +1438,10 @@ grpc::Status LinkManager::StopLink(const std::string &connName) {
     detachTimeSyncSubscribeLocked(&it->second, &timeSyncSubscribe);
     detachCommandSubscribeLocked(&it->second, &commandSubscribe);
     transport = std::move(it->second.transport);
+    if (transport) {
+      transport->SetAlarmCallbacks({}, {});
+    }
+    closeLinkAlarms(connName, mskdsp::alarm::EndReason::Stopped);
     it->second.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
     it->second.state = pendingDelete ? IEC104Proto::LINK_STATE_PENDING_DELETE : IEC104Proto::LINK_STATE_STOPPED;
   }
@@ -1450,6 +1483,9 @@ grpc::Status LinkManager::DeleteLink(const std::string &connName) {
   std::unordered_map<std::string, LinkRuntime>::node_type removedLink;
   std::lock_guard<std::mutex> lock(mu_);
   removedLink = linksByName_.extract(connName);
+  if (!removedLink.empty() && removedLink.mapped().transport) {
+    removedLink.mapped().transport->SetAlarmCallbacks({}, {});
+  }
   reservedServerListenByName_.erase(connName);
   status = saveLinksLocked();
   if (!status.ok()) {
@@ -1468,6 +1504,7 @@ grpc::Status LinkManager::DeleteLink(const std::string &connName) {
       return status;
     }
   }
+  mskdsp::alarm::DeleteSource(kAlarmModuleName, connName);
   return grpc::Status::OK;
 }
 

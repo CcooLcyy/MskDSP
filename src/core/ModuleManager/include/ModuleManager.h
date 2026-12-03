@@ -115,6 +115,7 @@ private:
   ModuleManagerProto::ModuleInfos moduleInfos_;
   std::vector<std::shared_ptr<LibInfo>> libInfoVec_;
   std::shared_ptr<ModuleManagerServiceImpl> moduleManagerService_;
+  std::shared_ptr<grpc::Service> alarmService_;
   ModuleManagerProto::ModuleInfos moduleConfig_;
   std::unordered_map<std::string, ModuleManagerProto::ModuleInfo> moduleInfoByName_;
   std::unordered_map<std::string, std::vector<std::string>> reverseDependencies_;

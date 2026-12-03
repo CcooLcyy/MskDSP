@@ -17,6 +17,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include "Alarm.grpc.pb.h"
+#include "AlarmService.h"
 #include "DataCenter_mock.grpc.pb.h"
 #include "ModbusRTULinkManager.h"
 #include "ModbusRTUSerialBus.h"
@@ -1361,6 +1363,106 @@ TEST(ModbusRtuLinkManagerTest, PollingQualityRetainsSampleAndRecoversAtSameValue
     EXPECT_EQ(updates[3].value().decimal_value(), updates[0].value().decimal_value());
     EXPECT_EQ(updates[4].ts_ms(), updates[3].ts_ms());
     EXPECT_EQ(updates[5].ts_ms(), updates[3].ts_ms());
+  }
+}
+
+// 验证：两种抄读方式在第三个失败轮触发告警，部分采样恢复，主动停止按已停止结束。
+TEST(ModbusRtuLinkManagerTest, AcquisitionAlarmFollowsCompletedRoundsInBothReadModes) {
+  const auto service = std::static_pointer_cast<AlarmProto::AlarmService::Service>(mskdsp::alarm::MakeService());
+  for (const auto mode : {ModbusRTUProto::READ_PLAN_MODE_POINT,
+                          ModbusRTUProto::READ_PLAN_MODE_EXPLICIT}) {
+    SCOPED_TRACE(mode);
+    ScopedPseudoTty pty;
+    ASSERT_TRUE(pty.ok()) << pty.error();
+    FakeDataCenterState state;
+    LinkManagerTestEnv env;
+    auto& mgr = env.mgr;
+    mgr.setDataCenterStub(MakeStub(&state));
+    const auto connName = "acquisition-alarm-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    auto request = MakeMinimalLinkReq(connName.c_str(), pty.slavePath().c_str(), 1);
+    auto* config = request.mutable_config();
+    config->set_poll_interval_ms(5);
+    auto* plan = config->mutable_read_plan();
+    plan->set_mode(mode);
+    if (mode == ModbusRTUProto::READ_PLAN_MODE_EXPLICIT) {
+      for (const auto address : {10, 11}) {
+        auto* block = plan->add_blocks();
+        block->set_function(ModbusRTUProto::FUNCTION_READ_HOLDING_REGISTERS);
+        block->set_start(address);
+        block->set_quantity(1);
+      }
+    }
+    ModbusRTUProto::LinkInfo info;
+    ASSERT_TRUE(mgr.UpsertLink(request, &info).ok());
+    ModbusRTUProto::UpsertPointTableRequest points;
+    points.set_conn_name(connName);
+    points.set_replace(true);
+    *points.add_points() = MakeHoldingRegisterPoint("first", 10);
+    *points.add_points() = MakeHoldingRegisterPoint("second", 11);
+    ASSERT_TRUE(mgr.UpsertPointTable(points).ok());
+    ASSERT_TRUE(mgr.StartLink(connName).ok());
+
+    const auto pollRound = [&](bool allowSample) {
+      size_t previousHeartbeats = 0;
+      for (int index = 0; index < 2; ++index) {
+        std::vector<uint8_t> frame;
+        if (!pty.readExact(&frame, 8, 1000)) return false;
+        if (index == 0) previousHeartbeats = state.GetPublishCount(info.conn_id(), "__communication_state");
+        auto response = allowSample && frame[3] == 10 ? std::vector<uint8_t>{1, 3, 2, 0, 42}
+                                                     : std::vector<uint8_t>{1, 0x83, 2};
+        ModbusRTU::SerialBus::appendCrc(&response);
+        if (!pty.writeAll(response)) return false;
+      }
+      return state.WaitForPublishCount(info.conn_id(), "__communication_state", previousHeartbeats + 1,
+                                       std::chrono::seconds(2));
+    };
+    const auto loadAlarms = [&](bool activeOnly) {
+      AlarmProto::ListAlarmsRequest query;
+      query.set_module("ModbusRTU");
+      query.set_active_only(activeOnly);
+      AlarmProto::ListAlarmsResponse page;
+      const auto status = service->ListAlarms(nullptr, &query, &page);
+      EXPECT_TRUE(status.ok()) << status.error_message();
+      std::vector<AlarmProto::AlarmRecord> alarms;
+      for (const auto& alarm : page.alarms()) {
+        if (alarm.connection() == connName) alarms.push_back(alarm);
+      }
+      return alarms;
+    };
+
+    ASSERT_TRUE(pollRound(false));
+    ASSERT_TRUE(pollRound(false));
+    EXPECT_TRUE(loadAlarms(false).empty());
+    ASSERT_TRUE(pollRound(true));
+    ASSERT_TRUE(pollRound(false));
+    ASSERT_TRUE(pollRound(false));
+    EXPECT_TRUE(loadAlarms(false).empty());
+    ASSERT_TRUE(pollRound(false));
+    auto alarms = loadAlarms(true);
+    ASSERT_EQ(alarms.size(), 1u);
+    EXPECT_EQ(alarms.front().kind(), AlarmProto::ALARM_KIND_RTU_ACQUISITION);
+    EXPECT_EQ(alarms.front().occurrences(), 3u);
+    const auto firstId = alarms.front().id();
+
+    ASSERT_TRUE(pollRound(false));
+    alarms = loadAlarms(true);
+    ASSERT_EQ(alarms.size(), 1u);
+    EXPECT_EQ(alarms.front().id(), firstId);
+    EXPECT_EQ(alarms.front().occurrences(), 4u);
+    ASSERT_TRUE(pollRound(true));
+    EXPECT_TRUE(loadAlarms(true).empty());
+
+    ASSERT_TRUE(pollRound(false));
+    ASSERT_TRUE(pollRound(false));
+    ASSERT_TRUE(pollRound(false));
+    ASSERT_TRUE(mgr.StopLink(connName).ok());
+    alarms = loadAlarms(false);
+    ASSERT_EQ(alarms.size(), 2u);
+    EXPECT_EQ(alarms[0].occurrences(), 3u);
+    EXPECT_EQ(alarms[0].end_reason(), AlarmProto::ALARM_END_REASON_STOPPED);
+    EXPECT_EQ(alarms[1].id(), firstId);
+    EXPECT_EQ(alarms[1].end_reason(), AlarmProto::ALARM_END_REASON_RECOVERED);
   }
 }
 

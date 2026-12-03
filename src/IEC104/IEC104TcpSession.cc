@@ -269,6 +269,10 @@ void TcpSession::SetConnectionStateCallback(ConnectionStateCallback cb) {
   onConnectionState_ = std::move(cb);
 }
 
+void TcpSession::SetDataTransferCallback(DataTransferCallback cb) {
+  onDataTransfer_ = std::move(cb);
+}
+
 void TcpSession::SetClosedCallback(std::function<void()> cb) {
   onClosed_ = std::move(cb);
 }
@@ -2001,6 +2005,9 @@ void TcpSession::setDataTransferActive(bool active, const char *reason) {
   dataTransferActive_ = active;
   dataTransferGeneration_.fetch_add(1);
   dataTransferReady_.store(active);
+  if (onDataTransfer_) {
+    onDataTransfer_(active);
+  }
   if (active) {
     LOG_INFO("IEC104 数据传输已激活: conn_name={}, 原因={}", config_.conn_name(), reason);
     stopT0();

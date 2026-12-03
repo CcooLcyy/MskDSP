@@ -17,6 +17,7 @@
 #include <boost/system/error_code.hpp>
 #include <grpcpp/support/status.h>
 
+#include "AlarmService.h"
 #include "IEC104.pb.h"
 
 namespace IEC104 {
@@ -50,6 +51,11 @@ struct CommandResult {
   std::string reason;
 };
 
+struct LinkAlarmTiming {
+  std::chrono::steady_clock::duration interruption{std::chrono::seconds(5)};
+  std::chrono::steady_clock::duration firstStartDt{std::chrono::seconds(30)};
+};
+
 class TcpLink {
 public:
   using PointValueCallback = std::function<void(const PointValue&)>;
@@ -62,8 +68,10 @@ public:
   using CommandExecutionModeCallback =
       std::function<std::optional<IEC104Proto::CommandExecutionMode>(uint32_t)>;
   using ConnectionStateCallback = std::function<void(IEC104Proto::ConnectionState)>;
+  using AlarmRaisedCallback = std::function<void(mskdsp::alarm::Kind)>;
+  using StartDtCallback = std::function<void()>;
 
-  explicit TcpLink(IEC104Proto::LinkConfig config);
+  explicit TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming = {});
   ~TcpLink();
 
   TcpLink(const TcpLink&) = delete;
@@ -95,6 +103,8 @@ public:
   void SetCommandCallback(CommandCallback cb);
   void SetCommandExecutionModeCallback(CommandExecutionModeCallback cb);
   void SetConnectionStateCallback(ConnectionStateCallback cb);
+  // 回调在链路锁内发布，只做入队。清空回调后，旧链路不能再提交告警变化。
+  void SetAlarmCallbacks(AlarmRaisedCallback onRaised, StartDtCallback onStartDt);
 
 private:
   void run(std::stop_token st);
@@ -104,6 +114,9 @@ private:
   void scheduleReconnect(std::chrono::milliseconds delay);
   void handleSessionConnectionState(const std::shared_ptr<class TcpSession>& session,
                                     IEC104Proto::ConnectionState state);
+  void handleSessionDataTransfer(const std::shared_ptr<class TcpSession>& session, bool active);
+  void markSessionInterrupted();
+  void armAlarm(mskdsp::alarm::Kind kind, std::chrono::steady_clock::duration timeout);
   void setConnectionState(IEC104Proto::ConnectionState state);
 
   void setSession(std::shared_ptr<class TcpSession> session);
@@ -112,15 +125,20 @@ private:
   static IEC104Proto::LinkConfig normalizeConfig(const IEC104Proto::LinkConfig& in);
 
   IEC104Proto::LinkConfig config_;
+  const LinkAlarmTiming alarmTiming_;
   mutable std::mutex mu_;
   std::jthread thread_;
 
   boost::asio::io_context io_;
+  std::stop_token ioStopToken_;
+  boost::asio::steady_timer alarmTimer_{io_};
+  uint64_t alarmGeneration_ = 0;
   std::optional<boost::asio::ip::tcp::acceptor> acceptor_;
   std::optional<boost::asio::ip::tcp::resolver> resolver_;
   std::optional<boost::asio::steady_timer> reconnectTimer_;
 
   std::shared_ptr<TcpSession> session_;
+  bool currentSessionTransferring_ = false;
   IEC104Proto::ConnectionState connectionState_ = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
   PointValueCallback onPointValue_;
   SnapshotProvider interrogationSnapshotProvider_;
@@ -131,6 +149,8 @@ private:
   CommandCallback onCommand_;
   CommandExecutionModeCallback onCommandExecutionMode_;
   ConnectionStateCallback onConnectionState_;
+  AlarmRaisedCallback onAlarmRaised_;
+  StartDtCallback onStartDt_;
 };
 
 }  // namespace IEC104

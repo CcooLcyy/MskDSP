@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "AlarmService.h"
 #include "Logger.h"
 #include "ModbusRTULibInfo.h"
 #include "ModbusRegisterBool.hpp"
@@ -24,6 +25,10 @@
 namespace ModbusRTU {
 namespace {
 using CommunicationState = mskdsp::communication::State;
+using mskdsp::alarm::EndReason;
+using mskdsp::alarm::Kind;
+constexpr std::string_view kAlarmModule = "ModbusRTU";
+constexpr uint32_t kAcquisitionAlarmThreshold = 3;
 constexpr uint32_t kSampleNotTopical = DataCenterProto::QUALITY_FLAG_NOT_TOPICAL;
 constexpr uint32_t kSampleInvalid = DataCenterProto::QUALITY_FLAG_INVALID | kSampleNotTopical;
 
@@ -899,6 +904,31 @@ void LinkManager::setCommunicationState(
         (state != CommunicationState::Stopped && !running)) return;
     auto& link = it->second;
     connId = link.connId;
+    // 告警与通信心跳使用同一个已完成的轮询结果，入队前校验代次。
+    if (state == CommunicationState::Healthy) {
+      if (link.acquisitionRecoveryPending) {
+        mskdsp::alarm::Close(kAlarmModule, connName, Kind::RtuAcquisition, EndReason::Recovered);
+        if (link.failedAcquisitionRounds == kAcquisitionAlarmThreshold) {
+          LOG_INFO("ModbusRTU 采集告警恢复: conn_name={}", connName);
+        }
+        link.acquisitionRecoveryPending = false;
+      }
+      link.failedAcquisitionRounds = 0;
+    } else if (state == CommunicationState::Unhealthy) {
+      const bool continuing = link.failedAcquisitionRounds == kAcquisitionAlarmThreshold;
+      link.failedAcquisitionRounds = std::min(link.failedAcquisitionRounds + 1, kAcquisitionAlarmThreshold);
+      if (link.failedAcquisitionRounds == kAcquisitionAlarmThreshold) {
+        const std::string_view detail = link.pollingError.empty() ? "本轮没有有效采样"
+                                                                  : std::string_view(link.pollingError);
+        mskdsp::alarm::Raise(kAlarmModule, connName, Kind::RtuAcquisition, detail,
+                            continuing ? 1 : kAcquisitionAlarmThreshold);
+        link.acquisitionRecoveryPending = true;
+        if (!continuing) {
+          LOG_WARNING("ModbusRTU 采集告警触发: conn_name={}, 失败轮次={}, 原因={}",
+                      connName, link.failedAcquisitionRounds, detail);
+        }
+      }
+    }
     const auto localState = state == CommunicationState::Healthy
         ? ModbusRTUProto::COMMUNICATION_STATE_HEALTHY
         : state == CommunicationState::Unhealthy ? ModbusRTUProto::COMMUNICATION_STATE_UNHEALTHY
@@ -2006,6 +2036,7 @@ grpc::Status LinkManager::RenameLink(const std::string& oldConnName,
     }
   }
 
+  mskdsp::alarm::RenameSource(kAlarmModule, oldConnName, newConnName);
   LOG_INFO("ModbusRTU 链路改名成功: old_conn_name={}, new_conn_name={}, conn_id={}",
            oldConnName,
            newConnName,
@@ -2157,6 +2188,8 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
     link.bus = bus;
     link.state = ModbusRTUProto::LINK_STATE_RUNNING;
     const auto generation = ++link.communicationGeneration;
+    link.failedAcquisitionRounds = 0;
+    link.acquisitionRecoveryPending = true;
     link.communicationState = ModbusRTUProto::COMMUNICATION_STATE_UNSPECIFIED;
     clearLastErrorLocked(&link, LastErrorSource::kLifecycle);
     clearLastErrorLocked(&link, LastErrorSource::kCommand);
@@ -2187,7 +2220,11 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
 
 grpc::Status LinkManager::StopLink(const std::string& connName) {
   std::lock_guard mutationLock(pointTableMutationMu_);
-  return stopLink(connName, true);
+  auto status = stopLink(connName, true);
+  if (status.ok()) {
+    mskdsp::alarm::Close(kAlarmModule, connName, Kind::RtuAcquisition, EndReason::Stopped);
+  }
+  return status;
 }
 
 grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamplesNotTopical) {
@@ -2314,6 +2351,9 @@ grpc::Status LinkManager::DeleteLink(const std::string& connName) {
   if (!status.ok() && status.error_code() != grpc::StatusCode::NOT_FOUND) {
     return status;
   }
+  if (status.ok()) {
+    mskdsp::alarm::Close(kAlarmModule, connName, Kind::RtuAcquisition, EndReason::Stopped);
+  }
 
   grpc::Status dc = dataCenter_.DeleteConnection(connName);
   if (!dc.ok() && dc.error_code() != grpc::StatusCode::NOT_FOUND) {
@@ -2352,6 +2392,7 @@ grpc::Status LinkManager::DeleteLink(const std::string& connName) {
   if (!status.ok()) {
     return status;
   }
+  mskdsp::alarm::DeleteSource(kAlarmModule, connName);
   return grpc::Status::OK;
 }
 

@@ -61,6 +61,7 @@ public:
   using CommandCallback = TcpLink::CommandCallback;
   using CommandExecutionModeCallback = TcpLink::CommandExecutionModeCallback;
   using ConnectionStateCallback = std::function<void(IEC104Proto::ConnectionState)>;
+  using DataTransferCallback = std::function<void(bool)>;
 
   TcpSession(boost::asio::io_context& io, IEC104Proto::LinkConfig config, bool isClient);
   ~TcpSession();
@@ -90,6 +91,7 @@ public:
   void SetCommandCallback(CommandCallback cb);
   void SetCommandExecutionModeCallback(CommandExecutionModeCallback cb);
   void SetConnectionStateCallback(ConnectionStateCallback cb);
+  void SetDataTransferCallback(DataTransferCallback cb);
   void SetClosedCallback(std::function<void()> cb);
 
 private:
@@ -160,6 +162,7 @@ private:
   CommandCallback onCommand_;
   CommandExecutionModeCallback onCommandExecutionMode_;
   ConnectionStateCallback onConnectionState_;
+  DataTransferCallback onDataTransfer_;
   std::function<void()> onClosed_;
 
   struct PendingPointValue {

@@ -8,22 +8,29 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <poll.h>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "IEC104TcpLink.h"
 
 namespace {
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
+using namespace std::chrono_literals;
+using mskdsp::alarm::Kind;
 
 constexpr uint8_t kApduStart = 0x68;
 constexpr uint8_t kStartDtAct = 0x07;
 constexpr uint8_t kStartDtCon = 0x0B;
+constexpr uint8_t kStopDtAct = 0x13;
+constexpr uint8_t kStopDtCon = 0x23;
 constexpr uint8_t kTestFrAct = 0x43;
 
 uint16_t ReserveLoopbackPort() {
@@ -68,7 +75,7 @@ bool WaitReadable(tcp::socket &socket, std::chrono::milliseconds timeout) {
   return result > 0 && (pfd.revents & POLLIN) != 0;
 }
 
-bool ReadStartDtCon(tcp::socket &socket) {
+bool ReadUFrame(tcp::socket &socket, uint8_t control) {
   if (!WaitReadable(socket, std::chrono::milliseconds(2000))) {
     return false;
   }
@@ -76,8 +83,12 @@ bool ReadStartDtCon(tcp::socket &socket) {
   std::array<uint8_t, 6> frame{};
   boost::system::error_code ec;
   asio::read(socket, asio::buffer(frame), ec);
-  return !ec && frame[0] == kApduStart && frame[1] == 0x04 && frame[2] == kStartDtCon && frame[3] == 0x00 &&
+  return !ec && frame[0] == kApduStart && frame[1] == 0x04 && frame[2] == control && frame[3] == 0x00 &&
          frame[4] == 0x00 && frame[5] == 0x00;
+}
+
+bool ReadStartDtCon(tcp::socket &socket) {
+  return ReadUFrame(socket, kStartDtCon);
 }
 
 bool WaitForPeerClose(tcp::socket &socket, std::chrono::milliseconds timeout) {
@@ -96,14 +107,172 @@ bool WaitForPeerClose(tcp::socket &socket, std::chrono::milliseconds timeout) {
                         ec == asio::error::operation_aborted);
 }
 
-void SendStartDtAct(tcp::socket &socket) {
-  const std::array<uint8_t, 6> frame = {kApduStart, 0x04, kStartDtAct, 0x00, 0x00, 0x00};
+void SendUFrame(tcp::socket &socket, uint8_t control) {
+  const std::array<uint8_t, 6> frame = {kApduStart, 0x04, control, 0x00, 0x00, 0x00};
   boost::system::error_code ec;
   asio::write(socket, asio::buffer(frame), ec);
   ASSERT_FALSE(ec) << ec.message();
 }
 
+void SendStartDtAct(tcp::socket &socket) {
+  SendUFrame(socket, kStartDtAct);
+}
+
+struct AlarmEvents {
+  void Attach(IEC104::TcpLink &link) {
+    link.SetAlarmCallbacks([this](Kind kind) {
+      std::lock_guard lock(mu);
+      raised.push_back(kind);
+      changed.notify_all();
+    }, [this] {
+      std::lock_guard lock(mu);
+      ++started;
+      changed.notify_all();
+    });
+  }
+
+  bool WaitForRaised(size_t count, std::chrono::milliseconds timeout = 2s) {
+    std::unique_lock lock(mu);
+    return changed.wait_for(lock, timeout, [&] { return raised.size() >= count; });
+  }
+
+  bool WaitForStartDt(size_t count, std::chrono::milliseconds timeout = 2s) {
+    std::unique_lock lock(mu);
+    return changed.wait_for(lock, timeout, [&] { return started >= count; });
+  }
+
+  std::vector<Kind> Raised() {
+    std::lock_guard lock(mu);
+    return raised;
+  }
+
+  std::mutex mu;
+  std::condition_variable changed;
+  std::vector<Kind> raised;
+  size_t started = 0;
+};
+
 }  // namespace
+
+// 验证已完成 STARTDT 的链路断开后只告警一次，新的 TCP 连接完成 STARTDT 才恢复。
+TEST(IEC104TcpLinkTest, InterruptedAlarmWaitsForNewStartDt) {
+  const auto config = MakeServerConfig("");
+  AlarmEvents alarms;
+  IEC104::TcpLink link(config, {100ms, 100ms});
+  alarms.Attach(link);
+  ASSERT_TRUE(link.Start().ok());
+
+  auto first = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  SendStartDtAct(first.socket);
+  ASSERT_TRUE(ReadStartDtCon(first.socket));
+  ASSERT_TRUE(alarms.WaitForStartDt(1));
+  first.socket.close();
+
+  ASSERT_TRUE(alarms.WaitForRaised(1));
+  auto second = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  EXPECT_FALSE(alarms.WaitForStartDt(2, 150ms));
+  EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104Interrupted});
+  SendStartDtAct(second.socket);
+  ASSERT_TRUE(ReadStartDtCon(second.socket));
+  EXPECT_TRUE(alarms.WaitForStartDt(2));
+}
+
+// 验证替换正在传输的会话时，旧会话断开不会覆盖新会话的 STARTDT 状态。
+TEST(IEC104TcpLinkTest, ReplacementStartDtPreventsStaleSessionInterruption) {
+  const auto config = MakeServerConfig("");
+  AlarmEvents alarms;
+  IEC104::TcpLink link(config, {500ms, 100ms});
+  alarms.Attach(link);
+  ASSERT_TRUE(link.Start().ok());
+
+  auto first = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  SendStartDtAct(first.socket);
+  ASSERT_TRUE(ReadStartDtCon(first.socket));
+  auto replacement = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  SendStartDtAct(replacement.socket);
+  ASSERT_TRUE(ReadStartDtCon(replacement.socket));
+  ASSERT_TRUE(WaitForPeerClose(first.socket, 2s));
+  EXPECT_TRUE(alarms.WaitForStartDt(2));
+  EXPECT_FALSE(alarms.WaitForRaised(1, 650ms));
+
+  replacement.socket.close();
+  ASSERT_TRUE(alarms.WaitForRaised(1));
+  EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104Interrupted});
+}
+
+// 验证普通服务端可持续等主站，要求主站在线时单纯建立 TCP 连接不能避免首次 STARTDT 超时。
+TEST(IEC104TcpLinkTest, ServerFirstStartDtTimeoutRequiresOnlinePeerSetting) {
+  for (const bool requirePeerOnline : {false, true}) {
+    SCOPED_TRACE(requirePeerOnline);
+    auto config = MakeServerConfig("");
+    config.set_require_peer_online(requirePeerOnline);
+    AlarmEvents alarms;
+    IEC104::TcpLink link(config, {100ms, 100ms});
+    alarms.Attach(link);
+    ASSERT_TRUE(link.Start().ok());
+
+    auto client = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+    if (requirePeerOnline) {
+      ASSERT_TRUE(alarms.WaitForRaised(1));
+      EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104ConnectTimeout});
+    } else {
+      EXPECT_FALSE(alarms.WaitForRaised(1, 250ms));
+    }
+    SendStartDtAct(client.socket);
+    ASSERT_TRUE(ReadStartDtCon(client.socket));
+    EXPECT_TRUE(alarms.WaitForStartDt(1));
+  }
+}
+
+// 验证客户端默认检查首次 STARTDT 超时，无需启用服务端的在线配置。
+TEST(IEC104TcpLinkTest, ClientReportsFirstStartDtTimeoutByDefault) {
+  asio::io_context io;
+  tcp::acceptor acceptor(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+  IEC104Proto::LinkConfig config;
+  config.set_conn_name("client-timeout");
+  config.set_role(IEC104Proto::ROLE_CLIENT);
+  config.mutable_remote()->set_ip("127.0.0.1");
+  config.mutable_remote()->set_port(acceptor.local_endpoint().port());
+  AlarmEvents alarms;
+  IEC104::TcpLink link(config, {100ms, 100ms});
+  alarms.Attach(link);
+  ASSERT_TRUE(link.Start().ok());
+  ASSERT_TRUE(alarms.WaitForRaised(1));
+  EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104ConnectTimeout});
+}
+
+// 验证 STOPDT 后断开不会告警，主动停止链路也会取消等待中的告警定时器。
+TEST(IEC104TcpLinkTest, StopDtPausesInterruptionMonitoringAndLinkStopCancelsTimer) {
+  auto config = MakeServerConfig("");
+  config.set_require_peer_online(true);
+  AlarmEvents alarms;
+  std::promise<void> connectedAfterRestart;
+  IEC104::TcpLink link(config, {100ms, 1s});
+  alarms.Attach(link);
+  ASSERT_TRUE(link.Start().ok());
+
+  auto client = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  SendStartDtAct(client.socket);
+  ASSERT_TRUE(ReadStartDtCon(client.socket));
+  ASSERT_TRUE(alarms.WaitForStartDt(1));
+  SendUFrame(client.socket, kStopDtAct);
+  ASSERT_TRUE(ReadUFrame(client.socket, kStopDtCon));
+  client.socket.close();
+  EXPECT_FALSE(alarms.WaitForRaised(1, 250ms));
+
+  link.Stop();
+  auto connected = connectedAfterRestart.get_future();
+  link.SetConnectionStateCallback([&](IEC104Proto::ConnectionState state) {
+    if (state == IEC104Proto::CONNECTION_STATE_CONNECTED) {
+      connectedAfterRestart.set_value();
+    }
+  });
+  ASSERT_TRUE(link.Start().ok());
+  auto waiting = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  ASSERT_EQ(connected.wait_for(2s), std::future_status::ready);
+  link.Stop();
+  EXPECT_FALSE(alarms.WaitForRaised(1, 1100ms));
+}
 
 // 验证服务端 TcpLink 在无会话、建立会话和对端断开时报告连接状态。
 TEST(IEC104TcpLinkTest, ServerConnectionStateTracksAcceptedSession) {
