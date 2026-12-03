@@ -59,6 +59,9 @@ grpc::Status ValidateGroupConfig(const AGCProto::GroupConfig& config) {
   if (!status.ok()) {
     return status;
   }
+  if (!AGCProto::UpperLimitPolicy_IsValid(config.upper_limit_policy())) {
+    return makeInvalid("总有功超上限处理策略无效");
+  }
   if (config.p_cmd().mode() == AGCProto::VALUE_MODE_DELTA && config.p_cmd().delta_base() == AGCProto::DELTA_BASE_BASE_TAG) {
     status = validateNoReservedDefaultTag(config.p_cmd().base_tag(), "p_cmd.base_tag");
     if (!status.ok()) {

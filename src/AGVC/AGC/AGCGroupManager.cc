@@ -1209,7 +1209,12 @@ grpc::Status GroupManager::ExecuteCommand(
     }
     rejectedUnallocated = unrestricted->unallocatedKw;
   }
-  if (!rejectedUnallocated.IsZero()) {
+  const bool clampedAtUpperLimit =
+      config.upper_limit_policy() == AGCProto::UPPER_LIMIT_POLICY_CLAMP &&
+      (config.p_cmd().mode() == AGCProto::VALUE_MODE_ABSOLUTE ||
+       config.p_cmd().mode() == AGCProto::VALUE_MODE_UNSPECIFIED) &&
+      rejectedUnallocated > numeric::Zero() && output.unallocatedKw > numeric::Zero();
+  if (!rejectedUnallocated.IsZero() && !clampedAtUpperLimit) {
     response->set_status(DataCenterProto::COMMAND_REJECTED);
     if (rejectedUnallocated > numeric::Zero()) {
       response->set_reject_code(DataCenterProto::COMMAND_REJECT_OVER_UPPER_LIMIT);
@@ -1264,11 +1269,13 @@ grpc::Status GroupManager::ExecuteCommand(
     publishDefaultLimitPoints(groupName, "周期分配同步命令");
     response->set_status(DataCenterProto::COMMAND_ACCEPTED);
     response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSPECIFIED);
-    response->set_reason("AGC 周期分配模式已缓存命令，将按计算与命令周期下发");
-    LOG_INFO("AGC 周期分配模式缓存同步总有功命令: group_name={}, desired_total_kw={}, actual_target_kw={}, 计算周期={}秒, 命令周期={}秒",
+    response->set_reason(clampedAtUpperLimit ? "AGC 总有功命令已接受，将按计算与命令周期限幅下发"
+                                            : "AGC 周期分配模式已缓存命令，将按计算与命令周期下发");
+    LOG_INFO("AGC 周期分配模式缓存同步总有功命令: group_name={}, desired_total_kw={}, actual_target_kw={}, 上限限幅={}, 计算周期={}秒, 命令周期={}秒",
              groupName,
              output.desiredTotalKw.ToFixedString(),
              output.actualTargetKw.ToFixedString(),
+             clampedAtUpperLimit,
              config.calculation_execution_period_seconds(),
              config.command_control_period_seconds());
     return grpc::Status::OK;
@@ -1331,11 +1338,13 @@ grpc::Status GroupManager::ExecuteCommand(
 
   response->set_status(DataCenterProto::COMMAND_ACCEPTED);
   response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSPECIFIED);
-  response->set_reason("AGC 同步总有功命令已接受并执行");
-  LOG_INFO("AGC 已执行同步总有功命令: group_name={}, requested_kw={}, actual_target_kw={}",
+  response->set_reason(clampedAtUpperLimit ? "AGC 同步总有功命令已接受并限幅执行"
+                                          : "AGC 同步总有功命令已接受并执行");
+  LOG_INFO("AGC 已执行同步总有功命令: group_name={}, requested_kw={}, actual_target_kw={}, 上限限幅={}",
            groupName,
            output.desiredTotalKw.ToFixedString(),
-           output.actualTargetKw.ToFixedString());
+           output.actualTargetKw.ToFixedString(),
+           clampedAtUpperLimit);
   return grpc::Status::OK;
 }
 

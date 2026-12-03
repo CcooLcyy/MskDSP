@@ -1393,6 +1393,76 @@ TEST(AgcGroupManagerTest, 调节返回值等于接受控制值并保留质量时
   ASSERT_TRUE(mgr.StopGroup("g-accepted-command-echo").ok());
 }
 
+// 验证：两种模式都按策略处理总有功上越限，并在通信恢复后沿用最后一次接受的原请求。
+TEST(AgcGroupManagerTest, SynchronousAbsoluteUpperLimitPolicyPreservesAcceptedRequestInBothModes) {
+  for (const auto mode : {AGVC::kEventTriggered<AGCProto::ControlMode>, AGVC::kPeriodicAllocation<AGCProto::ControlMode>}) {
+    SCOPED_TRACE(mode);
+    for (const auto policy : {AGCProto::UPPER_LIMIT_POLICY_REJECT, AGCProto::UPPER_LIMIT_POLICY_CLAMP}) {
+      SCOPED_TRACE(policy);
+      constexpr auto kGroup = "g-command-upper-limit-policy";
+      constexpr auto kPublishTimeout = std::chrono::seconds(8);
+      const bool clamp = policy == AGCProto::UPPER_LIMIT_POLICY_CLAMP;
+      FakeDataCenterState state;
+      GroupManager manager("AGC");
+      manager.setDataCenterStub(MakeStub(&state));
+      auto request = MakeGroupReq(kGroup);
+      auto *config = request.mutable_config();
+      config->set_control_mode(mode);
+      if (mode == AGVC::kPeriodicAllocation<AGCProto::ControlMode>) {
+        config->set_calculation_execution_period_seconds(1);
+        config->set_command_control_period_seconds(4);
+      }
+      if (clamp) {
+        config->set_upper_limit_policy(policy);
+      }
+      config->mutable_outputs()->mutable_p_total_target()->set_tag("P_TARGET");
+      config->mutable_members(1)->mutable_communication_state()->set_tag("HEALTH2");
+      AGCProto::GroupInfo info;
+      ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+      const auto connId = info.conn_id();
+      ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1u));
+      PublishCommunication(&state, connId, "HEALTH2", 2);
+      ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 50));
+
+      ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 30).status(),
+                DataCenterProto::COMMAND_ACCEPTED);
+      ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 30));
+      ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", 30));
+      ASSERT_TRUE(WaitForLatestDouble(state, connId, "调节返回值", 30));
+
+      const auto firstMemberWrites = state.GetPublishCount(connId, "INV1_P_SET");
+      const auto response = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 120);
+      if (clamp) {
+        ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
+        EXPECT_DOUBLE_EQ(response.requested_value(), 120);
+        EXPECT_DOUBLE_EQ(response.accepted_value(), 50);
+        EXPECT_EQ(response.requested_value_decimal(), "120.00000000000000000000");
+        EXPECT_EQ(response.accepted_value_decimal(), "50.00000000000000000000");
+        ASSERT_TRUE(state.WaitForPublishCount(connId, "INV1_P_SET", firstMemberWrites + 1, kPublishTimeout));
+      } else {
+        EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+        EXPECT_EQ(response.reject_code(), DataCenterProto::COMMAND_REJECT_OVER_UPPER_LIMIT);
+        EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), firstMemberWrites);
+      }
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", clamp ? 50 : 30));
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", clamp ? 50 : 30));
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "调节返回值", clamp ? 120 : 30));
+
+      const auto belowLimit = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", -1);
+      EXPECT_EQ(belowLimit.status(), DataCenterProto::COMMAND_REJECTED);
+      EXPECT_EQ(belowLimit.reject_code(), DataCenterProto::COMMAND_REJECT_BELOW_LOWER_LIMIT);
+
+      PublishCommunication(&state, connId, "HEALTH2", 1);
+      ASSERT_TRUE(state.WaitForPublishCount(connId, "INV2_P_SET", 1, kPublishTimeout));
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", clamp ? 40 : 10));
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", clamp ? 80 : 20));
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", clamp ? 120 : 30));
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "调节返回值", clamp ? 120 : 30));
+      ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+    }
+  }
+}
+
 // 验证：实时命令输入会将工程量、质量与时间戳回显到调节返回值默认点。
 TEST(AgcGroupManagerTest, RealtimeCommandPublishesEngineeringCommandEcho) {
   FakeDataCenterState state;
@@ -2429,7 +2499,7 @@ TEST(AgcGroupManagerTest, CommunicationInterlocksAutomaticTuning) {
   ASSERT_TRUE(manager.StopTuning("g-health-tuning", &status).ok());
 }
 
-// 验证：周期模式同步增量命令接受后，反馈变化和通信重分配复用已接受目标。
+// 验证：限幅策略仍拒绝同步增量上越限，周期模式反馈变化和通信重分配复用先前接受的目标。
 TEST(AgcGroupManagerTest, DirectSynchronousDeltaKeepsAcceptedTargetAcrossFeedbackChanges) {
   FakeDataCenterState state;
   GroupManager manager("AGC");
@@ -2437,6 +2507,7 @@ TEST(AgcGroupManagerTest, DirectSynchronousDeltaKeepsAcceptedTargetAcrossFeedbac
   auto request = MakeGroupReq("g-health-direct-delta");
   auto *config = request.mutable_config();
   config->set_control_mode(AGVC::kPeriodicAllocation<AGCProto::ControlMode>);
+  config->set_upper_limit_policy(AGCProto::UPPER_LIMIT_POLICY_CLAMP);
   config->set_calculation_execution_period_seconds(1);
   config->set_command_control_period_seconds(4);
   config->mutable_p_cmd()->set_mode(AGCProto::VALUE_MODE_DELTA);
@@ -2453,6 +2524,10 @@ TEST(AgcGroupManagerTest, DirectSynchronousDeltaKeepsAcceptedTargetAcrossFeedbac
   const auto result = ExecuteDoubleCommand(&manager, "g-health-direct-delta", info.conn_id(), "P_CMD", 80);
   ASSERT_EQ(result.status(), DataCenterProto::COMMAND_ACCEPTED);
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "TOTAL_TARGET", 90));
+  const auto rejected = ExecuteDoubleCommand(&manager, "g-health-direct-delta", info.conn_id(), "P_CMD", 200);
+  EXPECT_EQ(rejected.status(), DataCenterProto::COMMAND_REJECTED);
+  EXPECT_EQ(rejected.reject_code(), DataCenterProto::COMMAND_REJECT_OVER_UPPER_LIMIT);
+  EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "调节返回值", 80));
   PublishDoublePoint(&state, info.conn_id(), "INV2_P_MEAS", 40);
   PublishCommunication(&state, info.conn_id(), "HEALTH1", 2);
   ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TOTAL", 40));
