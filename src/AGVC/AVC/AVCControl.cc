@@ -232,7 +232,9 @@ std::optional<ControlOutput> ComputeControlOutput(
   }
 
   Decimal desiredTotalQKvar;
-  if (isVoltageMode(config)) {
+  if (input.hasDesiredTotalOverride) {
+    desiredTotalQKvar = input.desiredTotalOverrideQKvar;
+  } else if (isVoltageMode(config)) {
     if (!input.hasVoltageCmdRaw) {
       LOG_DEBUG("AVC 控制计算跳过: group_name={}, 原因=尚未收到目标电压输入",
                 config.group_name());
@@ -341,10 +343,6 @@ std::optional<ControlOutput> ComputeControlOutput(
       }
       desiredTotalQKvar = *combined;
     }
-  }
-
-  if (input.hasDesiredTotalOverride) {
-    desiredTotalQKvar = input.desiredTotalOverrideQKvar;
   }
 
   const auto defaultOutput = ComputeDefaultPointOutput(config, input);
@@ -456,6 +454,8 @@ std::optional<ControlOutput> ComputeControlOutput(
               index < input.hasLastMemberTargetQKvar.size() &&
               input.hasLastMemberTargetQKvar[index]) {
             baseQKvar = input.lastMemberTargetQKvar[index];
+          } else if (input.useMeasuredAsMissingLastMemberTarget) {
+            baseQKvar = memberQMeasKvar[index];
           }
           break;
         case AVCProto::DELTA_BASE_CURRENT_MEAS:

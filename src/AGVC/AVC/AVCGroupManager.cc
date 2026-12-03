@@ -122,6 +122,7 @@ grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime& group, AVCPro
   }
   out->Clear();
   *out->mutable_config() = group.config;
+  out->mutable_config()->clear_local_voltage_policy();
   out->set_conn_id(group.connId);
   out->set_state(group.state);
   out->set_last_error(group.lastError);
@@ -253,6 +254,14 @@ grpc::Status GroupManager::restoreGroupFromConfig(const AVCProto::GroupConfig& c
 
   GroupRuntime runtime;
   runtime.config = config;
+  if (config.has_local_voltage_policy()) {
+    auto parsed = ParseLocalVoltagePolicy(config.local_voltage_policy());
+    if (!parsed) {
+      LOG_WARNING("AVC 忽略无效的持久化就地策略: group_name={}, 原因={}", config.group_name(), parsed.error());
+    } else {
+      runtime.localPolicy = std::move(*parsed);
+    }
+  }
   runtime.connId = connInfo.conn_id();
   runtime.state = restoredState;
   runtime.lastError.clear();
@@ -383,7 +392,12 @@ grpc::Status GroupManager::UpsertGroup(const AVCProto::UpsertGroupRequest& reque
         return makePreconditionFailed("控制组处于待删除状态");
       }
 
-      it->second.config = request.config();
+      auto replacement = request.config();
+      replacement.clear_local_voltage_policy();
+      if (it->second.config.has_local_voltage_policy()) {
+        *replacement.mutable_local_voltage_policy() = it->second.config.local_voltage_policy();
+      }
+      it->second.config = std::move(replacement);
       rebuildTagCache(&it->second);
       it->second.lastError.clear();
       fillGroupInfoLocked(it->second, out);
@@ -411,6 +425,7 @@ grpc::Status GroupManager::UpsertGroup(const AVCProto::UpsertGroupRequest& reque
       auto [pos, inserted] = groupsByName_.try_emplace(groupName);
       auto& group = pos->second;
       group.config = request.config();
+      group.config.clear_local_voltage_policy();
       group.connId = connInfo.conn_id();
       group.state = AVCProto::GROUP_STATE_STOPPED;
       group.lastError.clear();
@@ -581,6 +596,10 @@ void GroupManager::startThreadsLocked(const std::string& groupName, GroupRuntime
     return;
   }
   rebuildTagCache(group, true);
+  group->measurementStartMs = wallClockMillis();
+  if (group->config.has_local_voltage_policy()) {
+    group->remoteCommandCutoverMs = group->measurementStartMs;
+  }
 
   const auto connId = group->connId;
   auto tags = group->subscribeTags;
@@ -613,14 +632,14 @@ void GroupManager::startThreadsLocked(const std::string& groupName, GroupRuntime
 
         if (!cyclic) {
           while (true) {
-            trigger->signal.acquire();
+            const bool signaled = trigger->signal.try_acquire_for(std::chrono::seconds(1));
             if (st.stop_requested()) {
               break;
             }
-            if (!trigger->pending.exchange(false)) {
-              continue;
+            if (signaled && trigger->pending.exchange(false)) {
+              controlTick(groupName, trigger);
             }
-            controlTick(groupName, trigger);
+            localControlTick(groupName, trigger);
           }
           return;
         }
@@ -641,37 +660,39 @@ void GroupManager::startThreadsLocked(const std::string& groupName, GroupRuntime
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(calcPeriod));
         auto nextTick = std::chrono::steady_clock::now() + period;
+        auto nextLocalTick = std::chrono::steady_clock::now();
         while (!st.stop_requested()) {
+          if (std::chrono::steady_clock::now() >= nextLocalTick) {
+            localControlTick(groupName, trigger);
+            nextLocalTick = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+          }
           // 即使输入通知持续到达，也不能推迟已经到期的周期计算。
           if (std::chrono::steady_clock::now() >= nextTick) {
             controlTick(groupName, trigger);
             nextTick = std::chrono::steady_clock::now() + period;
             continue;
           }
-          if (trigger->signal.try_acquire_until(nextTick)) {
+          if (trigger->signal.try_acquire_until(std::min(nextTick, nextLocalTick))) {
             trigger->pending.store(false);
-            continue;
           }
-          controlTick(groupName, trigger);
-          nextTick = std::chrono::steady_clock::now() + period;
         }
       });
 
   group->dcSubscribeContext = std::make_shared<grpc::ClientContext>();
   auto ctx = group->dcSubscribeContext;
+  const bool remoteSnapshot = !group->config.has_local_voltage_policy() && group->remoteCommandCutoverMs == 0;
 
   group->dcSubscribeThread = ModuleManager::StartModuleThread(
       AVCLibInfo.LIB_NAME,
-      [this, groupName, ctx, connId, tags](std::stop_token st) {
+      [this, groupName, ctx, connId, tags, trigger, remoteSnapshot](std::stop_token st) {
         std::stop_callback cb(st, [&ctx]() { ctx->TryCancel(); });
 
-        // 启动订阅时先加载最新输入快照，避免量测在订阅线程建立前发布而丢失。
-        auto reader = dataCenter_.Subscribe(ctx.get(), connId, tags, true);
+        auto reader = dataCenter_.Subscribe(ctx.get(), connId, tags, remoteSnapshot);
         if (!reader) {
           LOG_ERROR("AVC 建立 DataCenter 订阅失败: group_name={}, conn_id={}, 标签数={}", groupName, connId, tags.size());
           return;
         }
-        LOG_INFO("AVC 已建立 DataCenter 订阅并加载初始快照: group_name={}, conn_id={}, 标签数={}",
+        LOG_INFO("AVC 已建立 DataCenter 实时订阅: group_name={}, conn_id={}, 标签数={}",
                  groupName,
                  connId,
                  tags.size());
@@ -685,10 +706,11 @@ void GroupManager::startThreadsLocked(const std::string& groupName, GroupRuntime
           {
             std::lock_guard<std::mutex> lock(mu_);
             auto it = groupsByName_.find(groupName);
-            if (it == groupsByName_.end()) {
+            if (it == groupsByName_.end() || it->second.controlTrigger != trigger) {
               break;
             }
-            if (!it->second.commandTag.empty() && update.dst_tag() == it->second.commandTag) {
+            const bool changed = handleUpdateLocked(&it->second, update);
+            if (changed && !it->second.commandTag.empty() && update.dst_tag() == it->second.commandTag) {
               publishCommandEcho = true;
               commandEchoConnId = it->second.connId;
               if (it->second.voltageMode) {
@@ -699,7 +721,7 @@ void GroupManager::startThreadsLocked(const std::string& groupName, GroupRuntime
                 commandEchoMode = it->second.config.q_total_cmd().mode();
               }
             }
-            if (handleUpdateLocked(&it->second, update)) {
+            if (changed) {
               requestControlLocked(groupName, &it->second, "订阅输入点更新", update.dst_tag());
             }
           }
@@ -712,7 +734,7 @@ void GroupManager::startThreadsLocked(const std::string& groupName, GroupRuntime
         if (!finishStatus.ok() && !st.stop_requested()) {
           std::lock_guard<std::mutex> lock(mu_);
           auto it = groupsByName_.find(groupName);
-          if (it != groupsByName_.end()) {
+          if (it != groupsByName_.end() && it->second.controlTrigger == trigger) {
             it->second.lastError = finishStatus.error_message();
           }
         }
@@ -774,9 +796,14 @@ grpc::Status GroupManager::StopGroup(const std::string& groupName) {
   std::shared_ptr<ControlTrigger> controlTrigger;
   bool pendingDelete = false;
   {
+    const auto outputMutex = findOutputMutex(groupName);
+    if (!outputMutex) {
+      return makeNotFound(groupName);
+    }
+    std::lock_guard publishLock(*outputMutex);
     std::lock_guard<std::mutex> lock(mu_);
     auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end()) {
+    if (it == groupsByName_.end() || it->second.outputMutex != outputMutex) {
       return makeNotFound(groupName);
     }
     dcSubscribeThread = std::move(it->second.dcSubscribeThread);
@@ -785,14 +812,7 @@ grpc::Status GroupManager::StopGroup(const std::string& groupName) {
     it->second.dcSubscribeContext.reset();
     pendingDelete = (it->second.state == AVCProto::GROUP_STATE_PENDING_DELETE);
     it->second.state = pendingDelete ? AVCProto::GROUP_STATE_PENDING_DELETE : AVCProto::GROUP_STATE_STOPPED;
-    it->second.hasLastDesiredTotalQKvar = false;
-    it->second.lastDesiredTotalQKvar = Decimal{};
-    it->second.commandRevision = 0;
-    it->second.directResolvedCommandRevision = 0;
-    it->second.hasDirectResolvedDesiredTotalQKvar = false;
-    it->second.directResolvedDesiredTotalQKvar = Decimal{};
-    std::fill(it->second.hasLastMemberTargetQKvar.begin(), it->second.hasLastMemberTargetQKvar.end(), false);
-    std::fill(it->second.lastMemberTargetQKvar.begin(), it->second.lastMemberTargetQKvar.end(), Decimal{});
+    resetControlSourceLocked(&it->second);
     it->second.hasLastCommandPublishedAt = false;
     it->second.lastCommandPublishedAt = std::chrono::steady_clock::time_point{};
   }
@@ -882,13 +902,21 @@ grpc::Status GroupManager::ExecuteCommand(
   const auto remoteTag = defaultPointTag(AVCProto::DEFAULT_POINT_KIND_REMOTE_OPERATION);
   const bool isFunctionPoint = request.dst().tag() == functionTag;
   const bool isRemotePoint = request.dst().tag() == remoteTag;
+  const auto outputMutex = findOutputMutex(groupName);
+  if (!outputMutex) {
+    response->set_status(DataCenterProto::COMMAND_REJECTED);
+    response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
+    response->set_reason("未找到 AVC 控制组");
+    return grpc::Status::OK;
+  }
   if (isFunctionPoint || isRemotePoint) {
     bool publishState = false;
     bool requestControl = false;
     {
+      std::lock_guard publishLock(*outputMutex);
       std::lock_guard<std::mutex> lock(mu_);
       auto it = groupsByName_.find(groupName);
-      if (it == groupsByName_.end()) {
+      if (it == groupsByName_.end() || it->second.outputMutex != outputMutex) {
         response->set_status(DataCenterProto::COMMAND_REJECTED);
         response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
         response->set_reason("未找到 AVC 控制组");
@@ -920,12 +948,21 @@ grpc::Status GroupManager::ExecuteCommand(
       if (isFunctionPoint) {
         if (it->second.functionEnabled != value) {
           it->second.functionEnabled = value;
+          if (it->second.config.has_local_voltage_policy() || it->second.remoteCommandCutoverMs != 0) {
+            it->second.remoteCommandCutoverMs = wallClockMillis();
+            resetControlSourceLocked(&it->second);
+          } else {
+            ++it->second.sourceRevision;
+          }
           publishState = true;
           requestControl = value && it->second.state == AVCProto::GROUP_STATE_RUNNING;
         }
       } else if (it->second.remoteEnabled != value) {
         it->second.remoteEnabled = value;
+        it->second.remoteCommandCutoverMs = wallClockMillis();
+        resetControlSourceLocked(&it->second);
         publishState = true;
+        requestControl = it->second.state == AVCProto::GROUP_STATE_RUNNING;
       }
       response->set_status(DataCenterProto::COMMAND_ACCEPTED);
       response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSPECIFIED);
@@ -941,7 +978,8 @@ grpc::Status GroupManager::ExecuteCommand(
       std::lock_guard<std::mutex> lock(mu_);
       auto it = groupsByName_.find(groupName);
       if (it != groupsByName_.end()) {
-        requestControlLocked(groupName, &it->second, "功能重新投入", functionTag);
+        requestControlLocked(groupName, &it->second, isFunctionPoint ? "功能重新投入" : "远方就地权限改变",
+                             isFunctionPoint ? functionTag : remoteTag);
       }
     }
     return grpc::Status::OK;
@@ -963,10 +1001,11 @@ grpc::Status GroupManager::ExecuteCommand(
   bool periodicAllocation = false;
   std::shared_ptr<ControlTrigger> controlTrigger;
   ControlInput input;
+  std::lock_guard publishLock(*outputMutex);
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end()) {
+    if (it == groupsByName_.end() || it->second.outputMutex != outputMutex) {
       response->set_status(DataCenterProto::COMMAND_REJECTED);
       response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
       response->set_reason("未找到 AVC 控制组");
@@ -988,6 +1027,12 @@ grpc::Status GroupManager::ExecuteCommand(
       response->set_status(DataCenterProto::COMMAND_REJECTED);
       response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSPECIFIED);
       response->set_reason("AVC 功能未投入");
+      return grpc::Status::OK;
+    }
+    if (request.ts_ms() > 0 && request.ts_ms() <= it->second.remoteCommandCutoverMs) {
+      response->set_status(DataCenterProto::COMMAND_REJECTED);
+      response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSPECIFIED);
+      response->set_reason("远方命令早于当前控制来源切换时间");
       return grpc::Status::OK;
     }
     if (it->second.commandTag.empty() || request.dst().tag() != it->second.commandTag) {
@@ -1300,6 +1345,9 @@ void GroupManager::rebuildTagCache(GroupRuntime* group, bool preserveDirectionTa
   group->hasDirectResolvedDesiredTotalQKvar = false;
   group->directResolvedDesiredTotalQKvar = Decimal{};
   group->baseRawByTag.clear();
+  group->measurementStamps.clear();
+  group->localEvaluator.Reset();
+  group->localStatus.Clear();
   group->hasLastDesiredTotalQKvar = false;
   group->lastDesiredTotalQKvar = Decimal{};
   group->hasLastUnallocatedQKvar = false;
@@ -1371,6 +1419,8 @@ void GroupManager::rebuildTagCache(GroupRuntime* group, bool preserveDirectionTa
 void GroupManager::primeControlInputs(const std::string& groupName) {
   uint32_t connId = 0;
   std::vector<std::string> tags;
+  std::shared_ptr<ControlTrigger> trigger;
+  bool remoteSnapshot = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = groupsByName_.find(groupName);
@@ -1378,7 +1428,12 @@ void GroupManager::primeControlInputs(const std::string& groupName) {
       return;
     }
     connId = it->second.connId;
+    trigger = it->second.controlTrigger;
     tags = it->second.subscribeTags;
+    remoteSnapshot = !it->second.config.has_local_voltage_policy() && it->second.remoteCommandCutoverMs == 0;
+    if (!remoteSnapshot) {
+      std::erase(tags, it->second.commandTag);
+    }
   }
 
   if (connId == 0 || tags.empty()) {
@@ -1392,7 +1447,7 @@ void GroupManager::primeControlInputs(const std::string& groupName) {
     {
       std::lock_guard<std::mutex> lock(mu_);
       auto it = groupsByName_.find(groupName);
-      if (it != groupsByName_.end()) {
+      if (it != groupsByName_.end() && it->second.controlTrigger == trigger) {
         it->second.lastError = status.error_message();
       }
     }
@@ -1408,15 +1463,16 @@ void GroupManager::primeControlInputs(const std::string& groupName) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end() || it->second.state != AVCProto::GROUP_STATE_RUNNING) {
+    if (it == groupsByName_.end() || it->second.state != AVCProto::GROUP_STATE_RUNNING ||
+        it->second.controlTrigger != trigger) {
       return;
     }
     for (const auto& update : resp.updates()) {
-      if (handleUpdateLocked(&it->second, update)) {
+      if ((remoteSnapshot || update.dst_tag() != it->second.commandTag) && handleUpdateLocked(&it->second, update)) {
         ++changed;
       }
     }
-    if (resp.updates_size() > 0) {
+    if (changed > 0) {
       requestControlLocked(groupName, &it->second, "启动时加载初始输入快照", "");
     }
   }
@@ -1510,18 +1566,14 @@ bool GroupManager::handleUpdateLocked(GroupRuntime* group, const DataCenterProto
   }
   const auto& tag = update.dst_tag();
   Decimal raw;
-  if (!pointValueToDecimal(update.value(), &raw)) {
-    return false;
-  }
-
-  if (!group->voltageMeasTag.empty() && tag == group->voltageMeasTag) {
-    const auto changed = !group->hasVoltageMeasRaw || !sameValue(group->voltageMeasRaw, raw);
-    group->voltageMeasRaw = raw;
-    group->hasVoltageMeasRaw = true;
-    return changed;
-  }
+  const bool numericValue = pointValueToDecimal(update.value(), &raw);
 
   if (!group->commandTag.empty() && tag == group->commandTag) {
+    if (!numericValue || !group->remoteEnabled ||
+        (!group->functionEnabled && (group->config.has_local_voltage_policy() || group->remoteCommandCutoverMs != 0)) ||
+        (group->remoteCommandCutoverMs != 0 && update.ts_ms() <= group->remoteCommandCutoverMs)) {
+      return false;
+    }
     ++group->commandRevision;
     group->hasDirectResolvedDesiredTotalQKvar = false;
     if (group->voltageMode) {
@@ -1536,24 +1588,48 @@ bool GroupManager::handleUpdateLocked(GroupRuntime* group, const DataCenterProto
     return true;
   }
 
-  if (group->baseTags.contains(tag)) {
-    auto it = group->baseRawByTag.find(tag);
-    const auto changed = (it == group->baseRawByTag.end()) || !sameValue(it->second, raw);
-    group->baseRawByTag[tag] = raw;
+  bool changed = false;
+  const auto [memberBegin, memberEnd] = group->memberIndexByQMeasTag.equal_range(tag);
+  const bool voltage = tag == group->voltageMeasTag && !group->voltageMeasTag.empty();
+  const bool base = group->baseTags.contains(tag);
+  if (voltage || base || memberBegin != memberEnd) {
+    auto& stamp = group->measurementStamps[tag];
+    if (update.ts_ms() > 0 && update.ts_ms() < stamp.timestampMs) {
+      return false;
+    }
+    const bool future = update.ts_ms() > wallClockMillis();
+    const bool valid = numericValue && update.ts_ms() > 0 && !future &&
+        update.quality() == DataCenterProto::QUALITY_GOOD &&
+        (!update.has_quality_flags() || update.quality_flags() == 0);
+    changed = !group->remoteEnabled && (valid != stamp.valid || (valid && update.ts_ms() != stamp.timestampMs));
+    if (!future) {
+      stamp.timestampMs = std::max(stamp.timestampMs, update.ts_ms());
+    }
+    stamp.valid = valid;
+  }
+  if (!numericValue) {
     return changed;
   }
+  if (voltage) {
+    changed |= !group->hasVoltageMeasRaw || !sameValue(group->voltageMeasRaw, raw);
+    group->voltageMeasRaw = raw;
+    group->hasVoltageMeasRaw = true;
+  }
+  if (base) {
+    auto it = group->baseRawByTag.find(tag);
+    changed |= (it == group->baseRawByTag.end()) || !sameValue(it->second, raw);
+    group->baseRawByTag[tag] = raw;
+  }
 
-  auto memberIt = group->memberIndexByQMeasTag.find(tag);
-  if (memberIt != group->memberIndexByQMeasTag.end()) {
+  for (auto memberIt = memberBegin; memberIt != memberEnd; ++memberIt) {
     const auto idx = memberIt->second;
     if (idx < group->memberQMeasRaw.size()) {
-      const auto changed = !group->hasMemberQMeasRaw[idx] || !sameValue(group->memberQMeasRaw[idx], raw);
+      changed |= !group->hasMemberQMeasRaw[idx] || !sameValue(group->memberQMeasRaw[idx], raw);
       group->memberQMeasRaw[idx] = raw;
       group->hasMemberQMeasRaw[idx] = true;
-      return changed;
     }
   }
-  return false;
+  return changed;
 }
 
 void GroupManager::publishDefaultLimitPoints(const std::string& groupName, std::string_view trigger) {
@@ -1675,12 +1751,16 @@ bool GroupManager::publishMemberSetpoints(
     uint32_t connId,
     const AVCProto::GroupConfig& config,
     const ControlOutput& output,
-    std::string_view reason) {
+    std::string_view reason,
+    bool* allApplied) {
   if (!trigger) {
     return false;
   }
-  std::lock_guard<std::mutex> publishLock(trigger->memberPublishMutex);
   bool applied = false;
+  bool attempted = false;
+  if (allApplied != nullptr) {
+    *allApplied = true;
+  }
   const auto count = static_cast<size_t>(config.members_size());
   for (size_t i = 0; i < count && i < output.memberPublish.size() &&
                      i < output.memberPublishKvar.size() && i < output.memberTargetQKvar.size(); ++i) {
@@ -1700,9 +1780,13 @@ bool GroupManager::publishMemberSetpoints(
       }
     }
     const auto& tag = member.q_set().signal().tag();
+    attempted = true;
     const auto status = dataCenter_.PublishDecimal(
         connId, tag, output.memberPublishKvar[i].ToFixedString(), DataCenterProto::QUALITY_GOOD, 0);
     if (!status.ok()) {
+      if (allApplied != nullptr) {
+        *allApplied = false;
+      }
       LOG_ERROR("AVC 下发成员无功设定失败: group_name={}, member_name={}, tag={}, publish_kvar={}, 原因={}",
                 groupName, member.member_name(), tag, output.memberPublishKvar[i].ToFixedString(),
                 status.error_message());
@@ -1716,6 +1800,14 @@ bool GroupManager::publishMemberSetpoints(
         it->second.hasPublishedMemberTargetQKvar[i] = true;
         it->second.publishedMemberTargetQKvar[i] = output.memberTargetQKvar[i];
       }
+    }
+  }
+  if (attempted) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = groupsByName_.find(groupName);
+    if (it != groupsByName_.end() && it->second.controlTrigger == trigger) {
+      it->second.lastPowerWriteMs = wallClockMillis();
+      it->second.lastPowerWriteAt = std::chrono::steady_clock::now();
     }
   }
   if (applied) {
@@ -1764,6 +1856,9 @@ GroupManager::ControlTickResult GroupManager::controlTick(
   AVCProto::GroupConfig config;
   uint32_t connId = 0;
   bool functionEnabled = true;
+  bool remoteEnabled = true;
+  uint64_t sourceRevision = 0;
+  std::shared_ptr<std::mutex> outputMutex;
   ControlInput input;
   uint64_t commandRevision = 0;
 
@@ -1778,6 +1873,9 @@ GroupManager::ControlTickResult GroupManager::controlTick(
     config = it->second.config;
     connId = it->second.connId;
     functionEnabled = it->second.functionEnabled;
+    remoteEnabled = it->second.remoteEnabled;
+    sourceRevision = it->second.sourceRevision;
+    outputMutex = it->second.outputMutex;
     commandRevision = it->second.commandRevision;
     input.hasVoltageMeasRaw = it->second.hasVoltageMeasRaw;
     input.voltageMeasRaw = it->second.voltageMeasRaw;
@@ -1843,6 +1941,11 @@ GroupManager::ControlTickResult GroupManager::controlTick(
     return ControlTickResult::Complete;
   }
 
+  if (!remoteEnabled) {
+    return ControlTickResult::Complete;
+  }
+
+  std::lock_guard publishLock(*outputMutex);
   const auto outputOpt = ComputeControlOutput(config, input, weightedStrategy_);
 
   // 计算期间若收到更新命令，当前结果已过期，不得覆盖最新目标。
@@ -1850,7 +1953,8 @@ GroupManager::ControlTickResult GroupManager::controlTick(
     std::lock_guard<std::mutex> lock(mu_);
     const auto it = groupsByName_.find(groupName);
     if (it == groupsByName_.end() || it->second.state != AVCProto::GROUP_STATE_RUNNING ||
-        it->second.controlTrigger != trigger) {
+        it->second.controlTrigger != trigger || it->second.sourceRevision != sourceRevision ||
+        !it->second.remoteEnabled || !it->second.functionEnabled) {
       return ControlTickResult::Complete;
     }
     if (it->second.commandRevision != commandRevision) {

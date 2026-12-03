@@ -36,6 +36,7 @@ struct ControlInput {
 
   std::vector<bool> hasLastMemberTargetQKvar;
   std::vector<Decimal> lastMemberTargetQKvar;
+  bool useMeasuredAsMissingLastMemberTarget{false};
 };
 
 struct ControlOutput {

@@ -6,6 +6,7 @@
 #include "AVCControl.h"
 #include "mskdsp/AgvcControlMode.hpp"
 #include "AVCGroupValidation.h"
+#include "AVCLocalVoltagePolicy.h"
 
 namespace {
 
@@ -25,6 +26,92 @@ Decimal DecimalValue(double value) {
 
 double LegacyValue(const Decimal& value) {
   return value.ToDouble().value_or(0.0);
+}
+
+AVCProto::LocalVoltagePolicy MakeLocalPolicy() {
+  AVCProto::LocalVoltagePolicy policy;
+  policy.set_kp("2");
+  policy.set_measurement_resolution("0.1");
+  auto* first = policy.add_bands();
+  first->set_start_minute(0);
+  first->set_end_minute(480);
+  first->set_lower_voltage("228");
+  first->set_upper_voltage("233.3");
+  auto* second = policy.add_bands();
+  second->set_start_minute(480);
+  second->set_end_minute(1440);
+  second->set_lower_voltage("230");
+  second->set_upper_voltage("237");
+  return policy;
+}
+
+// 验证：自动裕量精确向上取整，手动裕量必须适用于全日各时段。
+TEST(AvcLocalVoltagePolicyTest, ValidatesCoverageAndRoundsMarginUp) {
+  auto policy = MakeLocalPolicy();
+  auto parsed = AVC::ParseLocalVoltagePolicy(policy);
+  ASSERT_TRUE(parsed);
+  EXPECT_EQ(parsed->bands[0].margin, DecimalValue("1.1"));
+  EXPECT_EQ(parsed->bands[1].margin, DecimalValue("1.4"));
+  policy.mutable_bands(1)->set_start_minute(481);
+  EXPECT_FALSE(AVC::ParseLocalVoltagePolicy(policy));
+  policy.mutable_bands(1)->set_start_minute(479);
+  EXPECT_FALSE(AVC::ParseLocalVoltagePolicy(policy));
+  policy.mutable_bands(1)->set_start_minute(480);
+  policy.mutable_bands(1)->set_end_minute(1439);
+  EXPECT_FALSE(AVC::ParseLocalVoltagePolicy(policy));
+  policy.mutable_bands(1)->set_end_minute(1440);
+  policy.set_kp("0");
+  EXPECT_FALSE(AVC::ParseLocalVoltagePolicy(policy));
+  policy.set_kp("2");
+  policy.mutable_bands(0)->set_lower_voltage("-1");
+  EXPECT_FALSE(AVC::ParseLocalVoltagePolicy(policy));
+  policy.mutable_bands(0)->set_lower_voltage("228");
+  policy.mutable_bands(0)->set_upper_voltage("228.2");
+  EXPECT_FALSE(AVC::ParseLocalVoltagePolicy(policy));
+  policy.set_manual_margin("0.05");
+  policy.clear_measurement_resolution();
+  parsed = AVC::ParseLocalVoltagePolicy(policy);
+  ASSERT_TRUE(parsed);
+  EXPECT_EQ(parsed->bands[1].margin, DecimalValue("0.05"));
+  policy.set_manual_margin("0.1");
+  EXPECT_FALSE(AVC::ParseLocalVoltagePolicy(policy));
+}
+
+// 验证：严格越界才开始纠偏，达到内侧阈值即停止，跨过另一侧外边界立即反向。
+TEST(AvcLocalVoltagePolicyTest, UsesDirectionalHysteresis) {
+  auto parsed = AVC::ParseLocalVoltagePolicy(MakeLocalPolicy());
+  ASSERT_TRUE(parsed);
+  AVC::LocalVoltageEvaluator evaluator;
+  const auto evaluate = [&](std::string_view voltage) {
+    return evaluator.TargetVoltage(*parsed, 0, DecimalValue(voltage));
+  };
+  EXPECT_FALSE(evaluate("228"));
+  EXPECT_FALSE(evaluate("233.3"));
+  EXPECT_EQ(evaluate("227"), DecimalValue("229.1"));
+  EXPECT_EQ(evaluate("229"), DecimalValue("229.1"));
+  EXPECT_FALSE(evaluate("229.1"));
+  EXPECT_FALSE(evaluate("228.9"));
+  EXPECT_EQ(evaluate("234"), DecimalValue("232.2"));
+  EXPECT_EQ(evaluate("233"), DecimalValue("232.2"));
+  EXPECT_FALSE(evaluate("232.2"));
+  EXPECT_EQ(evaluate("234"), DecimalValue("232.2"));
+  EXPECT_EQ(evaluate("227"), DecimalValue("229.1"));
+}
+
+// 验证：换段和午夜即使保持相同量测也重新判断，而不是沿用上一段纠偏方向。
+TEST(AvcLocalVoltagePolicyTest, ResetsAtBandBoundaryAndMidnight) {
+  auto parsed = AVC::ParseLocalVoltagePolicy(MakeLocalPolicy());
+  ASSERT_TRUE(parsed);
+  AVC::LocalVoltageEvaluator evaluator;
+  EXPECT_EQ(parsed->BandIndex(479), 0u);
+  EXPECT_EQ(parsed->BandIndex(480), 1u);
+  EXPECT_EQ(parsed->BandIndex(1439), 1u);
+  const auto voltage = DecimalValue("234");
+  EXPECT_EQ(evaluator.TargetVoltage(*parsed, 479, voltage), DecimalValue("232.2"));
+  EXPECT_FALSE(evaluator.TargetVoltage(*parsed, 480, voltage));
+  EXPECT_FALSE(evaluator.TargetVoltage(*parsed, 1439, voltage));
+  EXPECT_EQ(evaluator.TargetVoltage(*parsed, 0, voltage), DecimalValue("232.2"));
+  EXPECT_FALSE(evaluator.TargetVoltage(*parsed, 1440, voltage));
 }
 
 AVCProto::GroupConfig MakeBaseConfig() {

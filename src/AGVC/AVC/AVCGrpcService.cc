@@ -74,6 +74,42 @@ grpc::Status AVCGrpcServiceImpl::GetGroup(
   return grpc::Status::OK;
 }
 
+grpc::Status AVCGrpcServiceImpl::GetLocalVoltagePolicy(
+    grpc::ServerContext*, const AVCProto::GetGroupRequest* request, AVCProto::LocalVoltagePolicyInfo* response) {
+  if (module_ == nullptr) {
+    return {grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪"};
+  }
+  if (request == nullptr || response == nullptr) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "请求或响应为空"};
+  }
+  LOG_DEBUG("收到 AVC 查询就地策略请求报文: {}", formatProtoForLog(*request));
+  const auto status = module_->groupManager().GetLocalVoltagePolicy(request->group_name(), response);
+  if (status.ok()) {
+    LOG_DEBUG("发送 AVC 查询就地策略响应报文: {}", formatProtoForLog(*response));
+  } else {
+    LOG_WARNING("AVC 查询就地策略失败: group_name={}, 原因={}", request->group_name(), status.error_message());
+  }
+  return status;
+}
+
+grpc::Status AVCGrpcServiceImpl::ApplyLocalVoltagePolicy(
+    grpc::ServerContext*, const AVCProto::ApplyLocalVoltagePolicyRequest* request, AVCProto::LocalVoltagePolicyInfo* response) {
+  if (module_ == nullptr) {
+    return {grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪"};
+  }
+  if (request == nullptr || response == nullptr) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "请求或响应为空"};
+  }
+  LOG_INFO("收到 AVC 应用就地策略请求报文: {}", formatProtoForLog(*request));
+  const auto status = module_->groupManager().ApplyLocalVoltagePolicy(*request, response);
+  if (status.ok()) {
+    LOG_INFO("发送 AVC 应用就地策略响应报文: {}", formatProtoForLog(*response));
+  } else {
+    LOG_WARNING("AVC 应用就地策略失败: group_name={}, 原因={}", request->group_name(), status.error_message());
+  }
+  return status;
+}
+
 grpc::Status AVCGrpcServiceImpl::ListGroups(
     grpc::ServerContext*, const AVCProto::Empty* request, AVCProto::ListGroupsResponse* response) {
   if (module_ == nullptr) {

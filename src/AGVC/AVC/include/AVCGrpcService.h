@@ -17,6 +17,10 @@ public:
   grpc::Status UpsertGroup(grpc::ServerContext* context, const AVCProto::UpsertGroupRequest* request, AVCProto::GroupInfo* response) override;
   grpc::Status RenameGroup(grpc::ServerContext* context, const AVCProto::RenameGroupRequest* request, AVCProto::GroupInfo* response) override;
   grpc::Status GetGroup(grpc::ServerContext* context, const AVCProto::GetGroupRequest* request, AVCProto::GroupInfo* response) override;
+  grpc::Status GetLocalVoltagePolicy(grpc::ServerContext* context, const AVCProto::GetGroupRequest* request,
+                                    AVCProto::LocalVoltagePolicyInfo* response) override;
+  grpc::Status ApplyLocalVoltagePolicy(grpc::ServerContext* context, const AVCProto::ApplyLocalVoltagePolicyRequest* request,
+                                      AVCProto::LocalVoltagePolicyInfo* response) override;
   grpc::Status ListGroups(grpc::ServerContext* context, const AVCProto::Empty* request, AVCProto::ListGroupsResponse* response) override;
   grpc::Status DeleteGroup(grpc::ServerContext* context, const AVCProto::DeleteGroupRequest* request, AVCProto::Empty* response) override;
   grpc::Status StartGroup(grpc::ServerContext* context, const AVCProto::StartGroupRequest* request, AVCProto::Empty* response) override;

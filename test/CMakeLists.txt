@@ -1727,6 +1727,8 @@ add_executable(avcGroupManager_test
   ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCDefaultPoints.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCGroupValidation.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCControl.cc
+  ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCLocalVoltagePolicy.cc
+  ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCLocalVoltageRuntime.cc
 )
 
 target_include_directories(avcGroupManager_test PRIVATE
@@ -1770,6 +1772,7 @@ mskdsp_add_isolated_test(avcGroupStore_test)
 add_executable(avcControl_test
   avc_control_test.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCControl.cc
+  ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCLocalVoltagePolicy.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCDefaultPoints.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AVC/AVCGroupValidation.cc
 )

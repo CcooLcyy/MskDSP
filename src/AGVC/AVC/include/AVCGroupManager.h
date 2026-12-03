@@ -20,6 +20,7 @@
 
 #include "AVC.pb.h"
 #include "AVCGroupStore.h"
+#include "AVCLocalVoltagePolicy.h"
 #include "AVCNumeric.hpp"
 #include "AgvcDataCenterClient.h"
 #include "AgvcStrategy.h"
@@ -39,6 +40,8 @@ public:
   grpc::Status UpsertGroup(const AVCProto::UpsertGroupRequest& request, AVCProto::GroupInfo* out);
   grpc::Status RenameGroup(const std::string& oldGroupName, const std::string& newGroupName, AVCProto::GroupInfo* out);
   grpc::Status GetGroup(const std::string& groupName, AVCProto::GroupInfo* out) const;
+  grpc::Status GetLocalVoltagePolicy(const std::string& groupName, AVCProto::LocalVoltagePolicyInfo* out) const;
+  grpc::Status ApplyLocalVoltagePolicy(const AVCProto::ApplyLocalVoltagePolicyRequest& request, AVCProto::LocalVoltagePolicyInfo* out);
   grpc::Status ListGroups(AVCProto::ListGroupsResponse* out) const;
   grpc::Status StartGroup(const std::string& groupName);
   grpc::Status StopGroup(const std::string& groupName);
@@ -52,7 +55,11 @@ private:
   struct ControlTrigger {
     std::atomic<bool> pending{false};
     std::counting_semaphore<1024> signal{0};
-    std::mutex memberPublishMutex;
+  };
+
+  struct MeasurementStamp {
+    int64_t timestampMs{0};
+    bool valid{false};
   };
 
   struct GroupRuntime {
@@ -63,6 +70,16 @@ private:
     // 控制权限状态仅保存在当前运行时，重启/恢复时按安全默认值重新初始化。
     bool functionEnabled{true};
     bool remoteEnabled{true};
+    std::shared_ptr<std::mutex> outputMutex{std::make_shared<std::mutex>()};
+    uint64_t sourceRevision{0};
+    int64_t remoteCommandCutoverMs{0};
+    int64_t measurementStartMs{0};
+    int64_t lastPowerWriteMs{0};
+    std::chrono::steady_clock::time_point lastPowerWriteAt{};
+    std::unordered_map<std::string, MeasurementStamp> measurementStamps;
+    std::optional<LocalVoltagePolicy> localPolicy;
+    LocalVoltageEvaluator localEvaluator;
+    AVCProto::LocalVoltagePolicyInfo localStatus;
 
     std::shared_ptr<grpc::ClientContext> dcSubscribeContext;
     std::jthread dcSubscribeThread;
@@ -72,7 +89,7 @@ private:
     bool voltageMode{false};
     std::string commandTag;
     std::string voltageMeasTag;
-    std::unordered_map<std::string, size_t> memberIndexByQMeasTag;
+    std::unordered_multimap<std::string, size_t> memberIndexByQMeasTag;
     std::unordered_set<std::string> baseTags;
     std::vector<std::string> subscribeTags;
 
@@ -119,6 +136,11 @@ private:
   AVCProto::GroupsConfig dumpGroupsConfigLocked() const;
   grpc::Status saveGroupsLocked();
   grpc::Status restoreGroupFromConfig(const AVCProto::GroupConfig& config, AVCProto::GroupState restoredState);
+  std::shared_ptr<std::mutex> findOutputMutex(const std::string& groupName) const;
+  static int64_t wallClockMillis();
+  static void resetControlSourceLocked(GroupRuntime* group);
+  static void fillLocalPolicyInfoLocked(const GroupRuntime& group, AVCProto::LocalVoltagePolicyInfo* out);
+  void localControlTick(const std::string& groupName, const std::shared_ptr<ControlTrigger>& trigger);
 
   void startThreadsLocked(const std::string& groupName, GroupRuntime* group);
   void primeControlInputs(const std::string& groupName);
@@ -132,7 +154,8 @@ private:
       uint32_t connId,
       const AVCProto::GroupConfig& config,
       const ControlOutput& output,
-      std::string_view reason);
+      std::string_view reason,
+      bool* allApplied = nullptr);
   void publishCommandEchoPoint(
       uint32_t connId,
       const AVCProto::SignalSpec& commandSignal,

@@ -114,6 +114,42 @@ void PublishDoublePoint(FakeDataCenterState* state, uint32_t connId, const char*
   ASSERT_TRUE(state->Publish(req).ok());
 }
 
+void PublishLocalMeasurement(FakeDataCenterState& state, uint32_t connId, const char* tag, double value, int64_t stamp) {
+  DataCenterProto::PublishRequest request;
+  request.set_conn_id(connId);
+  request.set_tag(tag);
+  request.mutable_value()->set_double_value(value);
+  request.set_ts_ms(stamp);
+  request.set_quality(DataCenterProto::QUALITY_GOOD);
+  ASSERT_TRUE(state.Publish(request).ok());
+}
+
+int64_t MeasurementTime() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+AVCProto::ApplyLocalVoltagePolicyRequest MakeLocalPolicyRequest(const std::string& groupName) {
+  AVCProto::ApplyLocalVoltagePolicyRequest request;
+  request.set_group_name(groupName);
+  auto* policy = request.mutable_policy();
+  policy->set_kp("2");
+  policy->set_measurement_resolution("0.1");
+  auto* band = policy->add_bands();
+  band->set_end_minute(1440);
+  band->set_lower_voltage("228");
+  band->set_upper_voltage("235");
+  return request;
+}
+
+DataCenterProto::ExecuteCommandRequest MakeRemoteModeCommand(const std::string& groupName, bool remote) {
+  DataCenterProto::ExecuteCommandRequest command;
+  command.mutable_dst()->set_conn_name(groupName);
+  command.mutable_dst()->set_tag("AVC远方操作");
+  command.mutable_value()->set_bool_value(remote);
+  return command;
+}
+
 std::optional<double> PointValueAsDouble(const DataCenterProto::PointValue& value) {
   if (value.has_double_value()) {
     return value.double_value();
@@ -366,6 +402,111 @@ class AvcCycleTest : public testing::Test {
 };
 
 }  // namespace
+
+// 验证：就地重应用策略不绕过反馈门槛，回远方后不重放切换前的命令。
+TEST_F(AvcCycleTest, LocalVoltagePolicyWaitsForFreshVoltageAndReactiveFeedback) {
+  auto group = MakeCyclicGroup(true);
+  AVCProto::GroupInfo groupInfo;
+  ASSERT_TRUE(manager.UpsertGroup(group, &groupInfo).ok());
+  const auto connId = groupInfo.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+
+  auto request = MakeLocalPolicyRequest(kGroupName);
+  AVCProto::LocalVoltagePolicyInfo info;
+  EXPECT_EQ(manager.ApplyLocalVoltagePolicy(request, &info).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  DataCenterProto::ExecuteCommandResponse response;
+  ASSERT_TRUE(manager.ExecuteCommand(MakeRemoteModeCommand(kGroupName, false), &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_TRUE(manager.ApplyLocalVoltagePolicy(request, &info).ok());
+
+  std::this_thread::sleep_for(2ms);
+  const auto initial = MeasurementTime();
+  PublishLocalMeasurement(state, connId, "V_MEAS", 236.0, initial);
+  PublishLocalMeasurement(state, connId, "INV1_Q_MEAS", 50.0, initial);
+  const auto first = trace.WaitFor("INV1_Q_SET", 0);
+  ASSERT_TRUE(first);
+  EXPECT_NEAR(first->value, 45.2, 1e-9);
+  const auto feedbackDeadline = Clock::now() + 5s;
+  while (Clock::now() < feedbackDeadline) {
+    ASSERT_TRUE(manager.GetLocalVoltagePolicy(kGroupName, &info).ok());
+    if (info.state() == AVCProto::LOCAL_VOLTAGE_POLICY_STATE_WAITING_FEEDBACK) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_EQ(info.state(), AVCProto::LOCAL_VOLTAGE_POLICY_STATE_WAITING_FEEDBACK);
+  request.mutable_policy()->mutable_bands(0)->set_upper_voltage("233.9");
+  ASSERT_TRUE(manager.ApplyLocalVoltagePolicy(request, &info).ok());
+  std::this_thread::sleep_for(2ms);
+  PublishLocalMeasurement(state, connId, "V_MEAS", 234.0, MeasurementTime());
+  PublishLocalMeasurement(state, connId, "INV1_Q_MEAS", 45.2, initial);
+  std::this_thread::sleep_until(first->at + 5200ms);
+  EXPECT_EQ(trace.Count("INV1_Q_SET"), 1u);
+
+  PublishLocalMeasurement(state, connId, "INV1_Q_MEAS", 45.2, MeasurementTime());
+  const auto second = trace.WaitFor("INV1_Q_SET", 1);
+  ASSERT_TRUE(second);
+  EXPECT_NEAR(second->value, 42.6, 1e-9);
+  EXPECT_GE(second->at - first->at, 4s);
+
+  PublishDoublePoint(&state, connId, "V_CMD", 240.0);
+  ASSERT_TRUE(manager.ExecuteCommand(MakeRemoteModeCommand(kGroupName, true), &response).ok());
+  ASSERT_TRUE(manager.GetLocalVoltagePolicy(kGroupName, &info).ok());
+  EXPECT_EQ(info.state(), AVCProto::LOCAL_VOLTAGE_POLICY_STATE_DISABLED);
+  EXPECT_TRUE(info.has_policy());
+  std::this_thread::sleep_for(5s);
+  EXPECT_EQ(trace.Count("INV1_Q_SET"), 2u);
+  PublishLocalMeasurement(state, connId, "V_CMD", 234.3, MeasurementTime());
+  const auto remote = trace.WaitFor("INV1_Q_SET", 2);
+  ASSERT_TRUE(remote);
+  EXPECT_NEAR(remote->value, 75.2, 1e-9);
+}
+
+// 验证：应用失败和普通配置更新不覆盖生效策略，持久化恢复不自动接管远方控制。
+TEST(AvcGroupManagerTest, LocalVoltagePolicySurvivesFailedSaveAndGroupUpsert) {
+  ScopedTempDir temporary;
+  const auto dbPath = temporary.path() / "config.db";
+  const auto savedDb = temporary.path() / "saved.db";
+  constexpr auto groupName = "g-avc-local-persisted";
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  auto groupRequest = MakeVoltageGroupReq(groupName);
+  auto policyRequest = MakeLocalPolicyRequest(groupName);
+  AVCProto::LocalVoltagePolicyInfo info;
+  {
+    GroupManager manager("AVC", dbPath);
+    manager.setDataCenterStub(stub);
+    AVCProto::GroupInfo groupInfo;
+    ASSERT_TRUE(manager.UpsertGroup(groupRequest, &groupInfo).ok());
+    DataCenterProto::ExecuteCommandResponse response;
+    ASSERT_TRUE(manager.ExecuteCommand(MakeRemoteModeCommand(groupName, false), &response).ok());
+    ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
+    ASSERT_TRUE(manager.ApplyLocalVoltagePolicy(policyRequest, &info).ok());
+    std::filesystem::rename(dbPath, savedDb);
+    std::filesystem::create_directory(dbPath);
+    policyRequest.mutable_policy()->set_kp("3");
+    EXPECT_FALSE(manager.ApplyLocalVoltagePolicy(policyRequest, &info).ok());
+    ASSERT_TRUE(manager.GetLocalVoltagePolicy(groupName, &info).ok());
+    EXPECT_EQ(info.policy().kp(), "2");
+    std::filesystem::remove(dbPath);
+    std::filesystem::rename(savedDb, dbPath);
+
+    ASSERT_TRUE(manager.StopGroup(groupName).ok());
+    groupRequest.set_create_only(false);
+    groupRequest.mutable_config()->mutable_local_voltage_policy()->CopyFrom(policyRequest.policy());
+    ASSERT_TRUE(manager.UpsertGroup(groupRequest, &groupInfo).ok());
+    ASSERT_TRUE(manager.GetLocalVoltagePolicy(groupName, &info).ok());
+    EXPECT_EQ(info.policy().kp(), "2");
+    ASSERT_TRUE(manager.StopGroup(groupName).ok());
+  }
+  GroupManager restored("AVC", dbPath);
+  restored.setDataCenterStub(stub);
+  ASSERT_TRUE(restored.LoadPersistedConfig().ok());
+  ASSERT_TRUE(restored.GetLocalVoltagePolicy(groupName, &info).ok());
+  EXPECT_EQ(info.policy().kp(), "2");
+  EXPECT_EQ(info.state(), AVCProto::LOCAL_VOLTAGE_POLICY_STATE_DISABLED);
+  ASSERT_TRUE(restored.StopGroup(groupName).ok());
+}
 
 // 验证：create_only UpsertGroup 会向 DataCenter 取/建 conn_id，并在配置合法时自动启动控制组内功能。
 TEST(AvcGroupManagerTest, UpsertGroupCreateOnlyReturnsConnIdAndAutoStartsReadyGroup) {
