@@ -1421,7 +1421,8 @@ TEST(AgcGroupManagerTest, SynchronousAbsoluteUpperLimitPolicyPreservesAcceptedRe
       ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
       const auto connId = info.conn_id();
       ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1u));
-      PublishCommunication(&state, connId, "HEALTH2", 2);
+      // 离线样本使用较早的源时间，避免同毫秒的恢复样本被视为旧心跳。
+      PublishCommunication(&state, connId, "HEALTH2", 2, DataCenterProto::QUALITY_GOOD, 1000);
       ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 50));
 
       ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 30).status(),
