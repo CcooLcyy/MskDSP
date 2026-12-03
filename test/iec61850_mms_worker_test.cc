@@ -1295,6 +1295,10 @@ public:
     return Send(payload);
   }
 
+  void EnableIdleFailure() noexcept {
+    failWhenIdle_.store(true, std::memory_order_relaxed);
+  }
+
   grpc::Status Receive(std::vector<std::uint8_t>* payload,
                        std::uint32_t timeoutMs) override {
     if (payload == nullptr) {
@@ -1304,7 +1308,7 @@ public:
     std::unique_lock lock(state_->mutex);
     state_->receiveTimeouts.emplace_back(timeoutMs);
     if (received_.empty()) {
-      if (failWhenIdle_) {
+      if (failWhenIdle_.load(std::memory_order_relaxed)) {
         return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                             "脚本传输按测试策略主动断开");
       }
@@ -1342,7 +1346,7 @@ private:
   bool deviceNegotiation_ = false;
   IEC61850Proto::NetworkChannel channel_ =
       IEC61850Proto::NETWORK_CHANNEL_UNSPECIFIED;
-  bool failWhenIdle_ = false;
+  std::atomic_bool failWhenIdle_{false};
   ResponseDropPredicate responseDropPredicate_;
   std::shared_ptr<SendGate> sendGate_;
   // 允许建链的次数；达到该次数后 Connect 一律返回失败，用于让某个通道真正下线。
@@ -3294,85 +3298,82 @@ TEST(IEC61850MmsWorkerTest, ActivatesEveryRcbBeforeReady) {
   EXPECT_TRUE(secondRcbReport);
 }
 
-// 验证活动A通道断线后B通道重新取得RCB配置权并完成完整GI。
+// 验证活动 A 通道断线后，已在线备用的 B 通道重建会话、接管 RCB 并完成 GI。
 TEST(IEC61850MmsWorkerTest, ReclaimsRcbAndGiAfterPreferredChannelDisconnects) {
+  constexpr auto kFailoverTimeout = 20s;
   auto state = std::make_shared<FactoryState>();
-  auto preferredReady = std::make_shared<std::atomic_bool>(false);
+  ScriptedTransport* preferredTransport = nullptr;
   std::mutex callbackMutex;
   std::condition_variable callbackCondition;
-  std::vector<IEC61850::MmsConnectionEvent> events;
+  bool standbyConnected = false;
+  bool standbyReady = false;
+  bool allowPreferredReconnect = false;
 
   IEC61850::ProtocolEventCallbacks callbacks;
   callbacks.onMmsConnection = [&](IEC61850::MmsConnectionEvent event) {
-    if (event.state == IEC61850::ProtocolSessionState::READY &&
-        event.activeChannel == IEC61850Proto::NETWORK_CHANNEL_A) {
-      preferredReady->store(true, std::memory_order_release);
+    std::unique_lock lock(callbackMutex);
+    if (event.type == IEC61850::MmsConnectionEventType::RECONNECT_ATTEMPT &&
+        event.reconnectChannel == IEC61850Proto::NETWORK_CHANNEL_A) {
+      // A 保持断开，避免 B 接管期间又看到 A 进入 CONNECTING。
+      callbackCondition.wait_for(lock, kFailoverTimeout,
+                                 [&] { return allowPreferredReconnect; });
+      return;
     }
-    std::lock_guard lock(callbackMutex);
-    events.emplace_back(std::move(event));
+    if (event.state != IEC61850::ProtocolSessionState::READY) {
+      return;
+    }
+    if (event.activeChannel == IEC61850Proto::NETWORK_CHANNEL_A) {
+      standbyConnected = standbyConnected ||
+          std::any_of(event.channels.begin(), event.channels.end(),
+                      [](const auto& channel) {
+                        return channel.channel == IEC61850Proto::NETWORK_CHANNEL_B &&
+                               channel.state == IEC61850Proto::CHANNEL_STATE_CONNECTED;
+                      });
+    } else if (event.activeChannel == IEC61850Proto::NETWORK_CHANNEL_B) {
+      standbyReady = true;
+    }
     callbackCondition.notify_all();
   };
 
-  const auto dropBackupResponsesUntilPreferredReady =
-      [preferredReady](std::span<const std::uint8_t>) {
-        return !preferredReady->load(std::memory_order_acquire);
-      };
-
   IEC61850::MmsSessionWorker worker(
       MakeRcbPlan(), MakeBindingsAB(), std::move(callbacks),
-      [state, dropBackupResponsesUntilPreferredReady](
+      [state, &preferredTransport](
           const IEC61850::MmsTransportEndpoint&,
           IEC61850Proto::NetworkChannel channel) {
         std::lock_guard lock(state->mutex);
         ++state->factoryCalls;
-        ScriptedTransport::ResponseDropPredicate responseDropPredicate;
-        if (channel == IEC61850Proto::NETWORK_CHANNEL_B) {
-          responseDropPredicate = dropBackupResponsesUntilPreferredReady;
+        const bool preferred = channel == IEC61850Proto::NETWORK_CHANNEL_A;
+        auto transport = std::make_unique<ScriptedTransport>(
+            state, MakeRcbResponse, true, channel, false,
+            ScriptedTransport::ResponseDropPredicate{}, nullptr,
+            preferred ? 1 : -1);
+        if (preferred) {
+          preferredTransport = transport.get();
         }
-        // A 通道只允许建链一次：首个会话完成配置进入 READY 后，后续建链一律被拒绝，
-        // 使 A 真正下线。工作器的 TryClaimRcbConfiguration 只在"A 不处于 CONNECTING/
-        // CONNECTED"时才把 RCB 配置权交给 B，因此必须让 A 确实断开，本用例要验证的
-        // 回收（B 重建会话并完成完整重配）才是确定行为；否则 A 会不断重连复位，
-        // B 永远抢不到配置权，用例只能随机失败。
-        const int failConnectAfter =
-            channel == IEC61850Proto::NETWORK_CHANNEL_A ? 1 : -1;
-        return std::make_unique<ScriptedTransport>(
-            state, MakeRcbResponse, true, channel,
-            channel == IEC61850Proto::NETWORK_CHANNEL_A ||
-                channel == IEC61850Proto::NETWORK_CHANNEL_B,
-            std::move(responseDropPredicate), nullptr, failConnectAfter);
+        return transport;
       });
 
   ASSERT_TRUE(worker.Start().ok());
+  ASSERT_NE(preferredTransport, nullptr);
+  bool standbyWasOnline = false;
+  bool failoverCompleted = false;
   {
-    // 确定性前提已由上面的 failConnectAfter 保证：A 首连成功后即永久下线，
-    // B 因此必定取得 RCB 配置权并完成一次完整重配，这里只需等它的 READY 事件。
-    // 上限取 20s：场景中 A 会话结束与通道重试各自带 1s 周期，且 CI 上测试并行执行。
     std::unique_lock lock(callbackMutex);
-    ASSERT_TRUE(callbackCondition.wait_for(lock, 20s, [&] {
-      return std::any_of(events.begin(), events.end(), [](const auto& event) {
-        return event.state == IEC61850::ProtocolSessionState::READY &&
-               event.activeChannel == IEC61850Proto::NETWORK_CHANNEL_B;
-      });
-    }));
+    standbyWasOnline = callbackCondition.wait_for(
+        lock, kMmsReadyTimeout, [&] { return standbyConnected; });
+    if (standbyWasOnline) {
+      // 只在 B 已在线备用时让 A 断开，触发 B 重建现有会话。
+      preferredTransport->EnableIdleFailure();
+      failoverCompleted = callbackCondition.wait_for(
+          lock, kFailoverTimeout, [&] { return standbyReady; });
+    }
+    allowPreferredReconnect = true;
   }
+  callbackCondition.notify_all();
   worker.Stop();
 
-  {
-    std::lock_guard lock(callbackMutex);
-    bool readyOnA = false;
-    bool readyOnB = false;
-    for (const auto& event : events) {
-      readyOnA = readyOnA ||
-                 (event.state == IEC61850::ProtocolSessionState::READY &&
-                  event.activeChannel == IEC61850Proto::NETWORK_CHANNEL_A);
-      readyOnB = readyOnB ||
-                 (event.state == IEC61850::ProtocolSessionState::READY &&
-                  event.activeChannel == IEC61850Proto::NETWORK_CHANNEL_B);
-    }
-    EXPECT_TRUE(readyOnA);
-    EXPECT_TRUE(readyOnB);
-  }
+  ASSERT_TRUE(standbyWasOnline) << "A 通道就绪时未观察到 B 通道在线备用";
+  ASSERT_TRUE(failoverCompleted) << "A 通道断开后，B 通道未完成 RCB 配置和 GI";
   std::lock_guard lock(state->mutex);
   EXPECT_GE(state->connectCallsA, 1u);
   EXPECT_GE(state->connectCallsB, 2u);
