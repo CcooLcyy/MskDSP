@@ -4,7 +4,7 @@
 
 本文档说明 Codex 在需要连接工作机并更新 AGVC-APP 时的操作约定。
 
-工作机连接只用于联调、排查和更新操作。按当前约定，连接密码只记录在两处：本文件第 2 节的表格，以及工作区根 `AGENTS.md` 的「下位机设备（真机，192.168.1.219）」一节。除此之外不得写进普通日志、命令行参数、截图或对外分享的文档；对外展示时统一写为 `[已隐藏]`。
+工作机连接只用于联调、排查和更新操作。设备密码从授权渠道获取，使用时通过当前 shell 的环境变量 `SSH_DEVICE_PASSWORD` 提供。
 
 ## 2. 当前工作机连接信息
 
@@ -13,21 +13,22 @@
 | `ip` | `192.168.1.219` |
 | `port` | `10022` |
 | `user` | `megsky` |
-| `passwd` | `Meg@admin123` |
 | 提权 | `megsky` 属于 `sudo` 组，`sudo` 需要密码（与 SSH 密码相同）；不在 `docker` 组，`docker` 命令需要提权 |
 
 说明：
 
-- 仓库内统一用 `script/dev/lower_device_ssh.py` 连接，用法见第 3 节；它把密码从 `--password` 或环境变量 `SSH_DEVICE_PASSWORD` 读入，脚本内不含凭据。
+- 仓库内统一用 `script/dev/lower_device_ssh.py` 连接，用法见第 3 节。脚本从环境变量 `SSH_DEVICE_PASSWORD` 读取密码。
 - Codex 环境内原有的 `$ssh-device-debug` 技能（`ssh_device.py`）仍可用，但必须使用上表的 `port`/`user`，不要再用历史值 `22`/`root`。
-- 密码只在上述两处记录；传给脚本时用环境变量或标准输入，不要拼进命令行参数。
+- 请勿将密码写入规则文件、文档、脚本、命令行参数、日志或截图。
 
 ## 3. 连接验证
 
 统一使用仓库内脚本 `script/dev/lower_device_ssh.py`（依赖 Python 3 与 `paramiko`，Windows 侧已验证 `paramiko` 3.5.1）：
 
 ```bash
-export SSH_DEVICE_PASSWORD='<第 2 节的密码>'      # 仅当前 shell，不要写进脚本或仓库文件
+read -rsp '设备 SSH 密码 ' SSH_DEVICE_PASSWORD
+printf '\n'
+export SSH_DEVICE_PASSWORD
 
 python script/dev/lower_device_ssh.py check                        # 连通自检：主机名/架构/用户/组
 python script/dev/lower_device_ssh.py run  "ls -1 /data/mskdsp"    # 单行远端命令
