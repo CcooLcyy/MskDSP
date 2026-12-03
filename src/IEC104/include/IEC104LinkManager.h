@@ -3,13 +3,15 @@
 #include <grpcpp/client_context.h>
 #include <grpcpp/support/status.h>
 
-#include <cstdint>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -47,6 +49,8 @@ public:
   grpc::Status DeleteLink(const std::string &connName);
   grpc::Status SendTimeSync(const std::string &connName, int64_t tsMs);
   void TryAutoStartReadyLinks(std::string_view trigger);
+  void RetryPendingServerBinds(std::stop_token stopToken = {});
+  void CancelPendingServerBinds();
 
   grpc::Status UpsertPointTable(const IEC104Proto::UpsertPointTableRequest &request);
   grpc::Status GetPointTable(const std::string &connName, IEC104Proto::PointTable *out) const;
@@ -87,11 +91,15 @@ private:
     LinkRuntime(LinkRuntime &&) = default;
     LinkRuntime &operator=(LinkRuntime &&) = default;
 
+    bool CancelServerBindRetry();
+
     IEC104Proto::LinkConfig config;
     uint32_t connId = 0;
     IEC104Proto::LinkState state = IEC104Proto::LINK_STATE_STOPPED;
     IEC104Proto::ConnectionState connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
     std::string lastError;
+    std::optional<std::chrono::steady_clock::time_point> serverBindRetrySince;
+    bool serverBindRetryCancelled = false;
     PointTable pointTable;
     bool pointTableConfigured = false;
     std::unordered_map<std::string, mskdsp::numeric::Decimal20> lastReportedByTag;
@@ -149,7 +157,9 @@ private:
 
   grpc::Status fillLinkInfoLocked(const LinkRuntime &link, IEC104Proto::LinkInfo *out) const;
   grpc::Status checkStartPreconditionsLocked(const LinkRuntime &link) const;
-  grpc::Status tryAutoStartLink(const std::string &connName, std::string_view trigger);
+  enum class StartMode { Manual, Automatic, Retry };
+  grpc::Status startLink(const std::string &connName, StartMode mode, std::string_view trigger = {},
+                         std::optional<std::chrono::steady_clock::time_point> retrySince = std::nullopt);
   void loadPersistedConfig(std::string_view trigger);
   grpc::Status saveLinksLocked();
   grpc::Status savePointTablesLocked();
@@ -208,6 +218,7 @@ private:
   std::unique_ptr<IEC104LinkStore> linkStore_;
   std::unique_ptr<IEC104PointTableStore> pointTableStore_;
   DataCenterClient dataCenter_;
+  std::function<grpc::Status(TcpLink &, boost::system::error_code *, bool)> startTransport_{&TcpLink::Start};
   std::function<grpc::Status(int64_t)> systemTimeSetter_{setSystemClock};
 };
 

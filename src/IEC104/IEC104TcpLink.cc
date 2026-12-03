@@ -97,7 +97,10 @@ TcpLink::~TcpLink() {
   Stop();
 }
 
-grpc::Status TcpLink::Start() {
+grpc::Status TcpLink::Start(boost::system::error_code* bindError, bool retryingServerBind) {
+  if (bindError != nullptr) {
+    bindError->clear();
+  }
   auto status = validateLinkConfig(config_);
   if (!status.ok()) {
     return status;
@@ -108,9 +111,11 @@ grpc::Status TcpLink::Start() {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路已在运行");
   }
 
-  LOG_INFO("IEC104 链路启动: conn_name={}, 角色={}",
-           config_.conn_name(),
-           config_.role() == IEC104Proto::ROLE_CLIENT ? "客户端" : "服务端");
+  if (!retryingServerBind) {
+    LOG_INFO("IEC104 链路启动: conn_name={}, 角色={}",
+             config_.conn_name(),
+             config_.role() == IEC104Proto::ROLE_CLIENT ? "客户端" : "服务端");
+  }
 
   io_.restart();
   acceptor_.reset();
@@ -140,7 +145,14 @@ grpc::Status TcpLink::Start() {
     }
     acceptor_->bind(endpoint, ec);
     if (ec) {
-      LOG_ERROR("IEC104 监听器绑定失败: conn_name={}, 错误={}", config_.conn_name(), ec.message());
+      if (bindError != nullptr) {
+        *bindError = ec;
+      }
+      if (!retryingServerBind ||
+          ec != boost::system::errc::make_error_condition(boost::system::errc::address_not_available)) {
+        LOG_ERROR("IEC104 监听器绑定失败: conn_name={}, 本地={}:{}, 错误码={}, 错误={}",
+                  config_.conn_name(), endpoint.address().to_string(), endpoint.port(), ec.value(), ec.message());
+      }
       acceptor_.reset();
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, std::format("acceptor 绑定失败: {}", ec.message()));
     }

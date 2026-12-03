@@ -1,6 +1,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <chrono>
 #include <condition_variable>
@@ -15,9 +16,13 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/system/error_code.hpp>
 
 #include "DataCenter_mock.grpc.pb.h"
 #include "IEC104LinkManager.h"
@@ -124,6 +129,10 @@ public:
 
   static void SetSystemTimeSetter(LinkManager& mgr, std::function<grpc::Status(int64_t)> setter) {
     mgr.systemTimeSetter_ = std::move(setter);
+  }
+
+  static void SetStartTransport(LinkManager& mgr, std::function<grpc::Status(TcpLink&, boost::system::error_code*, bool)> start) {
+    mgr.startTransport_ = std::move(start);
   }
 
   static std::vector<PointValue> BuildInterrogationSnapshot(LinkManager& mgr, const std::string& connName) {
@@ -642,6 +651,179 @@ TEST(IEC104LinkManagerTest, LoadPersistedConfigAutoStartsRestoredReadyLink) {
 
     ASSERT_TRUE(mgr.StopLink("conn-persist").ok());
   }
+}
+
+namespace {
+class IEC104ServerBindRetryTest : public testing::Test {
+protected:
+  void SetUp() override {
+    restored_.setDataCenterStub(stub_);
+    IEC104LinkManagerTestPeer::SetStartTransport(restored_, [this](IEC104::TcpLink& link, boost::system::error_code* bindError, bool retrying) {
+      if (retrying) {
+        ++retryAttempts_;
+      }
+      if (addressUnavailable_) {
+        EXPECT_NE(bindError, nullptr);
+        if (bindError) {
+          *bindError = boost::system::errc::make_error_code(boost::system::errc::address_not_available);
+        }
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "监听器绑定失败");
+      }
+      return link.Start(bindError, retrying);
+    });
+  }
+
+  void PersistServer(uint16_t port) {
+    LinkManager mgr("IEC104", configDbPath_);
+    mgr.setDataCenterStub(stub_);
+
+    IEC104Proto::LinkInfo info;
+    ASSERT_TRUE(mgr.UpsertLink(MakeServerLinkReq(kConnName, "127.0.0.1", port), &info).ok());
+    IEC104Proto::UpsertPointTableRequest pointReq;
+    pointReq.set_conn_name(kConnName);
+    pointReq.set_replace(true);
+    *pointReq.add_points() = MakePoint("A", 100);
+    ASSERT_TRUE(mgr.UpsertPointTable(pointReq).ok());
+  }
+
+  static constexpr char kConnName[] = "server-bind-retry";
+  ScopedTempDir dir_;
+  const std::filesystem::path configDbPath_ = dir_.path() / "config.db";
+  FakeDataCenterState state_;
+  const std::shared_ptr<DataCenterProto::DataCenterService::StubInterface> stub_ = MakeStub(&state_);
+  bool addressUnavailable_ = false;
+  int retryAttempts_ = 0;
+  LinkManager restored_{"IEC104", configDbPath_};
+};
+}  // 命名空间结束
+
+// 验证：恢复时监听地址不可用，地址可用后在原端点实际监听并确认 STARTDT。
+TEST_F(IEC104ServerBindRetryTest, RestoredServerListensWhenAddressBecomesAvailable) {
+  namespace asio = boost::asio;
+  using tcp = asio::ip::tcp;
+
+  const auto port = AllocateFreeTcpPort();
+  ASSERT_NO_FATAL_FAILURE(PersistServer(port));
+  addressUnavailable_ = true;
+  restored_.LoadPersistedConfig();
+
+  IEC104Proto::LinkInfo info;
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_STOPPED);
+  EXPECT_THAT(info.last_error(), testing::HasSubstr("地址不可用"));
+  EXPECT_THAT(info.last_error(), testing::HasSubstr("重试"));
+  EXPECT_EQ(info.config().local().ip(), "127.0.0.1");
+  EXPECT_EQ(info.config().local().port(), port);
+
+  restored_.RetryPendingServerBinds();
+  EXPECT_EQ(retryAttempts_, 1);
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_STOPPED);
+  EXPECT_THAT(info.last_error(), testing::HasSubstr("重试"));
+
+  addressUnavailable_ = false;
+  restored_.RetryPendingServerBinds();
+  EXPECT_EQ(retryAttempts_, 2);
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_RUNNING);
+  EXPECT_TRUE(info.last_error().empty());
+
+  asio::io_context io;
+  tcp::socket client(io);
+  boost::system::error_code ec;
+  client.connect(tcp::endpoint(asio::ip::address_v4::loopback(), port), ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  constexpr std::array<uint8_t, 6> startDtAct{0x68, 0x04, 0x07, 0x00, 0x00, 0x00};
+  constexpr std::array<uint8_t, 6> startDtCon{0x68, 0x04, 0x0b, 0x00, 0x00, 0x00};
+  asio::write(client, asio::buffer(startDtAct), ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  std::array<uint8_t, 6> response{};
+  boost::system::error_code readError = asio::error::timed_out;
+  asio::async_read(client, asio::buffer(response), [&readError](const boost::system::error_code& error, std::size_t) {
+    readError = error;
+  });
+  io.run_for(std::chrono::seconds(2));
+  EXPECT_FALSE(readError) << "读取 STARTDT_CON 失败：" << readError.message();
+  EXPECT_EQ(response, startDtCon);
+  client.close(ec);
+  io.run();
+
+  ASSERT_TRUE(restored_.StopLink(kConnName).ok());
+  restored_.RetryPendingServerBinds();
+  EXPECT_EQ(retryAttempts_, 2);
+}
+
+// 验证：等待期间手动停止链路，地址可用后配置重载和后台重试均不启动链路。
+TEST_F(IEC104ServerBindRetryTest, StopLinkCancelsPendingServerBind) {
+  ASSERT_NO_FATAL_FAILURE(PersistServer(AllocateFreeTcpPort()));
+  addressUnavailable_ = true;
+  restored_.LoadPersistedConfig();
+
+  IEC104Proto::LinkInfo info;
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_THAT(info.last_error(), testing::HasSubstr("重试"));
+  ASSERT_TRUE(restored_.StopLink(kConnName).ok());
+
+  addressUnavailable_ = false;
+  restored_.LoadPersistedConfig();
+  restored_.RetryPendingServerBinds();
+  EXPECT_EQ(retryAttempts_, 0);
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_STOPPED);
+  EXPECT_THAT(info.last_error(), testing::Not(testing::HasSubstr("重试")));
+}
+
+// 验证：自动恢复时实际端口被占用，端口释放后也不会由后台启动链路。
+TEST_F(IEC104ServerBindRetryTest, OccupiedServerPortDoesNotScheduleRetry) {
+  namespace asio = boost::asio;
+  using tcp = asio::ip::tcp;
+
+  asio::io_context io;
+  tcp::acceptor external(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0), false);
+  ASSERT_NO_FATAL_FAILURE(PersistServer(external.local_endpoint().port()));
+  restored_.LoadPersistedConfig();
+
+  IEC104Proto::LinkInfo info;
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_STOPPED);
+  EXPECT_THAT(info.last_error(), testing::HasSubstr("绑定失败"));
+  EXPECT_THAT(info.last_error(), testing::Not(testing::HasSubstr("重试")));
+  const auto bindError = info.last_error();
+
+  external.close();
+  restored_.RetryPendingServerBinds();
+  EXPECT_EQ(retryAttempts_, 0);
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_STOPPED);
+  EXPECT_EQ(info.last_error(), bindError);
+}
+
+// 验证：等待地址期间端口被占用，重试报告绑定失败并取消后续重试。
+TEST_F(IEC104ServerBindRetryTest, OccupiedServerPortEndsPendingRetry) {
+  namespace asio = boost::asio;
+  using tcp = asio::ip::tcp;
+
+  asio::io_context io;
+  tcp::acceptor external(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0), false);
+  ASSERT_NO_FATAL_FAILURE(PersistServer(external.local_endpoint().port()));
+  addressUnavailable_ = true;
+  restored_.LoadPersistedConfig();
+
+  addressUnavailable_ = false;
+  restored_.RetryPendingServerBinds();
+  EXPECT_EQ(retryAttempts_, 1);
+
+  IEC104Proto::LinkInfo info;
+  ASSERT_TRUE(restored_.GetLink(kConnName, &info).ok());
+  EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_STOPPED);
+  EXPECT_THAT(info.last_error(), testing::HasSubstr("绑定失败"));
+  EXPECT_THAT(info.last_error(), testing::Not(testing::HasSubstr("重试")));
+
+  external.close();
+  restored_.RetryPendingServerBinds();
+  EXPECT_EQ(retryAttempts_, 1);
 }
 
 // 验证：RenameLink 落盘后，新实例恢复时仅保留新名字且点表仍可读取。

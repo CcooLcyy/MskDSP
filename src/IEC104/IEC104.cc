@@ -1,6 +1,7 @@
 #include "IEC104.h"
 
 #include <boost/dll.hpp>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -47,9 +48,14 @@ void IEC104::start(std::stop_token stopToken) {
 
   std::mutex mu;
   std::condition_variable_any cv;
-  std::stop_callback cb(stopToken, [&cv]() { cv.notify_all(); });
   std::unique_lock lock(mu);
-  cv.wait(lock, [&stopToken]() { return stopToken.stop_requested(); });
+  while (!stopToken.stop_requested()) {
+    cv.wait_for(lock, stopToken, std::chrono::seconds(5), [] { return false; });
+    if (!stopToken.stop_requested()) {
+      linkManager_.RetryPendingServerBinds(stopToken);
+    }
+  }
+  linkManager_.CancelPendingServerBinds();
   linkManager_.StopSimulationPeriodicReports();
   LOG_INFO("IEC104 模块停止");
 }

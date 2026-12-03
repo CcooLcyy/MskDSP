@@ -100,6 +100,16 @@ LinkManager::~LinkManager() {
   StopSimulationPeriodicReports();
 }
 
+bool LinkManager::LinkRuntime::CancelServerBindRetry() {
+  if (!serverBindRetrySince) {
+    return false;
+  }
+  serverBindRetrySince.reset();
+  serverBindRetryCancelled = true;
+  lastError.clear();
+  return true;
+}
+
 LinkManager::LinkRuntime::~LinkRuntime() {
   if (!transport) {
     return;
@@ -356,37 +366,6 @@ grpc::Status LinkManager::checkStartPreconditionsLocked(const LinkRuntime &link)
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::tryAutoStartLink(const std::string &connName, std::string_view trigger) {
-  size_t pointCount = 0;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = linksByName_.find(connName);
-    if (it == linksByName_.end()) {
-      return makeNotFound(connName);
-    }
-    pointCount = it->second.pointTable.Tags().size();
-    if (it->second.state == IEC104Proto::LINK_STATE_RUNNING) {
-      LOG_INFO("IEC104 自动启动链路跳过: conn_name={}, 触发来源={}, 原因=链路已在运行", connName, trigger);
-      return grpc::Status::OK;
-    }
-    auto status = checkStartPreconditionsLocked(it->second);
-    if (!status.ok()) {
-      it->second.lastError = status.error_message();
-      LOG_INFO("IEC104 自动启动链路跳过: conn_name={}, 触发来源={}, 点数={}, 原因={}", connName, trigger, pointCount, status.error_message());
-      return status;
-    }
-  }
-
-  LOG_INFO("IEC104 自动启动链路: conn_name={}, 触发来源={}, 规则=链路非待删除且至少存在 1 条有效点表记录, 点数={}", connName, trigger, pointCount);
-  auto status = StartLink(connName);
-  if (!status.ok()) {
-    LOG_WARNING("IEC104 自动启动链路失败: conn_name={}, 触发来源={}, 原因={}", connName, trigger, status.error_message());
-  } else {
-    LOG_INFO("IEC104 自动启动链路成功: conn_name={}, 触发来源={}", connName, trigger);
-  }
-  return status;
-}
-
 void LinkManager::TryAutoStartReadyLinks(std::string_view trigger) {
   std::vector<std::string> connNames;
   {
@@ -405,7 +384,36 @@ void LinkManager::TryAutoStartReadyLinks(std::string_view trigger) {
   }
 
   for (const auto &connName : connNames) {
-    (void)tryAutoStartLink(connName, trigger);
+    (void)startLink(connName, StartMode::Automatic, trigger);
+  }
+}
+
+void LinkManager::RetryPendingServerBinds(std::stop_token stopToken) {
+  std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> pending;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto &[connName, link] : linksByName_) {
+      if (link.serverBindRetrySince) {
+        pending.emplace_back(connName, *link.serverBindRetrySince);
+      }
+    }
+  }
+  for (const auto &[connName, retrySince] : pending) {
+    if (stopToken.stop_requested()) {
+      break;
+    }
+    (void)startLink(connName, StartMode::Retry, "服务端监听重试", retrySince);
+  }
+}
+
+void LinkManager::CancelPendingServerBinds() {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (auto &[connName, link] : linksByName_) {
+    if (link.serverBindRetrySince) {
+      link.serverBindRetrySince.reset();
+      link.lastError.clear();
+      LOG_INFO("IEC104 模块停止，取消监听重试: conn_name={}", connName);
+    }
   }
 }
 
@@ -616,6 +624,13 @@ void LinkManager::loadPersistedConfig(std::string_view trigger) {
   std::unordered_map<std::string, ListenEndpoint> replacedServerListenByName;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    // 模块启动阶段重载可能与人工操作交错。保留当次运行期间已取消的监听重试。
+    for (auto &[connName, link] : restoredLinks) {
+      const auto previous = linksByName_.find(connName);
+      if (previous != linksByName_.end()) {
+        link.serverBindRetryCancelled = previous->second.serverBindRetryCancelled;
+      }
+    }
     // 用 swap 摘出旧表：保证锁内不发生任何链路析构。
     replacedLinks.swap(linksByName_);
     replacedServerListenByName.swap(reservedServerListenByName_);
@@ -779,6 +794,7 @@ grpc::Status LinkManager::UpsertLink(const IEC104Proto::UpsertLinkRequest &reque
 
       it->second.config = config;
       it->second.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
+      it->second.CancelServerBindRetry();
       it->second.lastError.clear();
       status = saveLinksLocked();
       if (!status.ok()) {
@@ -870,6 +886,7 @@ grpc::Status LinkManager::UpsertLink(const IEC104Proto::UpsertLinkRequest &reque
 
       it->second.config = config;
       it->second.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
+      it->second.CancelServerBindRetry();
       it->second.lastError.clear();
       if (isServer) {
         reservedServerListenByName_[connName] = desiredListen;
@@ -948,6 +965,9 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路处于待删除状态");
     }
 
+    if (it->second.CancelServerBindRetry()) {
+      LOG_INFO("IEC104 链路改名，取消监听重试: conn_name={}", oldConnName);
+    }
     pendingCreateByName_.insert(newConnName);
     reservedRenameName = true;
     expectedConnId = it->second.connId;
@@ -1236,6 +1256,11 @@ void LinkManager::handleTransportConnectionState(const std::string &connName,
 }
 
 grpc::Status LinkManager::StartLink(const std::string &connName) {
+  return startLink(connName, StartMode::Manual);
+}
+
+grpc::Status LinkManager::startLink(const std::string &connName, StartMode mode, std::string_view trigger,
+                                    std::optional<std::chrono::steady_clock::time_point> retrySince) {
   auto status = validateConnName(connName);
   if (!status.ok()) {
     return status;
@@ -1257,15 +1282,35 @@ grpc::Status LinkManager::StartLink(const std::string &connName) {
     return makeNotFound(connName);
   }
   auto &link = it->second;
+  // 重试名单在锁外遍历。真正启动前在锁内再次检查，避免重新启动已取消重试的链路。
+  if (mode == StartMode::Retry && (!retrySince || link.serverBindRetrySince != retrySince)) {
+    return grpc::Status::OK;
+  }
+  if (mode == StartMode::Automatic && (link.serverBindRetrySince || link.serverBindRetryCancelled)) {
+    return grpc::Status::OK;
+  }
   if (link.state == IEC104Proto::LINK_STATE_RUNNING) {
-    LOG_INFO("IEC104 启动连接请求幂等成功: conn_name={}, 原因=链路已在运行", connName);
+    if (mode == StartMode::Automatic) {
+      LOG_INFO("IEC104 自动启动链路跳过: conn_name={}, 触发来源={}, 原因=链路已在运行", connName, trigger);
+    } else {
+      LOG_INFO("IEC104 启动连接请求幂等成功: conn_name={}, 原因=链路已在运行", connName);
+    }
     return grpc::Status::OK;
   }
 
   status = checkStartPreconditionsLocked(link);
   if (!status.ok()) {
+    link.serverBindRetrySince.reset();
     link.lastError = status.error_message();
+    if (mode != StartMode::Manual) {
+      LOG_INFO("IEC104 自动启动链路跳过: conn_name={}, 触发来源={}, 点数={}, 原因={}",
+               connName, trigger, link.pointTable.Tags().size(), status.error_message());
+    }
     return status;
+  }
+  if (mode == StartMode::Automatic) {
+    LOG_INFO("IEC104 自动启动链路: conn_name={}, 触发来源={}, 规则=链路非待删除且至少存在 1 条有效点表记录, 点数={}",
+             connName, trigger, link.pointTable.Tags().size());
   }
 
   // 先摘出上一轮可能残留的订阅线程，真正的停止延后到锁外完成（见上方声明说明）。
@@ -1288,10 +1333,27 @@ grpc::Status LinkManager::StartLink(const std::string &connName) {
   link.transport = std::make_unique<TcpLink>(link.config);
   configureTransportCallbacksLocked(connName, &link);
 
-  status = link.transport->Start();
+  boost::system::error_code bindError;
+  status = startTransport_(*link.transport, &bindError, mode == StartMode::Retry);
   if (!status.ok()) {
     link.lastError = status.error_message();
     link.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
+    if (link.config.role() == IEC104Proto::ROLE_SERVER &&
+        bindError == boost::system::errc::make_error_condition(boost::system::errc::address_not_available) &&
+        (mode != StartMode::Manual || link.serverBindRetrySince)) {
+      if (!link.serverBindRetrySince) {
+        link.serverBindRetrySince = std::chrono::steady_clock::now();
+        LOG_WARNING("IEC104 监听地址不可用，等待重试: conn_name={}, 本地={}:{}, 触发来源={}",
+                    connName, link.config.local().ip(), link.config.local().port(), trigger);
+      }
+      link.lastError += "，监听地址不可用，正在重试";
+    } else {
+      link.serverBindRetrySince.reset();
+      if (mode != StartMode::Manual) {
+        LOG_WARNING("IEC104 自动启动链路失败: conn_name={}, 触发来源={}, 原因={}",
+                    connName, trigger, status.error_message());
+      }
+    }
     // 启动失败的传输层同样移出锁外回收，与上方替换路径保持一致，避免日后 Start 先起线程再失败时持锁析构。
     detachTransportCallbacks(link.transport.get());
     failedTransport = std::move(link.transport);
@@ -1300,6 +1362,16 @@ grpc::Status LinkManager::StartLink(const std::string &connName) {
 
   link.state = IEC104Proto::LINK_STATE_RUNNING;
   link.lastError.clear();
+  link.serverBindRetryCancelled = false;
+  if (link.serverBindRetrySince) {
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - *link.serverBindRetrySince);
+    link.serverBindRetrySince.reset();
+    LOG_INFO("IEC104 监听恢复: conn_name={}, 本地={}:{}, 等待毫秒={}",
+             connName, link.config.local().ip(), link.config.local().port(), waited.count());
+  } else if (mode == StartMode::Automatic) {
+    LOG_INFO("IEC104 自动启动链路成功: conn_name={}, 触发来源={}", connName, trigger);
+  }
   if (isSlaveStation(link.config)) {
     // 订阅线程始终保持运行；仅对模拟快照中已有的 Tag 屏蔽真实更新。
     startDataCenterSubscribeLocked(connName, &link);
@@ -1330,6 +1402,9 @@ grpc::Status LinkManager::StopLink(const std::string &connName) {
       return makeNotFound(connName);
     }
     pendingDelete = (it->second.state == IEC104Proto::LINK_STATE_PENDING_DELETE);
+    if (it->second.CancelServerBindRetry()) {
+      LOG_INFO("IEC104 链路停止，取消监听重试: conn_name={}", connName);
+    }
     detachDataCenterSubscribeLocked(&it->second, &dataCenterSubscribe);
     detachTimeSyncSubscribeLocked(&it->second, &timeSyncSubscribe);
     detachCommandSubscribeLocked(&it->second, &commandSubscribe);

@@ -14,6 +14,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/system/error_code.hpp>
 #include <grpcpp/support/status.h>
 
 #include "IEC104.pb.h"
@@ -68,7 +69,7 @@ public:
   TcpLink(const TcpLink&) = delete;
   TcpLink& operator=(const TcpLink&) = delete;
 
-  grpc::Status Start();
+  grpc::Status Start(boost::system::error_code* bindError = nullptr, bool retryingServerBind = false);
   void Stop();
   bool IsRunning() const;
   IEC104Proto::ConnectionState ConnectionState() const;
