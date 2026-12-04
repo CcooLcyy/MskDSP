@@ -881,7 +881,8 @@ TEST(ModbusRtuLinkManagerTest, SharedMqttBusLogsCurrentCommandLink) {
   struct LogCapture {
     std::ostringstream stream;
     decltype(boost::log::add_console_log(stream)) sink = boost::log::add_console_log(
-        stream, boost::log::keywords::format = boost::log::expressions::smessage);
+        stream,
+        boost::log::keywords::format = (boost::log::expressions::stream << boost::log::expressions::smessage));
     ~LogCapture() { boost::log::core::get()->remove_sink(sink); }
   } logs;
   DataCenterProto::ExecuteCommandResponse accepted;
