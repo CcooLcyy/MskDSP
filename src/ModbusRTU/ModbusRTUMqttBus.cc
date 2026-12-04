@@ -66,7 +66,7 @@ void MqttBus::Close() {
            config_.serial_port());
 }
 
-grpc::Status MqttBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) {
+grpc::Status MqttBus::ReadCoil(BusTarget target, uint16_t address, bool* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
@@ -78,7 +78,7 @@ grpc::Status MqttBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) {
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionReadCoils);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -87,13 +87,13 @@ grpc::Status MqttBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) {
   SerialBus::appendCrc(&frame);
 
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(frame, &responseFrame);
+  status = sendFrame(target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
 
   std::vector<uint8_t> data;
-  status = parseReadResponse(responseFrame, deviceId, kFunctionReadCoils, 1, &data);
+  status = parseReadResponse(responseFrame, target.deviceId, kFunctionReadCoils, 1, &data);
   if (!status.ok()) {
     return status;
   }
@@ -104,12 +104,12 @@ grpc::Status MqttBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) {
   return grpc::Status::OK;
 }
 
-grpc::Status MqttBus::ReadHoldingRegister(uint8_t deviceId, uint16_t address, uint16_t* out) {
+grpc::Status MqttBus::ReadHoldingRegister(BusTarget target, uint16_t address, uint16_t* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   std::vector<uint16_t> values;
-  auto status = ReadHoldingRegisters(deviceId, address, 1, &values);
+  auto status = ReadHoldingRegisters(target, address, 1, &values);
   if (!status.ok()) {
     return status;
   }
@@ -120,7 +120,7 @@ grpc::Status MqttBus::ReadHoldingRegister(uint8_t deviceId, uint16_t address, ui
   return grpc::Status::OK;
 }
 
-grpc::Status MqttBus::ReadHoldingRegisters(uint8_t deviceId,
+grpc::Status MqttBus::ReadHoldingRegisters(BusTarget target,
                                            uint16_t address,
                                            uint16_t quantity,
                                            std::vector<uint16_t>* out) {
@@ -139,7 +139,7 @@ grpc::Status MqttBus::ReadHoldingRegisters(uint8_t deviceId,
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionReadHoldingRegisters);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -148,13 +148,13 @@ grpc::Status MqttBus::ReadHoldingRegisters(uint8_t deviceId,
   SerialBus::appendCrc(&frame);
 
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(frame, &responseFrame);
+  status = sendFrame(target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
 
   std::vector<uint8_t> data;
-  status = parseReadResponse(responseFrame, deviceId, kFunctionReadHoldingRegisters, quantity, &data);
+  status = parseReadResponse(responseFrame, target.deviceId, kFunctionReadHoldingRegisters, quantity, &data);
   if (!status.ok()) {
     return status;
   }
@@ -169,21 +169,22 @@ grpc::Status MqttBus::ReadHoldingRegisters(uint8_t deviceId,
     const uint16_t value = static_cast<uint16_t>((static_cast<uint16_t>(data[offset]) << 8) | data[offset + 1]);
     out->push_back(value);
   }
-  LOG_DEBUG("ModbusRTU MQTT 保持寄存器响应解析完成: conn_name={}, serial_port={}, address={}, quantity={}, 数据={}",
-            config_.conn_name(),
+  LOG_DEBUG("ModbusRTU MQTT 保持寄存器响应解析完成: conn_name={}, serial_port={}, device_id={}, address={}, quantity={}, 数据={}",
+            target.connName,
             config_.serial_port(),
+            target.deviceId,
             address,
             quantity,
             bytesToHex(data));
   return grpc::Status::OK;
 }
 
-grpc::Status MqttBus::ReadInputRegister(uint8_t deviceId, uint16_t address, uint16_t* out) {
+grpc::Status MqttBus::ReadInputRegister(BusTarget target, uint16_t address, uint16_t* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   std::vector<uint16_t> values;
-  auto status = ReadInputRegisters(deviceId, address, 1, &values);
+  auto status = ReadInputRegisters(target, address, 1, &values);
   if (!status.ok()) {
     return status;
   }
@@ -194,7 +195,7 @@ grpc::Status MqttBus::ReadInputRegister(uint8_t deviceId, uint16_t address, uint
   return grpc::Status::OK;
 }
 
-grpc::Status MqttBus::WriteSingleCoil(uint8_t deviceId, uint16_t address, bool value) {
+grpc::Status MqttBus::WriteSingleCoil(BusTarget target, uint16_t address, bool value) {
   std::lock_guard<std::mutex> lock(mu_);
   auto status = ensureOpenLocked();
   if (!status.ok()) {
@@ -202,24 +203,24 @@ grpc::Status MqttBus::WriteSingleCoil(uint8_t deviceId, uint16_t address, bool v
   }
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionWriteSingleCoil);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
   frame.push_back(value ? 0xFF : 0x00);
   frame.push_back(0x00);
   SerialBus::appendCrc(&frame);
-  LOG_INFO("ModbusRTU MQTT 写单线圈请求: 设备={}, 地址={}, 值={}, 报文={}",
-           deviceId, address, value, bytesToHex(frame));
+  LOG_INFO("ModbusRTU MQTT 写单线圈请求: conn_name={}, serial_port={}, device_id={}, 地址={}, 值={}, 报文={}",
+           target.connName, config_.serial_port(), target.deviceId, address, value, bytesToHex(frame));
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(frame, &responseFrame);
+  status = sendFrame(target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
-  return parseWriteSingleCoilResponse(responseFrame, deviceId, address, value);
+  return parseWriteSingleCoilResponse(responseFrame, target.deviceId, address, value);
 }
 
-grpc::Status MqttBus::ReadInputRegisters(uint8_t deviceId,
+grpc::Status MqttBus::ReadInputRegisters(BusTarget target,
                                          uint16_t address,
                                          uint16_t quantity,
                                          std::vector<uint16_t>* out) {
@@ -238,7 +239,7 @@ grpc::Status MqttBus::ReadInputRegisters(uint8_t deviceId,
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionReadInputRegisters);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -247,13 +248,13 @@ grpc::Status MqttBus::ReadInputRegisters(uint8_t deviceId,
   SerialBus::appendCrc(&frame);
 
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(frame, &responseFrame);
+  status = sendFrame(target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
 
   std::vector<uint8_t> data;
-  status = parseReadResponse(responseFrame, deviceId, kFunctionReadInputRegisters, quantity, &data);
+  status = parseReadResponse(responseFrame, target.deviceId, kFunctionReadInputRegisters, quantity, &data);
   if (!status.ok()) {
     return status;
   }
@@ -268,16 +269,17 @@ grpc::Status MqttBus::ReadInputRegisters(uint8_t deviceId,
     const uint16_t value = static_cast<uint16_t>((static_cast<uint16_t>(data[offset]) << 8) | data[offset + 1]);
     out->push_back(value);
   }
-  LOG_DEBUG("ModbusRTU MQTT 输入寄存器响应解析完成: conn_name={}, serial_port={}, address={}, quantity={}, 数据={}",
-            config_.conn_name(),
+  LOG_DEBUG("ModbusRTU MQTT 输入寄存器响应解析完成: conn_name={}, serial_port={}, device_id={}, address={}, quantity={}, 数据={}",
+            target.connName,
             config_.serial_port(),
+            target.deviceId,
             address,
             quantity,
             bytesToHex(data));
   return grpc::Status::OK;
 }
 
-grpc::Status MqttBus::WriteSingleRegister(uint8_t deviceId, uint16_t address, uint16_t value) {
+grpc::Status MqttBus::WriteSingleRegister(BusTarget target, uint16_t address, uint16_t value) {
   std::lock_guard<std::mutex> lock(mu_);
   auto status = ensureOpenLocked();
   if (!status.ok()) {
@@ -286,7 +288,7 @@ grpc::Status MqttBus::WriteSingleRegister(uint8_t deviceId, uint16_t address, ui
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionWriteSingleRegister);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -295,14 +297,14 @@ grpc::Status MqttBus::WriteSingleRegister(uint8_t deviceId, uint16_t address, ui
   SerialBus::appendCrc(&frame);
 
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(frame, &responseFrame);
+  status = sendFrame(target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
-  return parseWriteSingleRegisterResponse(responseFrame, deviceId, address, value);
+  return parseWriteSingleRegisterResponse(responseFrame, target.deviceId, address, value);
 }
 
-grpc::Status MqttBus::WriteMultipleRegisters(uint8_t deviceId,
+grpc::Status MqttBus::WriteMultipleRegisters(BusTarget target,
                                              uint16_t address,
                                              const std::vector<uint16_t>& values) {
   if (values.empty()) {
@@ -321,7 +323,7 @@ grpc::Status MqttBus::WriteMultipleRegisters(uint8_t deviceId,
 
   std::vector<uint8_t> frame;
   frame.reserve(9 + values.size() * 2);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionWriteMultipleRegisters);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -335,11 +337,11 @@ grpc::Status MqttBus::WriteMultipleRegisters(uint8_t deviceId,
   SerialBus::appendCrc(&frame);
 
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(frame, &responseFrame);
+  status = sendFrame(target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
-  return parseWriteMultipleRegistersResponse(responseFrame, deviceId, address, quantity);
+  return parseWriteMultipleRegistersResponse(responseFrame, target.deviceId, address, quantity);
 }
 
 grpc::Status MqttBus::ensureOpenLocked() {
@@ -363,7 +365,7 @@ grpc::Status MqttBus::ensureOpenLocked() {
   return grpc::Status::OK;
 }
 
-grpc::Status MqttBus::sendFrame(const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame) {
+grpc::Status MqttBus::sendFrame(BusTarget target, const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame) {
   if (outFrame == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "outFrame 为空");
   }
@@ -390,12 +392,14 @@ grpc::Status MqttBus::sendFrame(const std::vector<uint8_t>& frame, std::vector<u
   const auto requestJson = boost::json::serialize(requestObj);
   const auto reqTopic = requestTopic();
   const auto respTopic = responseTopic();
-  LOG_INFO("ModbusRTU MQTT UART 请求发送: conn_name={}, 请求主题={}, 响应主题={}, RTU报文={}",
-           config_.conn_name(),
+  const auto logContext = std::format("conn_name={}, serial_port={}, device_id={}",
+                                      target.connName, config_.serial_port(), target.deviceId);
+  LOG_INFO("ModbusRTU MQTT UART 请求发送: {}, 请求主题={}, 响应主题={}, RTU报文={}",
+           logContext,
            reqTopic,
            respTopic,
            bytesToHex(frame));
-  LOG_INFO("ModbusRTU MQTT UART 请求报文: conn_name={}, payload={}", config_.conn_name(), requestJson);
+  LOG_INFO("ModbusRTU MQTT UART 请求报文: {}, payload={}", logContext, requestJson);
 
   std::string responsePayload;
   std::string error;
@@ -409,24 +413,19 @@ grpc::Status MqttBus::sendFrame(const std::vector<uint8_t>& frame, std::vector<u
                                         &responsePayload,
                                         &error);
   if (!status.ok()) {
-    LOG_ERROR("ModbusRTU MQTT UART 请求失败: conn_name={}, serial_port={}, 原因={}",
-              config_.conn_name(),
-              config_.serial_port(),
-              error);
+    LOG_ERROR("ModbusRTU MQTT UART 请求失败: {}, 原因={}", logContext, error);
     return status;
   }
   if (responsePayload.empty()) {
-    LOG_ERROR("ModbusRTU MQTT UART 响应为空: conn_name={}, serial_port={}",
-              config_.conn_name(),
-              config_.serial_port());
+    LOG_ERROR("ModbusRTU MQTT UART 响应为空: {}", logContext);
     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "MQTT UART 响应为空");
   }
-  LOG_INFO("ModbusRTU MQTT UART 响应报文: conn_name={}, payload={}", config_.conn_name(), responsePayload);
+  LOG_INFO("ModbusRTU MQTT UART 响应报文: {}, payload={}", logContext, responsePayload);
 
   boost::system::error_code ec;
   auto parsed = boost::json::parse(responsePayload, ec);
   if (ec || !parsed.is_object()) {
-    LOG_ERROR("ModbusRTU MQTT UART 响应解析失败: conn_name={}, 原因={}", config_.conn_name(), ec.message());
+    LOG_ERROR("ModbusRTU MQTT UART 响应解析失败: {}, 原因={}", logContext, ec.message());
     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "MQTT UART 响应解析失败");
   }
 
@@ -437,9 +436,8 @@ grpc::Status MqttBus::sendFrame(const std::vector<uint8_t>& frame, std::vector<u
     const int32_t statusCode = parseStatusCode(statusIt->value(), &ok);
     if (ok && statusCode != 0) {
       const auto statusMessage = statusToMessage(statusCode);
-      LOG_ERROR("ModbusRTU MQTT UART 响应状态失败: conn_name={}, serial_port={}, status={}, 描述={}",
-                config_.conn_name(),
-                config_.serial_port(),
+      LOG_ERROR("ModbusRTU MQTT UART 响应状态失败: {}, status={}, 描述={}",
+                logContext,
                 statusCode,
                 statusMessage);
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, statusMessage);
@@ -448,23 +446,16 @@ grpc::Status MqttBus::sendFrame(const std::vector<uint8_t>& frame, std::vector<u
 
   auto dataIt = responseObj.find("data");
   if (dataIt == responseObj.end() || !dataIt->value().is_string()) {
-    LOG_ERROR("ModbusRTU MQTT UART 响应缺少 data: conn_name={}, serial_port={}",
-              config_.conn_name(),
-              config_.serial_port());
+    LOG_ERROR("ModbusRTU MQTT UART 响应缺少 data: {}", logContext);
     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "MQTT UART 响应缺少 data");
   }
 
   std::vector<uint8_t> responseFrame;
   if (!base64Decode(dataIt->value().as_string().c_str(), &responseFrame)) {
-    LOG_ERROR("ModbusRTU MQTT UART 响应 data Base64 解码失败: conn_name={}, serial_port={}",
-              config_.conn_name(),
-              config_.serial_port());
+    LOG_ERROR("ModbusRTU MQTT UART 响应 data Base64 解码失败: {}", logContext);
     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "MQTT UART 响应 data 解码失败");
   }
-  LOG_INFO("ModbusRTU MQTT UART 响应接收: conn_name={}, serial_port={}, RTU报文={}",
-           config_.conn_name(),
-           config_.serial_port(),
-           bytesToHex(responseFrame));
+  LOG_INFO("ModbusRTU MQTT UART 响应接收: {}, RTU报文={}", logContext, bytesToHex(responseFrame));
   *outFrame = std::move(responseFrame);
   return grpc::Status::OK;
 }

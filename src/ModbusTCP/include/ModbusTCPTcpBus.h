@@ -20,14 +20,14 @@ public:
 
   grpc::Status Open() override;
   void Close() override;
-  grpc::Status ReadCoil(uint8_t deviceId, uint16_t address, bool* out) override;
-  grpc::Status ReadHoldingRegister(uint8_t deviceId, uint16_t address, uint16_t* out) override;
-  grpc::Status ReadHoldingRegisters(uint8_t deviceId, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) override;
-  grpc::Status ReadInputRegister(uint8_t deviceId, uint16_t address, uint16_t* out) override;
-  grpc::Status ReadInputRegisters(uint8_t deviceId, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) override;
-  grpc::Status WriteSingleCoil(uint8_t deviceId, uint16_t address, bool value) override;
-  grpc::Status WriteSingleRegister(uint8_t deviceId, uint16_t address, uint16_t value) override;
-  grpc::Status WriteMultipleRegisters(uint8_t deviceId, uint16_t address, const std::vector<uint16_t>& values) override;
+  grpc::Status ReadCoil(ModbusRTU::BusTarget target, uint16_t address, bool* out) override;
+  grpc::Status ReadHoldingRegister(ModbusRTU::BusTarget target, uint16_t address, uint16_t* out) override;
+  grpc::Status ReadHoldingRegisters(ModbusRTU::BusTarget target, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) override;
+  grpc::Status ReadInputRegister(ModbusRTU::BusTarget target, uint16_t address, uint16_t* out) override;
+  grpc::Status ReadInputRegisters(ModbusRTU::BusTarget target, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) override;
+  grpc::Status WriteSingleCoil(ModbusRTU::BusTarget target, uint16_t address, bool value) override;
+  grpc::Status WriteSingleRegister(ModbusRTU::BusTarget target, uint16_t address, uint16_t value) override;
+  grpc::Status WriteMultipleRegisters(ModbusRTU::BusTarget target, uint16_t address, const std::vector<uint16_t>& values) override;
 
 private:
   grpc::Status openLocked();

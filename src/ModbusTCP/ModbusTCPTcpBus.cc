@@ -238,28 +238,28 @@ grpc::Status TcpBus::readRegisters(uint8_t deviceId, uint8_t function, uint16_t 
   return grpc::Status::OK;
 }
 
-grpc::Status TcpBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) {
+grpc::Status TcpBus::ReadCoil(ModbusRTU::BusTarget target, uint16_t address, bool* out) {
   if (out == nullptr) return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   std::lock_guard lock(mu_); std::vector<uint8_t> pdu{0x01}; putU16(&pdu, address); putU16(&pdu, 1);
-  std::vector<uint8_t> response; auto status = transactLocked(deviceId, pdu, 0x01, &response);
+  std::vector<uint8_t> response; auto status = transactLocked(target.deviceId, pdu, 0x01, &response);
   if (!status.ok()) return status; if (response.size() != 3 || response[1] != 1) return grpc::Status(grpc::StatusCode::DATA_LOSS, "Modbus TCP 线圈响应长度非法"); *out = (response[2] & 1) != 0; return grpc::Status::OK;
 }
 
-grpc::Status TcpBus::ReadHoldingRegister(uint8_t id, uint16_t address, uint16_t* out) { std::vector<uint16_t> v; auto s = readRegisters(id, 0x03, address, 1, &v); if (s.ok() && out) *out = v[0]; return s; }
-grpc::Status TcpBus::ReadHoldingRegisters(uint8_t id, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) { return readRegisters(id, 0x03, address, quantity, out); }
-grpc::Status TcpBus::ReadInputRegister(uint8_t id, uint16_t address, uint16_t* out) { std::vector<uint16_t> v; auto s = readRegisters(id, 0x04, address, 1, &v); if (s.ok() && out) *out = v[0]; return s; }
-grpc::Status TcpBus::ReadInputRegisters(uint8_t id, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) { return readRegisters(id, 0x04, address, quantity, out); }
+grpc::Status TcpBus::ReadHoldingRegister(ModbusRTU::BusTarget target, uint16_t address, uint16_t* out) { std::vector<uint16_t> v; auto s = readRegisters(target.deviceId, 0x03, address, 1, &v); if (s.ok() && out) *out = v[0]; return s; }
+grpc::Status TcpBus::ReadHoldingRegisters(ModbusRTU::BusTarget target, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) { return readRegisters(target.deviceId, 0x03, address, quantity, out); }
+grpc::Status TcpBus::ReadInputRegister(ModbusRTU::BusTarget target, uint16_t address, uint16_t* out) { std::vector<uint16_t> v; auto s = readRegisters(target.deviceId, 0x04, address, 1, &v); if (s.ok() && out) *out = v[0]; return s; }
+grpc::Status TcpBus::ReadInputRegisters(ModbusRTU::BusTarget target, uint16_t address, uint16_t quantity, std::vector<uint16_t>* out) { return readRegisters(target.deviceId, 0x04, address, quantity, out); }
 
 grpc::Status TcpBus::writeSingle(uint8_t deviceId, uint8_t function, uint16_t address, uint16_t value) {
   std::lock_guard lock(mu_); std::vector<uint8_t> pdu{function}; putU16(&pdu, address); putU16(&pdu, value); std::vector<uint8_t> response; auto status = transactLocked(deviceId, pdu, function, &response); if (!status.ok()) return status; if (response != pdu) return grpc::Status(grpc::StatusCode::DATA_LOSS, "Modbus TCP 写单响应回显不匹配"); return grpc::Status::OK;
 }
 
-grpc::Status TcpBus::WriteSingleCoil(uint8_t id, uint16_t address, bool value) { return writeSingle(id, 0x05, address, value ? 0xff00 : 0); }
-grpc::Status TcpBus::WriteSingleRegister(uint8_t id, uint16_t address, uint16_t value) { return writeSingle(id, 0x06, address, value); }
+grpc::Status TcpBus::WriteSingleCoil(ModbusRTU::BusTarget target, uint16_t address, bool value) { return writeSingle(target.deviceId, 0x05, address, value ? 0xff00 : 0); }
+grpc::Status TcpBus::WriteSingleRegister(ModbusRTU::BusTarget target, uint16_t address, uint16_t value) { return writeSingle(target.deviceId, 0x06, address, value); }
 
-grpc::Status TcpBus::WriteMultipleRegisters(uint8_t id, uint16_t address, const std::vector<uint16_t>& values) {
+grpc::Status TcpBus::WriteMultipleRegisters(ModbusRTU::BusTarget target, uint16_t address, const std::vector<uint16_t>& values) {
   if (values.empty() || values.size() > 123) return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "写多寄存器数量非法");
   std::lock_guard lock(mu_); std::vector<uint8_t> pdu{0x10}; putU16(&pdu, address); putU16(&pdu, static_cast<uint16_t>(values.size())); pdu.push_back(static_cast<uint8_t>(values.size() * 2)); for (auto value : values) putU16(&pdu, value);
-  std::vector<uint8_t> response; auto status = transactLocked(id, pdu, 0x10, &response); if (!status.ok()) return status; if (response.size() != 5 || response[0] != 0x10 || getU16(response.data() + 1) != address || getU16(response.data() + 3) != values.size()) return grpc::Status(grpc::StatusCode::DATA_LOSS, "Modbus TCP 写多响应回显不匹配"); return grpc::Status::OK;
+  std::vector<uint8_t> response; auto status = transactLocked(target.deviceId, pdu, 0x10, &response); if (!status.ok()) return status; if (response.size() != 5 || response[0] != 0x10 || getU16(response.data() + 1) != address || getU16(response.data() + 3) != values.size()) return grpc::Status(grpc::StatusCode::DATA_LOSS, "Modbus TCP 写多响应回显不匹配"); return grpc::Status::OK;
 }
 }  // namespace ModbusTCP

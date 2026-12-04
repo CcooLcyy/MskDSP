@@ -1,3 +1,7 @@
+#include <boost/json.hpp>
+#include <boost/log/core.hpp>
+#include <boost/log/expressions.hpp>
+#include <boost/log/utility/setup/console.hpp>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -10,6 +14,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <poll.h>
+#include <sstream>
 #include <stdlib.h>
 #include <string>
 #include <thread>
@@ -20,6 +25,7 @@
 #include "Alarm.grpc.pb.h"
 #include "AlarmService.h"
 #include "DataCenter_mock.grpc.pb.h"
+#include "MQTTManager_mock.grpc.pb.h"
 #include "ModbusRTULinkManager.h"
 #include "ModbusRTUSerialBus.h"
 #include "support/FakeDataCenter.hpp"
@@ -50,6 +56,12 @@ public:
                          const std::string& connName,
                          LastErrorSource source) {
     mgr.clearLastError(connName, source);
+  }
+
+  static bool SharesBus(const LinkManager& mgr, const std::string& first, const std::string& second) {
+    std::lock_guard lock(mgr.mu_);
+    const auto& bus = mgr.linksByName_.at(first).bus;
+    return bus && bus == mgr.linksByName_.at(second).bus;
   }
 
   static uint64_t ReplacedCommandCount(const LinkManager& mgr, const std::string& connName) {
@@ -814,6 +826,76 @@ TEST(ModbusRtuLinkManagerTest, StartLinkRejectsMqttWithoutUpdateConfig) {
 
   auto st = mgr.StartLink("conn-mqtt-start");
   EXPECT_EQ(st.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+}
+
+// 验证：共用 MQTT 串口的链路按请求归属记录收发和超时，即使创建总线的链路已停止。
+TEST(ModbusRtuLinkManagerTest, SharedMqttBusLogsCurrentCommandLink) {
+  FakeDataCenterState state;
+  auto mqtt = std::make_shared<MQTTManagerProto::MockMQTTManagerServiceStub>();
+  LinkManagerTestEnv env;
+  auto& mgr = env.mgr;
+  mgr.setDataCenterStub(MakeStub(&state));
+  ModbusRTUProto::UpdateConfigResponse configResponse;
+  ASSERT_TRUE(mgr.UpdateConfig(MakeMqttUpdateRequest("127.0.0.1", 1883, "shared-bus-test"),
+                               &configResponse).ok());
+  mgr.setMqttStub(mqtt);
+
+  ModbusRTUProto::LinkInfo opener;
+  ASSERT_TRUE(mgr.UpsertLink(MakeMqttLinkReq("NB7", "RS485-1", 7), &opener).ok());
+  ModbusRTUProto::LinkInfo requester;
+  ASSERT_TRUE(mgr.UpsertLink(MakeMqttLinkReq("NB5", "RS485-1", 5), &requester).ok());
+  for (const auto* name : {"NB7", "NB5"}) {
+    ModbusRTUProto::UpsertPointTableRequest pointTable;
+    pointTable.set_conn_name(name);
+    pointTable.set_replace(true);
+    *pointTable.add_points() = MakeWriteSingleRegisterPoint("setpoint", 10);
+    ASSERT_TRUE(mgr.UpsertPointTable(pointTable).ok());
+    ASSERT_TRUE(mgr.StartLink(name).ok());
+  }
+  ASSERT_TRUE(ModbusRTULinkManagerTestPeer::SharesBus(mgr, "NB7", "NB5"));
+  ASSERT_TRUE(mgr.StopLink("NB7").ok());
+
+  EXPECT_CALL(*mqtt, RequestAndWait(_, _, _))
+      .WillOnce([](grpc::ClientContext*, const MQTTManagerProto::RequestAndWaitRequest& request,
+                   MQTTManagerProto::RequestAndWaitResponse* response) {
+        // 写单寄存器的成功响应回显请求中的 RTU 帧。
+        const auto requestJson = boost::json::parse(request.payload());
+        const auto& fields = requestJson.as_object();
+        response->set_ok(true);
+        response->set_payload(boost::json::serialize(boost::json::object{
+            {"token", fields.at("token")}, {"status", 0}, {"data", fields.at("data")}}));
+        return grpc::Status::OK;
+      })
+      .WillOnce(Return(grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "等待响应超时")));
+
+  DataCenterProto::ExecuteCommandRequest command;
+  command.mutable_src()->set_conn_id(99);
+  command.mutable_src()->set_tag("iec104-setpoint");
+  command.mutable_dst()->set_conn_id(requester.conn_id());
+  command.mutable_dst()->set_module_name("ModbusRTU");
+  command.mutable_dst()->set_conn_name("NB5");
+  command.mutable_dst()->set_tag("setpoint");
+  command.mutable_value()->set_double_value(10.0);
+  command.set_quality(DataCenterProto::QUALITY_GOOD);
+
+  struct LogCapture {
+    std::ostringstream stream;
+    decltype(boost::log::add_console_log(stream)) sink = boost::log::add_console_log(
+        stream, boost::log::keywords::format = boost::log::expressions::smessage);
+    ~LogCapture() { boost::log::core::get()->remove_sink(sink); }
+  } logs;
+  DataCenterProto::ExecuteCommandResponse accepted;
+  EXPECT_TRUE(mgr.ExecuteCommand(command, &accepted).ok());
+  EXPECT_EQ(accepted.status(), DataCenterProto::COMMAND_ACCEPTED);
+  DataCenterProto::ExecuteCommandResponse timedOut;
+  EXPECT_TRUE(mgr.ExecuteCommand(command, &timedOut).ok());
+  EXPECT_EQ(timedOut.status(), DataCenterProto::COMMAND_TIMEOUT);
+  ASSERT_TRUE(mgr.StopLink("NB5").ok());
+
+  const auto messages = logs.stream.str();
+  EXPECT_THAT(messages, HasSubstr("UART 请求发送: conn_name=NB5, serial_port=RS485-1, device_id=5,"));
+  EXPECT_THAT(messages, HasSubstr("UART 响应接收: conn_name=NB5, serial_port=RS485-1, device_id=5, RTU报文=05 06"));
+  EXPECT_THAT(messages, HasSubstr("UART 请求失败: conn_name=NB5, serial_port=RS485-1, device_id=5, 原因=请求响应 RPC 失败: 等待响应超时"));
 }
 
 // 验证：UpsertPointTable 成功后链路保持 STOPPED，需显式调用 StartLink 才启动链路功能。

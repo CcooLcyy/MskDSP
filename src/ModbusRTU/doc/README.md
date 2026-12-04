@@ -198,4 +198,6 @@ ModbusRTU 模块负责管理 ModbusRTU 链路与点表，当前同时支持两�
   - 请求/响应 Topic
   - JSON payload
   - Base64 解码后的 RTU 十六进制报文
+- MQTT UART 收发和请求失败日志使用本次读写的 `conn_name`、远端 `serial_port` 和请求 `device_id`。超时或回包异常时，仍以请求中的连接和站号归属日志。
+- 共用串口时，例如先启动 NB7 轮询、再启动 NB5 轮询，NB5 的请求、响应及超时记录都应显示 `conn_name=NB5, serial_port=RS485-1, device_id=5`。总线打开和关闭日志里的连接名取自创建总线时的配置。
 - 生产环境需关注日志量与磁盘占用。

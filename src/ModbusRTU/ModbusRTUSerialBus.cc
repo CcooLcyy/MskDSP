@@ -71,7 +71,7 @@ void SerialBus::Close() {
   opened_ = false;
 }
 
-grpc::Status SerialBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) {
+grpc::Status SerialBus::ReadCoil(BusTarget target, uint16_t address, bool* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
@@ -83,7 +83,7 @@ grpc::Status SerialBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) 
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionReadCoils);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -97,7 +97,7 @@ grpc::Status SerialBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) 
   }
 
   std::vector<uint8_t> data;
-  status = readResponseLocked(deviceId, kFunctionReadCoils, 1, &data);
+  status = readResponseLocked(target.deviceId, kFunctionReadCoils, 1, &data);
   if (!status.ok()) {
     return status;
   }
@@ -108,12 +108,12 @@ grpc::Status SerialBus::ReadCoil(uint8_t deviceId, uint16_t address, bool* out) 
   return grpc::Status::OK;
 }
 
-grpc::Status SerialBus::ReadHoldingRegister(uint8_t deviceId, uint16_t address, uint16_t* out) {
+grpc::Status SerialBus::ReadHoldingRegister(BusTarget target, uint16_t address, uint16_t* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   std::vector<uint16_t> values;
-  auto status = ReadHoldingRegisters(deviceId, address, 1, &values);
+  auto status = ReadHoldingRegisters(target, address, 1, &values);
   if (!status.ok()) {
     return status;
   }
@@ -124,7 +124,7 @@ grpc::Status SerialBus::ReadHoldingRegister(uint8_t deviceId, uint16_t address, 
   return grpc::Status::OK;
 }
 
-grpc::Status SerialBus::ReadHoldingRegisters(uint8_t deviceId,
+grpc::Status SerialBus::ReadHoldingRegisters(BusTarget target,
                                              uint16_t address,
                                              uint16_t quantity,
                                              std::vector<uint16_t>* out) {
@@ -143,7 +143,7 @@ grpc::Status SerialBus::ReadHoldingRegisters(uint8_t deviceId,
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionReadHoldingRegisters);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -157,7 +157,7 @@ grpc::Status SerialBus::ReadHoldingRegisters(uint8_t deviceId,
   }
 
   std::vector<uint8_t> data;
-  status = readResponseLocked(deviceId, kFunctionReadHoldingRegisters, quantity, &data);
+  status = readResponseLocked(target.deviceId, kFunctionReadHoldingRegisters, quantity, &data);
   if (!status.ok()) {
     return status;
   }
@@ -180,12 +180,12 @@ grpc::Status SerialBus::ReadHoldingRegisters(uint8_t deviceId,
   return grpc::Status::OK;
 }
 
-grpc::Status SerialBus::ReadInputRegister(uint8_t deviceId, uint16_t address, uint16_t* out) {
+grpc::Status SerialBus::ReadInputRegister(BusTarget target, uint16_t address, uint16_t* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   std::vector<uint16_t> values;
-  auto status = ReadInputRegisters(deviceId, address, 1, &values);
+  auto status = ReadInputRegisters(target, address, 1, &values);
   if (!status.ok()) {
     return status;
   }
@@ -196,7 +196,7 @@ grpc::Status SerialBus::ReadInputRegister(uint8_t deviceId, uint16_t address, ui
   return grpc::Status::OK;
 }
 
-grpc::Status SerialBus::WriteSingleCoil(uint8_t deviceId, uint16_t address, bool value) {
+grpc::Status SerialBus::WriteSingleCoil(BusTarget target, uint16_t address, bool value) {
   std::lock_guard<std::mutex> lock(mu_);
   auto status = ensureOpenLocked();
   if (!status.ok()) {
@@ -205,7 +205,7 @@ grpc::Status SerialBus::WriteSingleCoil(uint8_t deviceId, uint16_t address, bool
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionWriteSingleCoil);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -218,10 +218,10 @@ grpc::Status SerialBus::WriteSingleCoil(uint8_t deviceId, uint16_t address, bool
   if (!status.ok()) {
     return status;
   }
-  return readWriteSingleCoilResponseLocked(deviceId, address, value);
+  return readWriteSingleCoilResponseLocked(target.deviceId, address, value);
 }
 
-grpc::Status SerialBus::ReadInputRegisters(uint8_t deviceId,
+grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
                                            uint16_t address,
                                            uint16_t quantity,
                                            std::vector<uint16_t>* out) {
@@ -240,7 +240,7 @@ grpc::Status SerialBus::ReadInputRegisters(uint8_t deviceId,
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionReadInputRegisters);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -254,7 +254,7 @@ grpc::Status SerialBus::ReadInputRegisters(uint8_t deviceId,
   }
 
   std::vector<uint8_t> data;
-  status = readResponseLocked(deviceId, kFunctionReadInputRegisters, quantity, &data);
+  status = readResponseLocked(target.deviceId, kFunctionReadInputRegisters, quantity, &data);
   if (!status.ok()) {
     return status;
   }
@@ -277,7 +277,7 @@ grpc::Status SerialBus::ReadInputRegisters(uint8_t deviceId,
   return grpc::Status::OK;
 }
 
-grpc::Status SerialBus::WriteSingleRegister(uint8_t deviceId, uint16_t address, uint16_t value) {
+grpc::Status SerialBus::WriteSingleRegister(BusTarget target, uint16_t address, uint16_t value) {
   std::lock_guard<std::mutex> lock(mu_);
   auto status = ensureOpenLocked();
   if (!status.ok()) {
@@ -286,7 +286,7 @@ grpc::Status SerialBus::WriteSingleRegister(uint8_t deviceId, uint16_t address, 
 
   std::vector<uint8_t> frame;
   frame.reserve(8);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionWriteSingleRegister);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -298,10 +298,10 @@ grpc::Status SerialBus::WriteSingleRegister(uint8_t deviceId, uint16_t address, 
   if (!status.ok()) {
     return status;
   }
-  return readWriteSingleRegisterResponseLocked(deviceId, address, value);
+  return readWriteSingleRegisterResponseLocked(target.deviceId, address, value);
 }
 
-grpc::Status SerialBus::WriteMultipleRegisters(uint8_t deviceId,
+grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
                                                uint16_t address,
                                                const std::vector<uint16_t>& values) {
   if (values.empty()) {
@@ -320,7 +320,7 @@ grpc::Status SerialBus::WriteMultipleRegisters(uint8_t deviceId,
 
   std::vector<uint8_t> frame;
   frame.reserve(9 + values.size() * 2);
-  frame.push_back(deviceId);
+  frame.push_back(target.deviceId);
   frame.push_back(kFunctionWriteMultipleRegisters);
   frame.push_back(static_cast<uint8_t>((address >> 8) & 0xFF));
   frame.push_back(static_cast<uint8_t>(address & 0xFF));
@@ -337,7 +337,7 @@ grpc::Status SerialBus::WriteMultipleRegisters(uint8_t deviceId,
   if (!status.ok()) {
     return status;
   }
-  return readWriteMultipleRegistersResponseLocked(deviceId, address, quantity);
+  return readWriteMultipleRegistersResponseLocked(target.deviceId, address, quantity);
 }
 
 grpc::Status SerialBus::ensureOpenLocked() {

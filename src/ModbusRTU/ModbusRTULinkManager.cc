@@ -1440,12 +1440,12 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
 
   std::vector<uint16_t> values;
   auto status = grpc::Status::OK;
-  const auto deviceId = static_cast<uint8_t>(config.device_id());
+  const BusTarget target{static_cast<uint8_t>(config.device_id()), connName};
   if (isWriteSingleCoilFunction(point.function)) {
     const bool coilValue = !engValue->IsZero();
     LOG_INFO("ModbusRTU 触发写单线圈: conn_name={}, tag={}, device_id={}, address={}, value={}",
              connName, point.tag, config.device_id(), address, coilValue);
-    status = bus->WriteSingleCoil(deviceId, static_cast<uint16_t>(address), coilValue);
+    status = bus->WriteSingleCoil(target, static_cast<uint16_t>(address), coilValue);
     if (status.ok()) {
       LOG_INFO("ModbusRTU 写单线圈成功: conn_name={}, tag={}, address={}, value={}",
                connName, point.tag, address, coilValue);
@@ -1475,7 +1475,7 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
              address,
              engValue->ToString(),
              formatRegisterWords(values));
-    status = bus->WriteSingleRegister(deviceId, static_cast<uint16_t>(address), values.front());
+    status = bus->WriteSingleRegister(target, static_cast<uint16_t>(address), values.front());
     if (status.ok()) {
       LOG_INFO("ModbusRTU 写单寄存器成功: conn_name={}, tag={}, address={}",
                connName,
@@ -1493,7 +1493,7 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
            values.size(),
            engValue->ToString(),
            formatRegisterWords(values));
-  status = bus->WriteMultipleRegisters(deviceId, static_cast<uint16_t>(address), values);
+  status = bus->WriteMultipleRegisters(target, static_cast<uint16_t>(address), values);
   if (status.ok()) {
     LOG_INFO("ModbusRTU 写多寄存器成功: conn_name={}, tag={}, address={}, quantity={}",
              connName,
@@ -2551,6 +2551,7 @@ void LinkManager::pollLoop(std::string connName,
                            std::shared_ptr<Bus> bus, PollSamples& samples,
                            std::stop_token stopToken) {
   setCommunicationState(connName, communicationGeneration, CommunicationState::Unknown);
+  const BusTarget target{static_cast<uint8_t>(config.device_id()), connName};
   const auto interval = std::chrono::milliseconds(config.poll_interval_ms());
   std::mutex intervalMutex;
   std::condition_variable_any intervalCv;
@@ -2660,7 +2661,7 @@ void LinkManager::pollLoop(std::string connName,
         };
         if (point.function == ModbusRTUProto::FUNCTION_READ_COILS) {
           bool value = false;
-          status = bus->ReadCoil(static_cast<uint8_t>(config.device_id()), static_cast<uint16_t>(address), &value);
+          status = bus->ReadCoil(target, static_cast<uint16_t>(address), &value);
           if (status.ok()) {
             roundSuccessCount += 1;
             acceptSample(point.tag, value, point.deadband, sampleTimeMs());
@@ -2674,10 +2675,10 @@ void LinkManager::pollLoop(std::string connName,
             if (point.regCount == 1) {
               uint16_t value = 0;
               status = isInputRegisters
-                  ? bus->ReadInputRegister(static_cast<uint8_t>(config.device_id()),
+                  ? bus->ReadInputRegister(target,
                                            static_cast<uint16_t>(address),
                                            &value)
-                  : bus->ReadHoldingRegister(static_cast<uint8_t>(config.device_id()),
+                  : bus->ReadHoldingRegister(target,
                                              static_cast<uint16_t>(address),
                                              &value);
               if (status.ok()) {
@@ -2689,11 +2690,11 @@ void LinkManager::pollLoop(std::string connName,
             } else if (point.regCount == 2) {
               std::vector<uint16_t> values;
               status = isInputRegisters
-                  ? bus->ReadInputRegisters(static_cast<uint8_t>(config.device_id()),
+                  ? bus->ReadInputRegisters(target,
                                             static_cast<uint16_t>(address),
                                             2,
                                             &values)
-                  : bus->ReadHoldingRegisters(static_cast<uint8_t>(config.device_id()),
+                  : bus->ReadHoldingRegisters(target,
                                               static_cast<uint16_t>(address),
                                               2,
                                               &values);
@@ -2725,10 +2726,10 @@ void LinkManager::pollLoop(std::string connName,
           } else if (is16BitRegisterType(point.type)) {
             uint16_t value = 0;
             status = isInputRegisters
-                ? bus->ReadInputRegister(static_cast<uint8_t>(config.device_id()),
+                ? bus->ReadInputRegister(target,
                                          static_cast<uint16_t>(address),
                                          &value)
-                : bus->ReadHoldingRegister(static_cast<uint8_t>(config.device_id()),
+                : bus->ReadHoldingRegister(target,
                                            static_cast<uint16_t>(address),
                                            &value);
             if (status.ok()) {
@@ -2763,11 +2764,11 @@ void LinkManager::pollLoop(std::string connName,
           } else if (is32BitRegisterType(point.type)) {
             std::vector<uint16_t> values;
             status = isInputRegisters
-                ? bus->ReadInputRegisters(static_cast<uint8_t>(config.device_id()),
+                ? bus->ReadInputRegisters(target,
                                           static_cast<uint16_t>(address),
                                           2,
                                           &values)
-                : bus->ReadHoldingRegisters(static_cast<uint8_t>(config.device_id()),
+                : bus->ReadHoldingRegisters(target,
                                             static_cast<uint16_t>(address),
                                             2,
                                             &values);
@@ -3015,11 +3016,11 @@ void LinkManager::pollLoop(std::string connName,
 
       std::vector<uint16_t> values;
       auto status = isInputRegisters
-          ? bus->ReadInputRegisters(static_cast<uint8_t>(config.device_id()),
+          ? bus->ReadInputRegisters(target,
                                     static_cast<uint16_t>(start),
                                     static_cast<uint16_t>(block.quantity()),
                                     &values)
-          : bus->ReadHoldingRegisters(static_cast<uint8_t>(config.device_id()),
+          : bus->ReadHoldingRegisters(target,
                                       static_cast<uint16_t>(start),
                                       static_cast<uint16_t>(block.quantity()),
                                       &values);
@@ -3250,7 +3251,7 @@ void LinkManager::pollLoop(std::string connName,
         break;
       }
       bool value = false;
-      auto status = bus->ReadCoil(static_cast<uint8_t>(config.device_id()),
+      auto status = bus->ReadCoil(target,
                                   static_cast<uint16_t>(point.address),
                                   &value);
       if (status.ok()) {

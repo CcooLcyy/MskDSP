@@ -22,26 +22,26 @@ public:
   grpc::Status Open() override;
   void Close() override;
 
-  grpc::Status ReadCoil(uint8_t deviceId, uint16_t address, bool* out) override;
-  grpc::Status ReadHoldingRegister(uint8_t deviceId, uint16_t address, uint16_t* out) override;
-  grpc::Status ReadHoldingRegisters(uint8_t deviceId,
+  grpc::Status ReadCoil(BusTarget target, uint16_t address, bool* out) override;
+  grpc::Status ReadHoldingRegister(BusTarget target, uint16_t address, uint16_t* out) override;
+  grpc::Status ReadHoldingRegisters(BusTarget target,
                                     uint16_t address,
                                     uint16_t quantity,
                                     std::vector<uint16_t>* out) override;
-  grpc::Status ReadInputRegister(uint8_t deviceId, uint16_t address, uint16_t* out) override;
-  grpc::Status ReadInputRegisters(uint8_t deviceId,
+  grpc::Status ReadInputRegister(BusTarget target, uint16_t address, uint16_t* out) override;
+  grpc::Status ReadInputRegisters(BusTarget target,
                                   uint16_t address,
                                   uint16_t quantity,
                                   std::vector<uint16_t>* out) override;
-  grpc::Status WriteSingleCoil(uint8_t deviceId, uint16_t address, bool value) override;
-  grpc::Status WriteSingleRegister(uint8_t deviceId, uint16_t address, uint16_t value) override;
-  grpc::Status WriteMultipleRegisters(uint8_t deviceId,
+  grpc::Status WriteSingleCoil(BusTarget target, uint16_t address, bool value) override;
+  grpc::Status WriteSingleRegister(BusTarget target, uint16_t address, uint16_t value) override;
+  grpc::Status WriteMultipleRegisters(BusTarget target,
                                       uint16_t address,
                                       const std::vector<uint16_t>& values) override;
 
 private:
   grpc::Status ensureOpenLocked();
-  grpc::Status sendFrame(const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame);
+  grpc::Status sendFrame(BusTarget target, const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame);
   grpc::Status parseReadResponse(const std::vector<uint8_t>& frame,
                                  uint8_t expectedDeviceId,
                                  uint8_t expectedFunction,
