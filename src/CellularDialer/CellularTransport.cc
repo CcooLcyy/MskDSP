@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/tty.h>
 #include <net/if.h>
 #include <poll.h>
 #include <signal.h>
@@ -9,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -16,8 +18,10 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <thread>
 #include <utility>
@@ -37,6 +41,7 @@ constexpr char kChat[] = "/usr/sbin/chat";
 constexpr char kPppInterface[] = "ppp0";
 constexpr char kPppPidFile[] = "/var/run/ppp0.pid";
 constexpr auto kWaitSlice = 50ms;
+constexpr auto kEscapeGuard = 1600ms;
 constexpr size_t kMaxAtResponse = 8192;
 constexpr size_t kMaxOutputLine = 2048;
 
@@ -44,7 +49,7 @@ constexpr size_t kMaxOutputLine = 2048;
 constexpr char kConnectScript[] =
     R"(/usr/sbin/chat -S -s -t 8 REPORT '+CME ERROR' ABORT '+CME ERROR' ABORT 'ERROR' ABORT 'NO CARRIER' )"
     R"(ABORT 'NO DIALTONE' ABORT 'BUSY' '' 'AT+CMEE=1' OK '\c' TIMEOUT '20' )"
-    R"(SAY 'CELLULAR_CHAT_DIAL\n\c' '' 'AT+CGDATA="PPP",1' CONNECT '\c' SAY 'CELLULAR_CHAT_CONNECTED\n\c'; )"
+    R"(SAY 'CELLULAR_CHAT_DIAL\n\c' '' 'ATD*99#' CONNECT '\c' SAY 'CELLULAR_CHAT_CONNECTED\n\c'; )"
     R"(result=$?; if [ "$result" -ne 0 ]; then printf 'CELLULAR_CHAT_EXIT %s\n' "$result" >&2; fi; exit "$result")";
 
 class Fd {
@@ -95,6 +100,54 @@ bool IsPppOwner(pid_t pid) {
   return (input >> owner) && owner == pid;
 }
 
+fs::path PppSerialLockPath(const std::string &path) {
+  return fs::path("/var/lock") / ("LCK.." + fs::path(path).filename().string());
+}
+
+bool HasPppSerialLock(const std::string &path) {
+  const auto lock = PppSerialLockPath(path);
+  std::error_code error;
+  if (!fs::exists(lock, error)) {
+    return static_cast<bool>(error);
+  }
+  std::ifstream file(lock);
+  pid_t owner = 0;
+  return !(file >> owner) || owner <= 0 || ::kill(owner, 0) == 0 || errno != ESRCH;
+}
+
+// PPP 进程已退出后，先获取与 pppd 兼容的锁，再尝试退出本次数据会话。
+class PppSerialRecoveryLock {
+public:
+  ~PppSerialRecoveryLock() {
+    struct stat current{};
+    if (!path_.empty() && ::lstat(path_.c_str(), &current) == 0 &&
+        current.st_dev == identity_.st_dev && current.st_ino == identity_.st_ino) {
+      ::unlink(path_.c_str());
+    }
+  }
+
+  bool Acquire(const std::string &port) {
+    char temporary[] = "/var/lock/mskdsp-ppp.XXXXXX";
+    const auto path = PppSerialLockPath(port);
+    const auto pid = std::format("{:>10}\n", ::getpid());
+    const Fd file(::mkostemp(temporary, O_CLOEXEC));
+    if (file.Get() < 0) {
+      return false;
+    }
+    const bool locked = ::write(file.Get(), pid.data(), pid.size()) == static_cast<ssize_t>(pid.size()) &&
+                        ::fstat(file.Get(), &identity_) == 0 && ::link(temporary, path.c_str()) == 0;
+    ::unlink(temporary);
+    if (locked) {
+      path_ = path;
+    }
+    return locked;
+  }
+
+private:
+  fs::path path_;
+  struct stat identity_{};
+};
+
 std::string_view TrimLine(std::string_view line) {
   const auto first = line.find_first_not_of(" \t\r");
   if (first == std::string_view::npos) {
@@ -113,7 +166,7 @@ std::string_view AtCommandForLog(std::string_view command) {
       "AT+QNWPREFCFG=\"mode_pref\",NR5G-SA"sv, "AT+QNWPREFCFG=\"mode_pref\",NR5G-NSA"sv,
       "AT+QNWPREFCFG=\"mode_pref\",LTE"sv,
       "AT+CGDCONT?"sv, "AT+C5GREG?"sv, "AT+CEREG?"sv, "AT+QENG=\"servingcell\""sv,
-      "AT+COPS?"sv, "AT+CSQ"sv, "AT+CGACT?"sv};
+      "AT+COPS?"sv, "AT+CSQ"sv, "AT+CGACT?"sv, "AT+CGACT=1,1"sv, "+++"sv, "ATH"sv};
   if (std::ranges::find(commands, command) != commands.end()) {
     return command;
   }
@@ -263,7 +316,7 @@ int SpawnPpp(const std::string &modem, int writeFd, pid_t &pid) {
 
 }  // namespace
 
-std::optional<ModemPorts> FindModem(std::string &error) {
+std::optional<ModemPort> FindModem(std::string &error) {
   error.clear();
   std::error_code ec;
   const fs::directory_iterator end;
@@ -292,7 +345,12 @@ std::optional<ModemPorts> FindModem(std::string &error) {
     return std::nullopt;
   }
 
-  ModemPorts ports;
+  const auto deviceNumber = ReadAttribute(device / "devnum");
+  if (deviceNumber.empty()) {
+    error = "蜂窝模组的 USB 设备编号尚未就绪";
+    return std::nullopt;
+  }
+  ModemPort port{"", (device / deviceNumber).string()};
   for (fs::directory_iterator entry("/sys/class/tty", ec); !ec && entry != end; entry.increment(ec)) {
     const auto name = entry->path().filename().string();
     if (!IsUsbSerialName(name)) {
@@ -309,26 +367,25 @@ std::optional<ModemPorts> FindModem(std::string &error) {
     if (parent.parent_path() != device) {
       continue;
     }
-    const auto number = ReadAttribute(parent / "bInterfaceNumber");
-    auto *port = number == "04" ? &ports.at : number == "05" ? &ports.modem : nullptr;
     const auto node = fs::path("/dev") / name;
-    if (port && fs::is_character_file(node, pathError)) {
-      if (!port->empty()) {
-        error = "同一蜂窝模组的串口接口对应多个设备节点";
-        return std::nullopt;
-      }
-      *port = node.string();
+    if (ReadAttribute(parent / "bInterfaceNumber") != "04" || !fs::is_character_file(node, pathError)) {
+      continue;
     }
+    if (!port.node.empty()) {
+      error = "蜂窝模组的 04 串口对应多个设备节点";
+      return std::nullopt;
+    }
+    port.node = node.string();
   }
   if (ec) {
     error = "无法枚举蜂窝模组串口";
     return std::nullopt;
   }
-  if (ports.at.empty() || ports.modem.empty()) {
-    error = "蜂窝模组的 04 控制串口或 05 拨号串口尚未就绪";
+  if (port.node.empty()) {
+    error = "蜂窝模组的 04 控制和拨号串口尚未就绪";
     return std::nullopt;
   }
-  return ports;
+  return port;
 }
 
 AtPort::~AtPort() {
@@ -336,6 +393,10 @@ AtPort::~AtPort() {
 }
 
 bool AtPort::Open(const std::string &path, std::string &error) {
+  return OpenSerial(path, error, false);
+}
+
+bool AtPort::OpenSerial(const std::string &path, std::string &error, bool pppLockHeld) {
   Close();
   error.clear();
   Fd fd(::open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC));
@@ -347,6 +408,10 @@ bool AtPort::Open(const std::string &path, std::string &error) {
     error = SystemError("AT 串口已占用或无法锁定", errno);
     return false;
   }
+  if (!pppLockHeld && HasPppSerialLock(path)) {
+    error = "AT 串口已被 PPP 锁定或无法确认锁状态";
+    return false;
+  }
   int exclusive = 0;
   if (::ioctl(fd.Get(), TIOCGEXCL, &exclusive) < 0) {
     error = SystemError("无法读取 AT 串口独占状态", errno);
@@ -354,6 +419,15 @@ bool AtPort::Open(const std::string &path, std::string &error) {
   }
   if (exclusive != 0) {
     error = "AT 串口已被独占";
+    return false;
+  }
+  int discipline = 0;
+  if (::ioctl(fd.Get(), TIOCGETD, &discipline) < 0) {
+    error = SystemError("无法读取 AT 串口线路规程", errno);
+    return false;
+  }
+  if (discipline != N_TTY) {
+    error = "AT 串口尚未释放数据线路规程";
     return false;
   }
   if (::tcgetattr(fd.Get(), &original_) < 0 || ::ioctl(fd.Get(), TIOCEXCL) < 0) {
@@ -392,14 +466,18 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
   if (fd_ < 0) {
     return fail("AT 串口未打开", "AT_PORT_CLOSED", false);
   }
-  if (!command.starts_with("AT") || command.size() > 512 || !Printable(command)) {
+  const bool escape = command == "+++";
+  if ((!escape && !command.starts_with("AT")) || command.size() > 512 || !Printable(command)) {
     return fail("AT 命令格式无效", "AT_INVALID_COMMAND", false);
   }
   if (stop.stop_requested()) {
     return fail("AT 命令已取消", "AT_CANCELLED", false);
   }
 
-  const auto deadline = Clock::now() + timeout;
+  if (escape) {
+    std::this_thread::sleep_for(kEscapeGuard);
+  }
+  const auto deadline = Clock::now() + timeout + (escape ? kEscapeGuard : 0ms);
   const auto interrupted = [&](bool incompleteWrite) {
     return stop.stop_requested() ? fail("AT 命令已取消", "AT_CANCELLED", true)
                                 : fail("AT 命令等待超时", "AT_TIMEOUT", incompleteWrite);
@@ -408,7 +486,10 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
     return fail(SystemError("无法清空 AT 串口接收缓冲区", errno), "AT_IO_ERROR", true);
   }
   LOG_DEBUG("蜂窝模组 AT 发送 {}", AtCommandForLog(command));
-  const std::string frame = std::string(command) + '\r';
+  std::string frame(command);
+  if (!escape) {
+    frame += '\r';
+  }
   size_t sent = 0;
   while (sent < frame.size()) {
     const auto ready = WaitFor(fd_, POLLOUT, deadline, stop);
@@ -426,6 +507,9 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
     }
   }
 
+  if (escape) {
+    std::this_thread::sleep_for(kEscapeGuard);
+  }
   std::string line;
   std::array<char, 512> buffer;
   size_t received = 0;
@@ -482,6 +566,36 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
   }
 }
 
+AtResponse AtPort::RecoverCommandMode(const std::string &path) {
+  PppSerialRecoveryLock lock;
+  if (!lock.Acquire(path) || ::if_nametoindex(kPppInterface) != 0) {
+    return {.error = "无法独占拨号串口执行恢复", .errorCode = "AT_PORT_BUSY"};
+  }
+  AtPort at;
+  std::string error;
+  if (!at.OpenSerial(path, error, true)) {
+    return {.error = std::move(error), .errorCode = "AT_PORT_CLOSED"};
+  }
+  const auto attention = at.Command("AT", {}, 1500ms);
+  if (attention.ok || attention.errorCode != "AT_TIMEOUT") {
+    return attention;
+  }
+  // 部分固件退出数据模式时不返回 OK，以后续 AT 握手确认。
+  const auto escape = at.Command("+++", {}, 700ms);
+  if (!escape.ok && escape.errorCode != "AT_TIMEOUT" && escape.errorCode != "NO CARRIER") {
+    return escape;
+  }
+  const auto ready = at.Command("AT", {}, 1500ms);
+  if (!ready.ok) {
+    return ready;
+  }
+  const auto hangup = at.Command("ATH", {}, 2s);
+  if (!hangup.ok && hangup.errorCode != "NO CARRIER") {
+    return hangup;
+  }
+  return at.Command("AT", {}, 1500ms);
+}
+
 void AtPort::Close() {
   if (fd_ >= 0) {
     ::tcsetattr(fd_, TCSANOW, &original_);
@@ -502,6 +616,7 @@ bool PppProcess::Start(const std::string &modem, std::string &error) {
     return false;
   }
   lastError_.clear();
+  dialCommandSent_ = false;
   dataConnected_ = false;
   interfaceSetupFailed_ = false;
   linkFailure_ = false;
@@ -585,7 +700,8 @@ bool PppProcess::IsRunning() {
     const int code = result.si_status;
     const bool normalExit = result.si_code == CLD_EXITED;
     linkFailure_ = normalExit && !interfaceSetupFailed_ &&
-                   ((code == 0 && dataConnected_) || (code == 8 && chatStatus_ >= 3 && chatStatus_ <= 8) ||
+                   ((code == 0 && dataConnected_) ||
+                    (code == 8 && dialCommandSent_ && chatStatus_ >= 3 && chatStatus_ <= 8) ||
                     (code >= 10 && code <= 13) || (code >= 15 && code <= 17) || code == 19);
     if (!normalExit) {
       lastError_ = "PPP 子进程被信号终止（信号 " + std::to_string(code) + "）";
@@ -749,7 +865,8 @@ void PppProcess::HandleOutput(std::string_view line) {
     return;
   }
   if (line == "CELLULAR_CHAT_DIAL") {
-    LOG_DEBUG("蜂窝模组拨号串口发送 AT+CGDATA=\"PPP\",1");
+    dialCommandSent_ = true;
+    LOG_DEBUG("蜂窝模组拨号串口发送 ATD*99#");
     return;
   }
   if (line == "CELLULAR_CHAT_CONNECTED") {
@@ -765,7 +882,11 @@ void PppProcess::HandleOutput(std::string_view line) {
     if (result.ec == std::errc{} && result.ptr == code.data() + code.size()) {
       chatStatus_ = value;
       if (lastError_.empty()) {
-        lastError_ = value == 3 ? "等待模组返回 CONNECT 超时" : "chat 未能进入数据模式";
+        if (value == 3) {
+          lastError_ = dialCommandSent_ ? "等待模组返回 CONNECT 超时" : "拨号串口 AT 初始化超时";
+        } else {
+          lastError_ = dialCommandSent_ ? "chat 未能进入数据模式" : "拨号串口 AT 初始化失败";
+        }
       }
       lastError_ += "（chat 退出码 " + std::to_string(value) + "）";
     }

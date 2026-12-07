@@ -15,7 +15,6 @@
 
 namespace CellularDialer {
 
-class AtPort;
 class CellularDialerGrpcServiceImpl;
 class CellularIndicator;
 class PppProcess;
@@ -37,8 +36,11 @@ private:
   FailureKind DialOnce(const CellularDialerProto::DialerConfig& config,
                        CellularDialerProto::DialerStatus& status, CellularIndicator& indicator,
                        std::stop_token stopToken);
+  FailureKind WaitForPpp(const CellularDialerProto::DialerConfig& config,
+                         CellularDialerProto::DialerStatus& status, CellularIndicator& indicator,
+                         PppProcess& ppp, std::stop_token stopToken);
   FailureKind Monitor(const CellularDialerProto::DialerConfig& config,
-                      CellularDialerProto::DialerStatus& status, AtPort& at, PppProcess& ppp,
+                      CellularDialerProto::DialerStatus& status, PppProcess& ppp,
                       std::stop_token stopToken);
   void SetPhase(CellularDialerProto::DialerStatus& status, CellularDialerProto::DialPhase phase,
                 std::string detail);

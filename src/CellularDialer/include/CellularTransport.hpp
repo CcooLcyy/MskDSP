@@ -12,12 +12,13 @@
 
 namespace CellularDialer {
 
-struct ModemPorts {
-  std::string at;
-  std::string modem;
+struct ModemPort {
+  std::string node;
+  std::string usbInstance;
+  bool operator==(const ModemPort &) const = default;
 };
 
-std::optional<ModemPorts> FindModem(std::string &error);
+std::optional<ModemPort> FindModem(std::string &error);
 
 struct AtResponse {
   bool ok{false};
@@ -37,9 +38,12 @@ public:
   bool Open(const std::string &path, std::string &error);
   AtResponse Command(std::string_view command, std::stop_token stop,
                      std::chrono::milliseconds timeout = std::chrono::seconds(3));
+  static AtResponse RecoverCommandMode(const std::string &path);
   void Close();
 
 private:
+  bool OpenSerial(const std::string &path, std::string &error, bool pppLockHeld);
+
   int fd_{-1};
   termios original_{};
 };
@@ -70,6 +74,7 @@ private:
   int outputFd_{-1};
   unsigned int interfaceIndex_{};
   int chatStatus_{-1};
+  bool dialCommandSent_{false};
   bool dataConnected_{false};
   bool interfaceSetupFailed_{false};
   bool linkFailure_{false};

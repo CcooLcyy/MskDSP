@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -111,6 +112,18 @@ TEST(CellularDialerAt, SeparatesServingCellFromRegistration) {
   EXPECT_EQ(CellularDialer::ParseRegistration("+C5GREG: 0,1\r\nOK", "+C5GREG:"), true);
   EXPECT_EQ(CellularDialer::ParseRegistration("+CEREG: 0,3\r\nOK", "+CEREG:"), false);
   EXPECT_EQ(CellularDialer::ParseRegistration("OK", "+CEREG:"), std::nullopt);
+}
+
+// 多上下文回包中，只按 CID 1 判断激活状态。
+TEST(CellularDialerAt, ReadsCid1ActivityFromMultiContextResponse) {
+  EXPECT_EQ(CellularDialer::ParseCid1Active("\r\n+CGACT: 2,0\r\n+CGACT: 1,1\r\n\r\nOK\r\n"), true);
+  EXPECT_EQ(CellularDialer::ParseCid1Active("\r\n+CGACT: 1,0\r\n+CGACT: 2,1\r\n\r\nOK\r\n"), false);
+}
+
+// CID 1 缺失或状态无效时，不能用其他上下文的状态代替。
+TEST(CellularDialerAt, LeavesCid1ActivityUnknownForMissingOrInvalidState) {
+  EXPECT_EQ(CellularDialer::ParseCid1Active("\r\n+CGACT: 10,1\r\n+CGACT: 2,1\r\n\r\nOK\r\n"), std::nullopt);
+  EXPECT_EQ(CellularDialer::ParseCid1Active("\r\n+CGACT: 1,2\r\n+CGACT: 2,1\r\n\r\nOK\r\n"), std::nullopt);
 }
 
 // CSQ 的未知值不显示为有效信号，合法值转为 dBm。

@@ -117,6 +117,28 @@ inline std::optional<int> AtInteger(std::string_view part) {
   return value;
 }
 
+inline std::optional<bool> ParseCid1Active(std::string_view text) {
+  while (!text.empty()) {
+    const auto end = text.find_first_of("\r\n");
+    const auto fields = AtLine(text.substr(0, end), "+CGACT:");
+    if (fields) {
+      const auto comma = fields->find(',');
+      if (comma != std::string_view::npos && AtInteger(fields->substr(0, comma)) == 1) {
+        const auto state = AtInteger(fields->substr(comma + 1));
+        if (state == 0 || state == 1) {
+          return *state == 1;
+        }
+        return std::nullopt;
+      }
+    }
+    if (end == std::string_view::npos) {
+      break;
+    }
+    text.remove_prefix(end + 1);
+  }
+  return std::nullopt;
+}
+
 inline std::optional<bool> ParseRegistration(std::string_view text, std::string_view prefix) {
   const auto line = AtLine(text, prefix);
   if (!line) {

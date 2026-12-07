@@ -19,8 +19,8 @@ using namespace std::chrono_literals;
 
 constexpr char kInterface[] = "ppp0";
 constexpr auto kRegistrationTimeout = 45s;
+constexpr auto kActivationTimeout = 45s;
 constexpr auto kAddressTimeout = 45s;
-constexpr auto kRadioInterval = 10s;
 constexpr auto kProbeInterval = 10s;
 
 std::string_view ModeArgument(Proto::NetworkMode mode) {
@@ -65,33 +65,6 @@ std::string PppErrorCode(std::string_view message) {
   auto code = Trim(message.substr(offset + marker.size()));
   const auto length = code.find_first_not_of("0123456789");
   return std::string(code.substr(0, length));
-}
-
-std::optional<bool> ContextActive(const AtResponse& response) {
-  if (!response.ok) {
-    return std::nullopt;
-  }
-  auto text = std::string_view(response.text);
-  while (!text.empty()) {
-    const auto end = text.find_first_of("\r\n");
-    const auto line = Trim(text.substr(0, end));
-    constexpr std::string_view prefix = "+CGACT:";
-    if (line.starts_with(prefix)) {
-      const auto fields = Trim(line.substr(prefix.size()));
-      const auto comma = fields.find(',');
-      if (comma != std::string_view::npos && AtInteger(fields.substr(0, comma)) == 1) {
-        const auto state = AtInteger(fields.substr(comma + 1));
-        if (state && (*state == 0 || *state == 1)) {
-          return *state == 1;
-        }
-      }
-    }
-    if (end == std::string_view::npos) {
-      break;
-    }
-    text.remove_prefix(end + 1);
-  }
-  return std::nullopt;
 }
 
 void ReadRadio(AtPort& at, Proto::DialerStatus& status, std::stop_token stopToken) {
@@ -162,6 +135,21 @@ bool HasApn(const AtResponse& response, const std::string& apn) {
   }
   return false;
 }
+
+void RecoverSharedPort(const ModemPort& port) {
+  std::string error;
+  const auto current = FindModem(error);
+  if (!current || *current != port || if_nametoindex(kInterface) != 0) {
+    LOG_WARNING("跳过拨号串口恢复，设备实例已变化或 ppp0 仍被占用，串口={}", port.node);
+    return;
+  }
+  const auto recovered = AtPort::RecoverCommandMode(port.node);
+  if (recovered.ok) {
+    LOG_INFO("拨号串口已恢复 AT 命令模式，串口={}", port.node);
+  } else {
+    LOG_WARNING("拨号串口未能恢复 AT 命令模式，串口={}，原因={}", port.node, recovered.error);
+  }
+}
 }  // namespace
 
 void CellularDialer::SetPhase(Proto::DialerStatus& status, Proto::DialPhase phase, std::string detail) {
@@ -217,9 +205,6 @@ void CellularDialer::RunSession(const Proto::DialerConfig& config, std::stop_tok
     }
     if (failure == FailureKind::LinkLost) {
       policy.Connected();
-      if (if_nametoindex(kInterface) == 0) {
-        indicator.Show(IndicatorState::WaitingForIpv4);
-      }
     }
     const auto delay = policy.Fail(failure);
     if (failure == FailureKind::Network && policy.mode() != lastMode) {
@@ -249,10 +234,10 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
     return ReportFailure(status, AtTransportFailed(response) ? FailureKind::Local : kind,
                          CommandError(stage, response), response.errorCode);
   };
-  SetPhase(status, Proto::PHASE_WAITING_DEVICE, "查找 RG200U-CN 的控制串口和拨号串口");
+  SetPhase(status, Proto::PHASE_WAITING_DEVICE, "查找 RG200U-CN 的控制和拨号串口");
   std::string error;
-  const auto ports = FindModem(error);
-  if (!ports) {
+  const auto port = FindModem(error);
+  if (!port) {
     return ReportFailure(status, FailureKind::Local, std::move(error));
   }
   status.set_modem_present(true);
@@ -262,7 +247,7 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
     return ReportFailure(status, FailureKind::Local, "ppp0 已存在，蜂窝拨号模块等待接口释放");
   }
   AtPort at;
-  if (!at.Open(ports->at, error)) {
+  if (!at.Open(port->node, error)) {
     return ReportFailure(status, FailureKind::Local, std::move(error));
   }
 
@@ -309,9 +294,10 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
   if (!status.registered()) {
     return reportAtFailure("蜂窝注册超时", registration, FailureKind::Network);
   }
+  LOG_INFO("蜂窝网络已注册，选网模式={}", modeArgument);
   ReadOperator(at, status, stopToken);
   ReadRadio(at, status, stopToken);
-  SetPhase(status, Proto::PHASE_DIALING, "配置专网 APN 并建立 PPP 数据会话");
+  SetPhase(status, Proto::PHASE_DIALING, "检查专网 APN 和 CID 1 激活状态");
   const auto existingApn = at.Command("AT+CGDCONT?", stopToken);
   if (!HasApn(existingApn, config.apn())) {
     const auto apn = at.Command(std::format("AT+CGDCONT=1,\"IP\",\"{}\"", config.apn()), stopToken);
@@ -322,13 +308,63 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
   status.set_effective_apn(config.apn());
   Publish(status);
 
+  const auto context = at.Command("AT+CGACT?", stopToken);
+  if (!context.ok) {
+    return reportAtFailure("读取 CID 1 激活状态失败", context, FailureKind::Local);
+  }
+  const auto active = ParseCid1Active(context.text);
+  if (!active) {
+    return ReportFailure(status, FailureKind::Local, "模组未报告有效的 CID 1 激活状态");
+  }
+  if (*active) {
+    LOG_INFO("专网 CID 1 已激活，开始拨号，选网模式={}", modeArgument);
+  } else {
+    SetPhase(status, Proto::PHASE_DIALING, "等待模组激活专网 CID 1");
+    const auto activation = at.Command("AT+CGACT=1,1", stopToken, kActivationTimeout);
+    if (stopToken.stop_requested() || AtTransportFailed(activation)) {
+      return reportAtFailure("激活专网 CID 1 失败", activation, FailureKind::Local);
+    }
+    const auto verified = at.Command("AT+CGACT?", stopToken);
+    if (!verified.ok) {
+      return reportAtFailure("无法回读 CID 1 激活状态", verified, FailureKind::Local);
+    }
+    const auto confirmed = ParseCid1Active(verified.text);
+    if (!confirmed) {
+      return ReportFailure(status, FailureKind::Local, "模组未报告有效的 CID 1 激活结果");
+    }
+    if (!*confirmed) {
+      return reportAtFailure("专网 CID 1 激活后仍未建立数据会话", activation, FailureKind::Network);
+    }
+    LOG_INFO("专网 CID 1 已完成激活，选网模式={}", modeArgument);
+  }
+
   if (stopToken.stop_requested()) {
     return FailureKind::Local;
   }
+  // 接口 04 在 AT 控制和 PPP 阶段之间顺序交接。
+  at.Close();
+  const auto current = FindModem(error);
+  if (!current || *current != *port) {
+    return ReportFailure(status, FailureKind::Local, "蜂窝模组在交接拨号串口时已变化");
+  }
+  SetPhase(status, Proto::PHASE_DIALING, "使用 ATD*99# 建立 PPP 数据连接");
   PppProcess ppp;
-  if (!ppp.Start(ports->modem, error)) {
+  if (!ppp.Start(port->node, error)) {
     return ReportFailure(status, FailureKind::Local, std::move(error));
   }
+  const auto failure = WaitForPpp(config, status, indicator, ppp, stopToken);
+  ppp.Stop();
+  if (failure == FailureKind::LinkLost && if_nametoindex(kInterface) == 0) {
+    indicator.Show(IndicatorState::WaitingForIpv4);
+  }
+  if (!ppp.IsRunning() && ppp.DataConnected()) {
+    RecoverSharedPort(*port);
+  }
+  return failure;
+}
+
+FailureKind CellularDialer::WaitForPpp(const Proto::DialerConfig& config, Proto::DialerStatus& status,
+                                       CellularIndicator& indicator, PppProcess& ppp, std::stop_token stopToken) {
   const auto addressDeadline = Clock::now() + kAddressTimeout;
   while (!stopToken.stop_requested() && Clock::now() < addressDeadline) {
     if (!ppp.IsRunning()) {
@@ -353,10 +389,11 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
       }
       status.set_interface_name(kInterface);
       status.set_ipv4(*ipv4);
-      LOG_INFO("专网 PPP 已取得 IPv4，当前选网模式={}", modeArgument);
+      LOG_INFO("专网 PPP 已取得 IPv4，选网模式={}，拨号前实测制式={}",
+               ModeArgument(status.requested_mode()), static_cast<int>(status.serving_mode()));
       indicator.Show(IndicatorState::Ipv4Ready);
-      SetPhase(status, Proto::PHASE_ONLINE, "PPP 已取得 IPv4");
-      return Monitor(config, status, at, ppp, stopToken);
+      SetPhase(status, Proto::PHASE_ONLINE, "PPP 已取得 IPv4，无线信息为拨号前状态");
+      return Monitor(config, status, ppp, stopToken);
     }
     Wait(stopToken, 250ms);
   }
@@ -369,12 +406,10 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
                        ppp.DataConnected() ? "等待 PPP 协商 IPv4 超时" : "等待模组进入数传模式超时", code);
 }
 
-FailureKind CellularDialer::Monitor(const Proto::DialerConfig& config, Proto::DialerStatus& status, AtPort& at,
+FailureKind CellularDialer::Monitor(const Proto::DialerConfig& config, Proto::DialerStatus& status,
                                     PppProcess& ppp, std::stop_token stopToken) {
   PeerMonitor peer;
   int missingAddress = 0;
-  int noDataService = 0;
-  auto nextRadio = Clock::now();
   auto nextProbe = Clock::now();
   while (!stopToken.stop_requested()) {
     if (!ppp.IsRunning()) {
@@ -398,29 +433,6 @@ FailureKind CellularDialer::Monitor(const Proto::DialerConfig& config, Proto::Di
       }
       peer = {};
       nextProbe = Clock::now();
-    }
-
-    if (Clock::now() >= nextRadio) {
-      ReadRadio(at, status, stopToken);
-      const auto mode = status.serving_mode() == Proto::MODE_UNSPECIFIED
-                            ? status.requested_mode() : status.serving_mode();
-      const auto reg = at.Command(RegistrationCommand(mode), stopToken);
-      const auto registered = reg.ok ? ParseRegistration(reg.text, RegistrationPrefix(mode)) : std::nullopt;
-      if (registered) {
-        status.set_registered(*registered);
-      }
-      const auto context = ContextActive(at.Command("AT+CGACT?", stopToken));
-      if (stopToken.stop_requested()) {
-        return FailureKind::Local;
-      }
-      if (registered == false || context == false) {
-        if (++noDataService >= 2) {
-          return ReportFailure(status, FailureKind::LinkLost, "模组已丢失注册或专网数据会话");
-        }
-      } else {
-        noDataService = 0;
-      }
-      nextRadio = Clock::now() + kRadioInterval;
     }
 
     if (!config.probe_address().empty() && Clock::now() >= nextProbe && !stopToken.stop_requested()) {
