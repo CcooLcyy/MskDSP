@@ -176,7 +176,8 @@ FailureKind CellularDialer::ReportFailure(Proto::DialerStatus& status, FailureKi
   return kind;
 }
 
-void CellularDialer::RunSession(const Proto::DialerConfig& config, std::stop_token stopToken) {
+void CellularDialer::RunSession(const Proto::DialerConfig& config, AtRecoveryCooldown& recoveryCooldown,
+                                std::stop_token stopToken) {
   DialPolicy policy;
   CellularIndicator indicator;
   Proto::DialerStatus status;
@@ -199,7 +200,7 @@ void CellularDialer::RunSession(const Proto::DialerConfig& config, std::stop_tok
     status.set_peer_status(config.probe_address().empty() ? Proto::PEER_NOT_CONFIGURED : Proto::PEER_NOT_CHECKED);
 
     const auto lastMode = policy.mode();
-    const auto failure = DialOnce(config, status, indicator, stopToken);
+    const auto failure = DialOnce(config, status, indicator, recoveryCooldown, stopToken);
     if (stopToken.stop_requested()) {
       break;
     }
@@ -225,7 +226,7 @@ void CellularDialer::RunSession(const Proto::DialerConfig& config, std::stop_tok
 }
 
 FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::DialerStatus& status,
-                                     CellularIndicator& indicator,
+                                     CellularIndicator& indicator, AtRecoveryCooldown& recoveryCooldown,
                                      std::stop_token stopToken) {
   const auto reportAtFailure = [&](std::string_view stage, const AtResponse& response, FailureKind kind) {
     if (stopToken.stop_requested()) {
@@ -252,7 +253,7 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
   }
 
   SetPhase(status, Proto::PHASE_CHECKING_SIM, "检查模组和 SIM 卡");
-  const auto attention = at.Command("AT", stopToken);
+  const auto attention = at.PrepareDialing(*port, recoveryCooldown, stopToken);
   if (!attention.ok) {
     return reportAtFailure("模组未响应 AT", attention, FailureKind::Local);
   }

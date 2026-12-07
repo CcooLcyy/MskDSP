@@ -6,6 +6,7 @@
 
 #include "CellularDialerGrpcService.h"
 #include "CellularDialerLibInfo.h"
+#include "CellularTransport.hpp"
 #include "Logger.h"
 #include "ModuleManager.pb.h"
 #include "mskdsp/ConfigDatabase.h"
@@ -92,6 +93,7 @@ void CellularDialer::start(std::stop_token stopToken) {
   grpcServerBuilder(service_);
   LOG_INFO("蜂窝拨号模块已启动，配置和状态接口可用");
 
+  AtRecoveryCooldown recoveryCooldown;
   while (!stopToken.stop_requested()) {
     Proto::DialerConfig config;
     std::stop_source session;
@@ -104,7 +106,7 @@ void CellularDialer::start(std::stop_token stopToken) {
       sessionStop_ = session;
     }
     std::stop_callback stopSession(stopToken, [&] { session.request_stop(); });
-    RunSession(config, session.get_token());
+    RunSession(config, recoveryCooldown, session.get_token());
   }
 
   LOG_INFO("蜂窝拨号模块已停止");

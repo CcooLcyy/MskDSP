@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -27,6 +28,16 @@ struct AtResponse {
   std::string errorCode;
 };
 
+class AtRecoveryCooldown {
+public:
+  bool CanSend(std::string_view usbInstance, std::chrono::steady_clock::time_point now) const;
+  void Sent(std::string_view usbInstance, std::chrono::steady_clock::time_point now);
+
+private:
+  std::string usbInstance_;
+  std::optional<std::chrono::steady_clock::time_point> sentAt_;
+};
+
 // 串口与 PPP 子进程均由拨号线程独占使用。
 class AtPort {
 public:
@@ -38,11 +49,17 @@ public:
   bool Open(const std::string &path, std::string &error);
   AtResponse Command(std::string_view command, std::stop_token stop,
                      std::chrono::milliseconds timeout = std::chrono::seconds(3));
+  AtResponse PrepareDialing(const ModemPort &port, AtRecoveryCooldown &cooldown, std::stop_token stop);
+  AtResponse EscapeToCommandMode(std::stop_token stop, const std::function<bool()> &canContinue = {},
+                                 const std::function<void()> &onEscapeSent = {});
   static AtResponse RecoverCommandMode(const std::string &path);
   void Close();
 
 private:
   bool OpenSerial(const std::string &path, std::string &error, bool pppLockHeld);
+  bool CanRecover(const ModemPort &port) const;
+  AtResponse Exchange(std::string_view command, std::stop_token stop, std::chrono::milliseconds timeout,
+                      const std::function<bool()> &canWrite = {}, const std::function<void()> &onFirstWrite = {});
 
   int fd_{-1};
   termios original_{};

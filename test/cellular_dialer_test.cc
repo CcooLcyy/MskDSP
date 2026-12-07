@@ -1,27 +1,41 @@
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <thread>
 
 #include <gtest/gtest.h>
 
 #include "CellularDialer.h"
 #include "CellularIndicator.hpp"
+#include "CellularTransport.hpp"
 #include "DialPolicy.hpp"
 #include "mskdsp/ConfigDatabase.h"
 
 namespace {
 namespace Proto = CellularDialerProto;
+using CellularDialer::AtPort;
+using CellularDialer::AtRecoveryCooldown;
+using CellularDialer::AtResponse;
 using CellularDialer::CellularIndicator;
 using CellularDialer::DialPolicy;
 using CellularDialer::FailureKind;
+using CellularDialer::ModemPort;
 using IndicatorState = CellularIndicator::State;
+using std::chrono::steady_clock;
 using std::chrono::seconds;
+using namespace std::chrono_literals;
 
 // 逐个试完 SA、NSA 和 LTE 后，再退避并开启新一轮。
 TEST(CellularDialerPolicy, FallsBackInOrderAndRestartsCycle) {
@@ -229,6 +243,152 @@ TEST(CellularDialerAt, LeavesCid1ActivityUnknownForMissingOrInvalidState) {
 TEST(CellularDialerAt, ParsesOnlyValidSignalSamples) {
   EXPECT_EQ(CellularDialer::ParseSignalDbm("+CSQ: 22,99\r\nOK"), -69);
   EXPECT_EQ(CellularDialer::ParseSignalDbm("+CSQ: 99,99\r\nOK"), std::nullopt);
+}
+
+// 同一 USB 实例的实际逃逸写入触发冷却，热插拔后发现不同实例可立即尝试。
+TEST(CellularDialerAt, LimitsEscapeForTheSameUsbInstance) {
+  AtRecoveryCooldown cooldown;
+  const auto now = steady_clock::time_point{};
+  EXPECT_TRUE(cooldown.CanSend("usb/5", now));
+  EXPECT_TRUE(cooldown.CanSend("usb/5", now + 5s));
+  cooldown.Sent("usb/5", now + 5s);
+  EXPECT_FALSE(cooldown.CanSend("usb/5", now + 5s));
+  EXPECT_FALSE(cooldown.CanSend("usb/5", now + 64s));
+  EXPECT_TRUE(cooldown.CanSend("usb/5", now + 65s));
+  EXPECT_TRUE(cooldown.CanSend("usb/6", now + 6s));
+}
+
+class CellularDialerSerialTest : public testing::Test {
+protected:
+  void SetUp() override {
+    master_ = ::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    ASSERT_GE(master_, 0);
+    ASSERT_EQ(::grantpt(master_), 0);
+    ASSERT_EQ(::unlockpt(master_), 0);
+    char path[128];
+    ASSERT_EQ(::ptsname_r(master_, path, sizeof(path)), 0);
+    port_.node = path;
+    port_.usbInstance = "伪串口";
+    std::string error;
+    ASSERT_TRUE(at_.Open(port_.node, error)) << error;
+  }
+
+  void TearDown() override {
+    at_.Close();
+    if (master_ >= 0) {
+      ::close(master_);
+    }
+  }
+
+  std::string ReadFrame(size_t size) const {
+    std::string frame(size, '\0');
+    size_t received = 0;
+    const auto deadline = steady_clock::now() + 4s;
+    while (received < size && steady_clock::now() < deadline) {
+      pollfd descriptor{master_, POLLIN, 0};
+      if (::poll(&descriptor, 1, 50) > 0 && (descriptor.revents & POLLIN) != 0) {
+        const auto count = ::read(master_, frame.data() + received, size - received);
+        if (count > 0) {
+          received += static_cast<size_t>(count);
+        }
+      }
+    }
+    frame.resize(received);
+    return frame;
+  }
+
+  void ReplyOk() const {
+    constexpr std::string_view reply = "\r\nOK\r\n";
+    EXPECT_EQ(::write(master_, reply.data(), reply.size()), static_cast<ssize_t>(reply.size()));
+  }
+
+  bool HasCommand() const {
+    pollfd descriptor{master_, POLLIN, 0};
+    return ::poll(&descriptor, 1, 0) > 0 && (descriptor.revents & POLLIN) != 0;
+  }
+
+  AtPort at_;
+  ModemPort port_;
+
+private:
+  int master_{-1};
+};
+
+// 首条 AT 正常应答时直接进入后续流程，串口上不出现逃逸命令。
+TEST_F(CellularDialerSerialTest, KeepsNormalAttentionExchange) {
+  AtRecoveryCooldown cooldown;
+  AtResponse response;
+  std::jthread command([&](std::stop_token stop) { response = at_.PrepareDialing(port_, cooldown, stop); });
+  ASSERT_EQ(ReadFrame(3), "AT\r");
+  ReplyOk();
+  command.join();
+  EXPECT_TRUE(response.ok) << response.error;
+  EXPECT_FALSE(HasCommand());
+}
+
+// 首条 AT 超时后找不到原设备实例时，返回原超时，且不开始逃逸冷却。
+TEST_F(CellularDialerSerialTest, SkipsRecoveryWhenUsbInstanceCannotBeConfirmed) {
+  AtRecoveryCooldown cooldown;
+  AtResponse response;
+  std::jthread command([&](std::stop_token stop) { response = at_.PrepareDialing(port_, cooldown, stop); });
+  ASSERT_EQ(ReadFrame(3), "AT\r");
+  command.join();
+  EXPECT_EQ(response.errorCode, "AT_TIMEOUT");
+  EXPECT_TRUE(cooldown.CanSend(port_.usbInstance, steady_clock::now()));
+  EXPECT_FALSE(HasCommand());
+}
+
+// 退出数传在静默区间内仅发送三个加号，再用独立 AT 应答确认，不发送 ATH。
+TEST_F(CellularDialerSerialTest, EscapesWithGuardAndVerifiesWithoutHangup) {
+  const auto start = steady_clock::now();
+  AtResponse response;
+  int writes = 0;
+  std::jthread command([&](std::stop_token stop) {
+    response = at_.EscapeToCommandMode(stop, {}, [&] { ++writes; });
+  });
+  ASSERT_EQ(ReadFrame(3), "+++");
+  EXPECT_GE(steady_clock::now() - start, 1600ms);
+  ReplyOk();
+  ASSERT_EQ(ReadFrame(3), "AT\r");
+  EXPECT_GE(steady_clock::now() - start, 3200ms);
+  ReplyOk();
+  command.join();
+  EXPECT_TRUE(response.ok) << response.error;
+  EXPECT_EQ(writes, 1);
+  EXPECT_FALSE(HasCommand());
+}
+
+// 第一次检查后出现 PPP 占用或 USB 变化时，静默期结束也不得发送逃逸命令。
+TEST_F(CellularDialerSerialTest, ChecksOwnershipAgainBeforeEscape) {
+  int checks = 0;
+  bool wrote = false;
+  const auto response = at_.EscapeToCommandMode({}, [&] { return checks++ == 0; }, [&] { wrote = true; });
+  EXPECT_FALSE(response.ok);
+  EXPECT_EQ(response.errorCode, "AT_RECOVERY_UNSAFE");
+  EXPECT_FALSE(wrote);
+  EXPECT_FALSE(HasCommand());
+}
+
+// 静默期间取消时结束恢复，串口上没有发出逃逸命令。
+TEST_F(CellularDialerSerialTest, CancelsBeforeEscape) {
+  AtResponse response;
+  std::promise<void> checkingOwnership;
+  auto checking = checkingOwnership.get_future();
+  bool announced = false;
+  std::jthread command([&](std::stop_token stop) {
+    response = at_.EscapeToCommandMode(stop, [&] {
+      if (!announced) {
+        checkingOwnership.set_value();
+        announced = true;
+      }
+      return true;
+    });
+  });
+  ASSERT_EQ(checking.wait_for(2s), std::future_status::ready);
+  command.request_stop();
+  command.join();
+  EXPECT_EQ(response.errorCode, "AT_CANCELLED");
+  EXPECT_FALSE(HasCommand());
 }
 
 // 专网探测短时失败的保留上一结果，多次失败只改变诊断状态。

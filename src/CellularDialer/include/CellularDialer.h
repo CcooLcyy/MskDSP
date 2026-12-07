@@ -15,6 +15,7 @@
 
 namespace CellularDialer {
 
+class AtRecoveryCooldown;
 class CellularDialerGrpcServiceImpl;
 class CellularIndicator;
 class PppProcess;
@@ -32,10 +33,11 @@ public:
 
 private:
   void LoadConfig();
-  void RunSession(const CellularDialerProto::DialerConfig& config, std::stop_token stopToken);
+  void RunSession(const CellularDialerProto::DialerConfig& config, AtRecoveryCooldown& recoveryCooldown,
+                  std::stop_token stopToken);
   FailureKind DialOnce(const CellularDialerProto::DialerConfig& config,
                        CellularDialerProto::DialerStatus& status, CellularIndicator& indicator,
-                       std::stop_token stopToken);
+                       AtRecoveryCooldown& recoveryCooldown, std::stop_token stopToken);
   FailureKind WaitForPpp(const CellularDialerProto::DialerConfig& config,
                          CellularDialerProto::DialerStatus& status, CellularIndicator& indicator,
                          PppProcess& ppp, std::stop_token stopToken);

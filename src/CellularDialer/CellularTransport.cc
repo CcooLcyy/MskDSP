@@ -42,6 +42,8 @@ constexpr char kPppInterface[] = "ppp0";
 constexpr char kPppPidFile[] = "/var/run/ppp0.pid";
 constexpr auto kWaitSlice = 50ms;
 constexpr auto kEscapeGuard = 1600ms;
+constexpr auto kEscapeCooldown = 60s;
+constexpr char kRecoveryUnsafe[] = "拨号串口的设备实例、PPP 锁或 ppp0 占用状态已变化";
 constexpr size_t kMaxAtResponse = 8192;
 constexpr size_t kMaxOutputLine = 2048;
 
@@ -115,13 +117,11 @@ bool HasPppSerialLock(const std::string &path) {
   return !(file >> owner) || owner <= 0 || ::kill(owner, 0) == 0 || errno != ESRCH;
 }
 
-// PPP 进程已退出后，先获取与 pppd 兼容的锁，再尝试退出本次数据会话。
+// 退出数据模式前使用与 pppd 兼容的锁文件，释放时只移除自己创建的锁。
 class PppSerialRecoveryLock {
 public:
   ~PppSerialRecoveryLock() {
-    struct stat current{};
-    if (!path_.empty() && ::lstat(path_.c_str(), &current) == 0 &&
-        current.st_dev == identity_.st_dev && current.st_ino == identity_.st_ino) {
+    if (IsHeld()) {
       ::unlink(path_.c_str());
     }
   }
@@ -141,6 +141,12 @@ public:
       path_ = path;
     }
     return locked;
+  }
+
+  bool IsHeld() const {
+    struct stat current{};
+    return !path_.empty() && ::lstat(path_.c_str(), &current) == 0 &&
+           current.st_dev == identity_.st_dev && current.st_ino == identity_.st_ino;
   }
 
 private:
@@ -392,6 +398,15 @@ AtPort::~AtPort() {
   Close();
 }
 
+bool AtRecoveryCooldown::CanSend(std::string_view usbInstance, Clock::time_point now) const {
+  return usbInstance != usbInstance_ || !sentAt_ || now - *sentAt_ >= kEscapeCooldown;
+}
+
+void AtRecoveryCooldown::Sent(std::string_view usbInstance, Clock::time_point now) {
+  usbInstance_ = usbInstance;
+  sentAt_ = now;
+}
+
 bool AtPort::Open(const std::string &path, std::string &error) {
   return OpenSerial(path, error, false);
 }
@@ -453,6 +468,11 @@ bool AtPort::OpenSerial(const std::string &path, std::string &error, bool pppLoc
 }
 
 AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::chrono::milliseconds timeout) {
+  return Exchange(command, stop, timeout);
+}
+
+AtResponse AtPort::Exchange(std::string_view command, std::stop_token stop, std::chrono::milliseconds timeout,
+                            const std::function<bool()> &canWrite, const std::function<void()> &onFirstWrite) {
   AtResponse response;
   const auto fail = [&](std::string error, std::string code, bool close) {
     response.error = std::move(error);
@@ -475,7 +495,11 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
   }
 
   if (escape) {
-    std::this_thread::sleep_for(kEscapeGuard);
+    // 轮询空描述符只等待静默间隔，期间仍检查取消信号。
+    WaitFor(-1, 0, Clock::now() + kEscapeGuard, stop);
+    if (stop.stop_requested()) {
+      return fail("AT 命令已取消", "AT_CANCELLED", false);
+    }
   }
   const auto deadline = Clock::now() + timeout + (escape ? kEscapeGuard : 0ms);
   const auto interrupted = [&](bool incompleteWrite) {
@@ -499,8 +523,19 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
     if (ready < 0 || (ready & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
       return fail("AT 串口无法发送数据", "AT_IO_ERROR", true);
     }
+    if (canWrite) {
+      if (!canWrite()) {
+        return fail(kRecoveryUnsafe, "AT_RECOVERY_UNSAFE", false);
+      }
+      if (stop.stop_requested() || Clock::now() >= deadline) {
+        return interrupted(sent != 0);
+      }
+    }
     const auto length = ::write(fd_, frame.data() + sent, frame.size() - sent);
     if (length > 0) {
+      if (sent == 0 && onFirstWrite) {
+        onFirstWrite();
+      }
       sent += static_cast<size_t>(length);
     } else if (length < 0 && errno != EINTR && errno != EAGAIN) {
       return fail(SystemError("AT 串口发送失败", errno), "AT_IO_ERROR", true);
@@ -508,7 +543,7 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
   }
 
   if (escape) {
-    std::this_thread::sleep_for(kEscapeGuard);
+    WaitFor(-1, 0, Clock::now() + kEscapeGuard, stop);
   }
   std::string line;
   std::array<char, 512> buffer;
@@ -566,6 +601,65 @@ AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::
   }
 }
 
+bool AtPort::CanRecover(const ModemPort &port) const {
+  std::string error;
+  const auto current = FindModem(error);
+  struct stat serial{};
+  struct stat node{};
+  return current && *current == port && ::fstat(fd_, &serial) == 0 && ::stat(port.node.c_str(), &node) == 0 &&
+         serial.st_dev == node.st_dev && serial.st_ino == node.st_ino && serial.st_rdev == node.st_rdev &&
+         ::if_nametoindex(kPppInterface) == 0 && errno == ENODEV;
+}
+
+AtResponse AtPort::PrepareDialing(const ModemPort &port, AtRecoveryCooldown &cooldown, std::stop_token stop) {
+  auto attention = Command("AT", stop);
+  if (attention.ok || attention.errorCode != "AT_TIMEOUT" || stop.stop_requested() || fd_ < 0) {
+    return attention;
+  }
+  if (!cooldown.CanSend(port.usbInstance, Clock::now())) {
+    LOG_DEBUG("拨号串口逃逸仍在冷却期，继续等待 AT 响应，串口={}", port.node);
+    return attention;
+  }
+  PppSerialRecoveryLock lock;
+  if (!CanRecover(port) || !lock.Acquire(port.node)) {
+    LOG_WARNING("跳过拨号启动串口恢复，无法确认设备实例、PPP 锁或 ppp0 空闲，串口={}", port.node);
+    return attention;
+  }
+
+  const auto canContinue = [&] { return lock.IsHeld() && CanRecover(port); };
+  const auto onEscapeSent = [&] {
+    cooldown.Sent(port.usbInstance, Clock::now());
+    LOG_INFO("首条 AT 超时，开始发送逃逸命令，串口={}", port.node);
+  };
+  auto recovered = EscapeToCommandMode(stop, canContinue, onEscapeSent);
+  if (recovered.ok) {
+    LOG_INFO("拨号串口已恢复 AT 命令模式，继续检查 SIM 卡，串口={}", port.node);
+  } else if (!stop.stop_requested()) {
+    LOG_WARNING("拨号启动串口恢复失败，串口={}，原因={}", port.node, recovered.error);
+  }
+  return recovered;
+}
+
+AtResponse AtPort::EscapeToCommandMode(std::stop_token stop, const std::function<bool()> &canContinue,
+                                       const std::function<void()> &onEscapeSent) {
+  if (canContinue && !canContinue()) {
+    return {.error = kRecoveryUnsafe, .errorCode = "AT_RECOVERY_UNSAFE"};
+  }
+  // 部分固件退出数据模式时不返回 OK，以后续 AT 握手确认。
+  const auto escape = Exchange("+++", stop, 700ms, canContinue, onEscapeSent);
+  if (!escape.ok && escape.errorCode != "AT_TIMEOUT" && escape.errorCode != "NO CARRIER") {
+    return escape;
+  }
+  if (canContinue && !canContinue()) {
+    return {.error = kRecoveryUnsafe, .errorCode = "AT_RECOVERY_UNSAFE"};
+  }
+  auto attention = Exchange("AT", stop, 1500ms, canContinue);
+  if (attention.ok && canContinue && !canContinue()) {
+    return {.error = kRecoveryUnsafe, .errorCode = "AT_RECOVERY_UNSAFE"};
+  }
+  return attention;
+}
+
 AtResponse AtPort::RecoverCommandMode(const std::string &path) {
   PppSerialRecoveryLock lock;
   if (!lock.Acquire(path) || ::if_nametoindex(kPppInterface) != 0) {
@@ -580,12 +674,7 @@ AtResponse AtPort::RecoverCommandMode(const std::string &path) {
   if (attention.ok || attention.errorCode != "AT_TIMEOUT") {
     return attention;
   }
-  // 部分固件退出数据模式时不返回 OK，以后续 AT 握手确认。
-  const auto escape = at.Command("+++", {}, 700ms);
-  if (!escape.ok && escape.errorCode != "AT_TIMEOUT" && escape.errorCode != "NO CARRIER") {
-    return escape;
-  }
-  const auto ready = at.Command("AT", {}, 1500ms);
+  const auto ready = at.EscapeToCommandMode({});
   if (!ready.ok) {
     return ready;
   }
