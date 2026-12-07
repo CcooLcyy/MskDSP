@@ -6,6 +6,7 @@
 
 #include <net/if.h>
 
+#include "CellularIndicator.hpp"
 #include "CellularTransport.hpp"
 #include "Logger.h"
 
@@ -13,6 +14,7 @@ namespace CellularDialer {
 namespace {
 namespace Proto = CellularDialerProto;
 using Clock = std::chrono::steady_clock;
+using IndicatorState = CellularIndicator::State;
 using namespace std::chrono_literals;
 
 constexpr char kInterface[] = "ppp0";
@@ -188,9 +190,13 @@ FailureKind CellularDialer::ReportFailure(Proto::DialerStatus& status, FailureKi
 
 void CellularDialer::RunSession(const Proto::DialerConfig& config, std::stop_token stopToken) {
   DialPolicy policy;
+  CellularIndicator indicator;
   Proto::DialerStatus status;
   status.set_config_revision(config.revision());
   while (!stopToken.stop_requested()) {
+    if (if_nametoindex(kInterface) == 0) {
+      indicator.Show(IndicatorState::WaitingForIpv4);
+    }
     status.set_attempt(status.attempt() + 1);
     status.set_requested_mode(policy.mode());
     status.set_modem_present(false);
@@ -205,12 +211,15 @@ void CellularDialer::RunSession(const Proto::DialerConfig& config, std::stop_tok
     status.set_peer_status(config.probe_address().empty() ? Proto::PEER_NOT_CONFIGURED : Proto::PEER_NOT_CHECKED);
 
     const auto lastMode = policy.mode();
-    const auto failure = DialOnce(config, status, stopToken);
+    const auto failure = DialOnce(config, status, indicator, stopToken);
     if (stopToken.stop_requested()) {
       break;
     }
     if (failure == FailureKind::LinkLost) {
       policy.Connected();
+      if (if_nametoindex(kInterface) == 0) {
+        indicator.Show(IndicatorState::WaitingForIpv4);
+      }
     }
     const auto delay = policy.Fail(failure);
     if (failure == FailureKind::Network && policy.mode() != lastMode) {
@@ -225,9 +234,13 @@ void CellularDialer::RunSession(const Proto::DialerConfig& config, std::stop_tok
              std::format("{} 秒后尝试 {}", delay.count(), ModeArgument(policy.mode())));
     Wait(stopToken, delay);
   }
+  if (if_nametoindex(kInterface) == 0) {
+    indicator.Show(IndicatorState::Off);
+  }
 }
 
 FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::DialerStatus& status,
+                                     CellularIndicator& indicator,
                                      std::stop_token stopToken) {
   const auto reportAtFailure = [&](std::string_view stage, const AtResponse& response, FailureKind kind) {
     if (stopToken.stop_requested()) {
@@ -335,9 +348,13 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
     }
     const auto ipv4 = ppp.Ipv4();
     if (ipv4) {
+      if (stopToken.stop_requested()) {
+        return FailureKind::Local;
+      }
       status.set_interface_name(kInterface);
       status.set_ipv4(*ipv4);
       LOG_INFO("专网 PPP 已取得 IPv4，当前选网模式={}", modeArgument);
+      indicator.Show(IndicatorState::Ipv4Ready);
       SetPhase(status, Proto::PHASE_ONLINE, "PPP 已取得 IPv4");
       return Monitor(config, status, at, ppp, stopToken);
     }

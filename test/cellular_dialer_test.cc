@@ -1,13 +1,20 @@
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 #include <gtest/gtest.h>
 
+#include "CellularIndicator.hpp"
 #include "DialPolicy.hpp"
 
 namespace {
 namespace Proto = CellularDialerProto;
+using CellularDialer::CellularIndicator;
 using CellularDialer::DialPolicy;
 using CellularDialer::FailureKind;
+using IndicatorState = CellularIndicator::State;
 using std::chrono::seconds;
 
 // 逐个试完 SA、NSA 和 LTE 后，再退避并开启新一轮。
@@ -119,5 +126,47 @@ TEST(CellularDialerAt, RequiresRepeatFailuresBeforeReportingPeerUnreachable) {
   EXPECT_EQ(monitor.Observe(false), Proto::PEER_UNREACHABLE);
   EXPECT_EQ(monitor.Observe(true), Proto::PEER_REACHABLE);
   EXPECT_EQ(monitor.Observe(false), Proto::PEER_REACHABLE);
+}
+
+std::string ReadIndicatorCommand(const std::filesystem::path &path) {
+  std::ifstream input(path);
+  return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+// 拨号、取址、断链和停止使用现场对应的 GPIO 指令，连续相同状态不重复写入。
+TEST(CellularDialerIndicator, FollowsLinkState) {
+  const std::filesystem::path path = "cellular-indicator-link-state";
+  ASSERT_TRUE(std::ofstream(path).good());
+  CellularIndicator indicator(path);
+
+  indicator.Show(IndicatorState::Off);
+  EXPECT_EQ(ReadIndicatorCommand(path), "");
+  indicator.Show(IndicatorState::WaitingForIpv4);
+  EXPECT_EQ(ReadIndicatorCommand(path), "out 14 0\n");
+  indicator.Show(IndicatorState::Ipv4Ready);
+  EXPECT_EQ(ReadIndicatorCommand(path), "out 15 0\n");
+
+  std::ofstream(path) << "保留";
+  indicator.Show(IndicatorState::Ipv4Ready);
+  EXPECT_EQ(ReadIndicatorCommand(path), "保留");
+  indicator.Show(IndicatorState::WaitingForIpv4);
+  EXPECT_EQ(ReadIndicatorCommand(path), "out 14 0\n");
+  indicator.Show(IndicatorState::Off);
+  EXPECT_EQ(ReadIndicatorCommand(path), "out 14 1\n");
+  std::filesystem::remove(path);
+}
+
+// 缺少 GPIO 节点时不会创建文件，节点出现后可以继续应用相同指示状态。
+TEST(CellularDialerIndicator, RetriesAfterMissingNode) {
+  const std::filesystem::path path = "cellular-indicator-late-device";
+  std::filesystem::remove(path);
+  CellularIndicator indicator(path);
+  indicator.Show(IndicatorState::WaitingForIpv4);
+  EXPECT_FALSE(std::filesystem::exists(path));
+
+  ASSERT_TRUE(std::ofstream(path).good());
+  indicator.Show(IndicatorState::WaitingForIpv4);
+  EXPECT_EQ(ReadIndicatorCommand(path), "out 14 0\n");
+  std::filesystem::remove(path);
 }
 }  // namespace

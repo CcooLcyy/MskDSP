@@ -17,6 +17,7 @@ namespace CellularDialer {
 
 class AtPort;
 class CellularDialerGrpcServiceImpl;
+class CellularIndicator;
 class PppProcess;
 
 class CellularDialer : public ModuleInterface::ModuleInterface {
@@ -34,7 +35,8 @@ private:
   void LoadConfig();
   void RunSession(const CellularDialerProto::DialerConfig& config, std::stop_token stopToken);
   FailureKind DialOnce(const CellularDialerProto::DialerConfig& config,
-                       CellularDialerProto::DialerStatus& status, std::stop_token stopToken);
+                       CellularDialerProto::DialerStatus& status, CellularIndicator& indicator,
+                       std::stop_token stopToken);
   FailureKind Monitor(const CellularDialerProto::DialerConfig& config,
                       CellularDialerProto::DialerStatus& status, AtPort& at, PppProcess& ppp,
                       std::stop_token stopToken);
