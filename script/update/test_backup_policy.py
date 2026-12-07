@@ -206,7 +206,8 @@ class BackupPolicyTest(unittest.TestCase):
         self.assertTrue(any('cycle' in error for error in task.scan_business_sources(self.host)))
 
     # 生产 secure 分支允许可写普通配置，并在安装失败后用受保护材料恢复。
-    def test_secure_task_success_and_rollback_preserve_configuration(self):
+    @patch.object(task, "ensure_secure_existing")
+    def test_secure_task_success_and_rollback_preserve_configuration(self, mock_secure_existing):
         package = self.root / 'package'
         package.write_bytes(b'isolated package')
         for fail_install in (False, True):
@@ -217,6 +218,7 @@ class BackupPolicyTest(unittest.TestCase):
                 manager = task.TaskManager(self.root / operation, self.host, backend, secure=True)
                 manager.submit(operation, package, hashlib.sha256(package.read_bytes()).hexdigest(), 'sha256:' + 'b' * 64)
                 result = manager.run(operation)
+                mock_secure_existing.assert_any_call(self.host / 'log' / 'update' / operation / 'task.log', directory=False)
                 self.assertEqual(result['phase'], 'rolled_back' if fail_install else 'succeeded', result)
                 self.assertEqual((self.child / 'sample.json').read_text(), '{"value": 1}')
                 copied = manager.root / operation / 'backup/conf/configPusher/sample.json'

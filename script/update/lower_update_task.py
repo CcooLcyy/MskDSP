@@ -302,6 +302,20 @@ def atomic_json(path, data):
 
 
 @contextmanager
+def append_task_log(path):
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"任务日志不是普通文件: {path}")
+        with os.fdopen(fd, "ab", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def exclusive(path):
     stream = open(path, "a+b")
     try:
@@ -651,7 +665,7 @@ class Backend:
     def install(self, package, log):
         environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8",
                        "MSKDSP_MANAGED_UPDATE": "1"}
-        with open(log, "ab") as output:
+        with append_task_log(log) as output:
             process = subprocess.Popen(["/bin/bash", str(package), "start"], stdout=output, stderr=subprocess.STDOUT,
                                        env=environment, start_new_session=True)
             try:
@@ -695,11 +709,23 @@ class TaskManager:
     def save(self, data, phase, message, **fields):
         data.update(phase=phase, message=message, updated_at=int(time.time()), **fields)
         atomic_json(self.root / data["operation_id"] / "state.json", data)
-        self.log(data["operation_id"], message)
+        self.log(data, message)
 
-    def log(self, operation, message):
-        with open(self.root / operation / "task.log", "a", encoding="utf-8") as stream:
-            stream.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
+    def log_path(self, data):
+        operation = operation_id(data["operation_id"])
+        root = self.host / "log" / "update" if data.get("log_in_host") is True else self.root
+        path = root / operation / "task.log"
+        if self.secure:
+            ensure_secure_existing(path, directory=False)
+        return path
+
+    def log(self, data, message):
+        try:
+            with append_task_log(self.log_path(data)) as stream:
+                stream.write((time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n").encode("utf-8"))
+        except (OSError, ValueError) as error:
+            # 阶段状态已持久化，日志写入失败不能阻断安装或回退状态机。
+            print(f"更新任务 {data['operation_id']} 写入日志失败: {error}", file=sys.stderr)
 
     def query(self, operation):
         try:
@@ -720,14 +746,22 @@ class TaskManager:
             return self.render(data)
 
     def render(self, data):
-        operation = data["operation_id"]
-        log = self.root / operation / "task.log"
-        tail = ""
-        if log.exists():
-            with open(log, "rb") as stream:
-                stream.seek(max(0, log.stat().st_size - 8192))
-                tail = stream.read(8192).decode("utf-8", errors="replace")
-        return {key: data.get(key) for key in ("operation_id", "phase", "message", "expected_image_id", "actual_image_id", "exit_code")} | {"log_tail": tail}
+        result = {key: data.get(key) for key in ('operation_id', 'phase', 'message', 'expected_image_id', 'actual_image_id', 'exit_code')}
+        try:
+            # 日志独立有界读取，拒绝链接、设备文件；不修改任务状态。
+            log = self.log_path(data)
+            fd = os.open(log, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError('任务日志不是普通文件')
+                os.lseek(fd, max(0, info.st_size - 8192), os.SEEK_SET)
+                result['log_tail'] = os.read(fd, 8192).decode('utf-8', errors='replace')
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            result['log_tail'] = ''
+        return result
 
     def submit(self, operation, package, digest, expected):
         operation_id(operation)
@@ -756,7 +790,11 @@ class TaskManager:
                     copy_regular(Path(package), directory / "package", digest)
                     copy_regular(Path(__file__), directory / "helper.py")
                     data = {"operation_id": operation, "package_sha256": digest, "expected_image_id": expected,
-                            "actual_image_id": None, "exit_code": None}
+                            "actual_image_id": None, "exit_code": None, "log_in_host": True}
+                    log = self.log_path(data)
+                    log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    with append_task_log(log):
+                        pass
                     self.save(data, "accepted", "任务已持久受理，等待宿主机独立执行")
                 except BaseException:
                     shutil.rmtree(directory)
@@ -782,6 +820,7 @@ class TaskManager:
             old = None
             try:
                 self.save(data, "preparing", "检查包身份、架构、部署及本地恢复条件")
+                log = self.log_path(data)
                 package = directory / "package"
                 with open(package, "rb") as package_stream:
                     package_hash = hashlib.sha256()
@@ -796,9 +835,9 @@ class TaskManager:
                     problems = scan_business_sources(self.host)
                     if problems:
                         raise ValueError("业务来源检查发现问题：\n" + "\n".join(problems))
-                    self.log(operation, "业务来源检查通过：模块保持 root 独占，配置数据使用禁止链接的目录描述符读取；SQLite 保持独占路径")
+                    self.log(data, "业务来源检查通过：模块保持 root 独占，配置数据使用禁止链接的目录描述符读取；SQLite 保持独占路径")
                 snapshot = self.backend.preflight(package, data["expected_image_id"])
-                self.log(operation, "默认容器部署校验通过（含安全选项与主机名），开始准备恢复材料")
+                self.log(data, "默认容器部署校验通过（含安全选项与主机名），开始准备恢复材料")
                 required = package.stat().st_size * 3 + snapshot.get("update_payload_bytes", 0) * 2
                 for name in ("module", "conf"):
                     required += sum(item.stat().st_size for item in (self.host / name).rglob("*") if item.is_file())
@@ -818,11 +857,11 @@ class TaskManager:
                 self.backend.pin_image(snapshot["Image"], tag)
                 self.save(data, "installing", "恢复材料已保存，正在执行应用安装")
                 changed = True
-                self.backend.install(package, directory / "task.log")
+                self.backend.install(package, log)
                 self.save(data, "verifying", "核对新版本容器、镜像、管理端口和原模块本地 socket")
                 actual = self.backend.health(data["expected_image_id"], snapshot["modules"])
                 runtime_image = getattr(self.backend, "last_runtime_image", actual)
-                self.log(operation, "本地镜像校验通过，运行时摘要 " + runtime_image + "，核验摘要 " + actual)
+                self.log(data, "本地镜像校验通过，运行时摘要 " + runtime_image + "，核验摘要 " + actual)
                 previous = self.root / "previous.json"
                 old = json.loads(previous.read_text()) if previous.exists() else None
                 atomic_json(previous, {"operation_id": operation, "image_id": snapshot["Image"], "tag": tag})
@@ -851,7 +890,7 @@ class TaskManager:
                                 shutil.rmtree(target)
                             copy_tree(backup / name, target, self.secure,
                                       backup / "module" if name == "module" else None)
-                        self.backend.restore(snapshot, directory / "task.log")
+                        self.backend.restore(snapshot, log)
                         actual = self.backend.health(snapshot["Image"], snapshot["modules"])
                         self.save(data, "rolled_back", "更新失败，已自动恢复原镜像、模块和配置并通过本地检查", actual_image_id=actual, exit_code=1)
                     except Exception as rollback:
@@ -860,7 +899,7 @@ class TaskManager:
             try:
                 self.cleanup_terminal(data, snapshot, old)
             except Exception as warning:
-                self.log(operation, "非关键历史清理失败，稍后可人工清理: " + str(warning))
+                self.log(data, "非关键历史清理失败，稍后可人工清理: " + str(warning))
             return self.query(operation)
 
     def cleanup_terminal(self, data, snapshot, old):
@@ -957,23 +996,7 @@ class ReadOnlyTaskManager(TaskManager):
         return data
 
     def render(self, data):
-        result = {key: data.get(key) for key in ('operation_id', 'phase', 'message', 'expected_image_id', 'actual_image_id', 'exit_code')}
-        log = self.root / data['operation_id'] / 'task.log'
-        try:
-            # 日志独立有界读取，拒绝链接、设备文件；不调用任何状态写入方法。
-            if self.secure:
-                ensure_secure_existing(log, directory=False)
-            fd = os.open(log, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError('任务日志不是普通文件')
-                os.lseek(fd, max(0, info.st_size - 8192), os.SEEK_SET)
-                result['log_tail'] = os.read(fd, 8192).decode('utf-8', errors='replace')
-            finally:
-                os.close(fd)
-        except FileNotFoundError:
-            result['log_tail'] = ''
+        result = super().render(data)
         if data['phase'] not in TERMINAL and not self.backend.scheduled(data['operation_id']):
             result['message'] += '；宿主机服务未运行，任务可能中断，请人工核查；本次查询未自动调度或修改任务'
         return result

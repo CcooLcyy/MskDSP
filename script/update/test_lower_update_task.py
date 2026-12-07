@@ -29,6 +29,8 @@ class FakeBackend:
         self.fail_health = False
         self.fail_restore = False
         self.restored = False
+        self.install_log = None
+        self.restore_log = None
         self.previous_deleted = []
         self.image = "sha256:" + "a" * 64
 
@@ -48,6 +50,7 @@ class FakeBackend:
         pass
 
     def install(self, package, log):
+        self.install_log = log
         self.image = "sha256:" + "b" * 64
         if self.fail_install:
             raise RuntimeError("模拟安装失败")
@@ -58,6 +61,7 @@ class FakeBackend:
         return self.image
 
     def restore(self, snapshot, log):
+        self.restore_log = log
         self.restored = True
         if self.fail_restore:
             raise RuntimeError("模拟恢复失败")
@@ -106,6 +110,15 @@ class UpdateTaskTest(unittest.TestCase):
             self.submit(sha="f" * 64)
         self.assertFalse(self.backend.started)
 
+    # 新日志无法打开时不受理任务，日志路径恢复后可用原编号重试。
+    def test_log_open_failure_does_not_admit_task(self):
+        with patch.object(task, "append_task_log", side_effect=PermissionError("模拟日志路径不可写")):
+            with self.assertRaisesRegex(PermissionError, "日志路径"):
+                self.submit()
+        self.assertFalse((self.manager.root / self.op / "state.json").exists())
+        self.assertFalse(self.backend.started)
+        self.assertEqual(self.submit()["phase"], "accepted")
+
     # 已写 accepted 但调度失败的重试必须重新调度同一个编号。
     def test_accepted_reconciles_schedule_failure(self):
         self.backend.fail_start = True
@@ -132,6 +145,10 @@ class UpdateTaskTest(unittest.TestCase):
         self.assertTrue((self.root / "tasks" / self.op / "backup" / "conf" / "original").exists())
         self.assertEqual((self.host / "log" / "original").read_text(), "log")
         self.assertIn("默认容器部署校验通过", result["log_tail"])
+        log = self.host / "log" / "update" / self.op / "task.log"
+        self.assertEqual(self.backend.install_log, log)
+        self.assertIn("任务已持久受理", log.read_text(encoding="utf-8"))
+        self.assertFalse((self.root / "tasks" / self.op / "task.log").exists())
 
     # 健康失败必须自动恢复模块、配置和旧镜像，不能报告升级成功。
     def test_health_failure_restores(self):
@@ -143,6 +160,19 @@ class UpdateTaskTest(unittest.TestCase):
         self.assertEqual(result["actual_image_id"], "sha256:" + "a" * 64)
         self.assertFalse((self.root / "tasks" / self.op / "backup").exists())
         self.assertFalse((self.root / "tasks" / self.op / "package").exists())
+        log = self.host / "log" / "update" / self.op / "task.log"
+        self.assertEqual(self.backend.restore_log, log)
+        self.assertIn("已自动恢复原镜像", log.read_text(encoding="utf-8"))
+
+    # 受理后阶段日志写入失败仍要完成健康检查失败后的回退。
+    def test_log_write_failure_does_not_prevent_rollback(self):
+        self.submit()
+        self.backend.fail_health = True
+        with patch.object(task, "append_task_log", side_effect=OSError("模拟日志磁盘写失败")), patch.object(sys, "stderr", io.StringIO()) as stderr:
+            result = self.manager.run(self.op)
+        self.assertEqual(result["phase"], "rolled_back")
+        self.assertTrue(self.backend.restored)
+        self.assertIn("模拟日志磁盘写失败", stderr.getvalue())
 
     # 安装命令失败也必须自动恢复；恢复失败需要明确终态并保留材料。
     def test_rollback_failure_preserves_backup(self):
@@ -467,8 +497,16 @@ class BackendContractTest(unittest.TestCase):
         backend = task.Backend()
         process = MagicMock()
         process.wait.return_value = 0
-        with tempfile.TemporaryDirectory() as temporary, patch.object(task.subprocess, "Popen", return_value=process) as popen:
-            backend.install(Path("package"), Path(temporary) / "task.log")
+
+        def start_installer(*_args, stdout, **_kwargs):
+            stdout.write(b"installer output\n")
+            return process
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(task.subprocess, "Popen", side_effect=start_installer) as popen:
+            log = Path(temporary) / "task.log"
+            log.write_bytes(b"accepted\n")
+            backend.install(Path("package"), log)
+            self.assertEqual(log.read_bytes(), b"accepted\ninstaller output\n")
         self.assertEqual(popen.call_args.args[0], ["/bin/bash", "package", "start"])
         self.assertEqual(popen.call_args.kwargs["env"]["MSKDSP_MANAGED_UPDATE"], "1")
         data = self.default_snapshot()
@@ -591,12 +629,13 @@ class ReadOnlyRecoveryTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "tasks"
+        self.host = Path(self.tmp.name) / "host"
         self.op = str(uuid.uuid4())
         self.backend = MagicMock(unsafe=True)
         self.backend.scheduled.return_value = False
 
     def manager(self):
-        return task.ReadOnlyTaskManager(self.root, backend=self.backend, secure=False)
+        return task.ReadOnlyTaskManager(self.root, self.host, self.backend, secure=False)
 
     # 目录不存在时只能报告不存在，不创建目录或调度任务。
     def test_missing_root_query_does_not_create_files(self):
@@ -606,11 +645,11 @@ class ReadOnlyRecoveryTest(unittest.TestCase):
         self.backend.assert_idle.assert_called_once()
         self.backend.schedule.assert_not_called()
 
-    def write_state(self, phase="accepted", operation=None):
+    def write_state(self, phase="accepted", operation=None, **fields):
         operation = operation or self.op
         folder = self.root / operation
         folder.mkdir(parents=True, exist_ok=True)
-        data = {"operation_id": operation, "phase": phase, "message": "已受理", "expected_image_id": "sha256:" + "a" * 64}
+        data = {"operation_id": operation, "phase": phase, "message": "已受理", "expected_image_id": "sha256:" + "a" * 64, **fields}
         (folder / "state.json").write_text(json.dumps(data), encoding="utf-8")
         return folder / "state.json"
 
@@ -623,6 +662,24 @@ class ReadOnlyRecoveryTest(unittest.TestCase):
         self.assertIn("未自动", result["message"])
         self.assertEqual(state.read_bytes(), before)
         self.backend.schedule.assert_not_called()
+
+    # 新旧任务的日志都按原记录查询，读取范围保留最后 8192 字节。
+    def test_query_reads_new_and_legacy_log_tail(self):
+        for in_host_log in (False, True):
+            with self.subTest(in_host_log=in_host_log):
+                operation = str(uuid.uuid4())
+                fields = {"log_in_host": True} if in_host_log else {}
+                state = self.write_state("succeeded", operation, **fields)
+                log_root = self.host / "log" / "update" if in_host_log else self.root
+                log = log_root / operation / "task.log"
+                log.parent.mkdir(parents=True, exist_ok=True)
+                tail = b"x" * 8188 + b"done"
+                log.write_bytes(b"skip" + tail)
+                before = state.read_bytes()
+
+                self.assertEqual(self.manager().query(operation)["log_tail"], tail.decode())
+                self.assertEqual(state.read_bytes(), before)
+                self.assertEqual(log.read_bytes(), b"skip" + tail)
 
     # 其他活动或回退失败任务不能被任务不存在掩盖。
     def test_other_active_or_rollback_failed_blocks_not_found(self):
