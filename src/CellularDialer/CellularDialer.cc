@@ -14,6 +14,7 @@ namespace {
 namespace Proto = CellularDialerProto;
 constexpr char kModuleName[] = "CellularDialer";
 constexpr char kConfigKey[] = "dialer";
+constexpr char kDefaultApn[] = "cmnet";
 
 const std::string& GetSerializedManifest() {
   static const std::string serialized = [] {
@@ -64,11 +65,14 @@ void CellularDialer::LoadConfig() {
     error = result.error_message();
   } else if (found) {
     error = loaded.ParseFromString(bytes) ? ValidateConfig(loaded) : "保存的蜂窝配置无法解析";
+  } else {
+    loaded.set_apn(kDefaultApn);
+    LOG_INFO("尚无已保存的蜂窝拨号配置，已预填默认 APN {}", kDefaultApn);
   }
 
   std::lock_guard lock(mutex_);
-  loadFailed_ = !error.empty();
-  if (!loadFailed_) {
+  hasSavedConfig_ = found && error.empty();
+  if (error.empty()) {
     config_ = std::move(loaded);
     status_ = InitialStatus(config_);
     return;
@@ -132,7 +136,7 @@ grpc::Status CellularDialer::SetConfig(const Proto::SetConfigRequest& request, P
     if (request.has_expected_revision() && request.expected_revision() != config_.revision()) {
       return {grpc::StatusCode::ABORTED, "拨号配置已被修改，请重新读取配置"};
     }
-    if (SameSettings(next, config_) && !loadFailed_) {
+    if (hasSavedConfig_ && SameSettings(next, config_)) {
       *response = config_;
       return grpc::Status::OK;
     }
@@ -148,7 +152,7 @@ grpc::Status CellularDialer::SetConfig(const Proto::SetConfigRequest& request, P
     }
     previous = sessionStop_;
     config_ = std::move(next);
-    loadFailed_ = false;
+    hasSavedConfig_ = true;
     status_ = InitialStatus(config_);
     *response = config_;
   }

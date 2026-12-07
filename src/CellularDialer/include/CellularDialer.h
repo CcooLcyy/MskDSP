@@ -53,7 +53,7 @@ private:
   std::condition_variable_any wake_;
   CellularDialerProto::DialerConfig config_;
   CellularDialerProto::DialerStatus status_;
-  bool loadFailed_{false};
+  bool hasSavedConfig_{false};
   std::stop_source sessionStop_{std::nostopstate};
   std::shared_ptr<CellularDialerGrpcServiceImpl> service_;
 };

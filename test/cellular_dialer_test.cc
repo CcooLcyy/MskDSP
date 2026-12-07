@@ -1,14 +1,19 @@
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <stop_token>
 #include <string>
+#include <system_error>
 
 #include <gtest/gtest.h>
 
+#include "CellularDialer.h"
 #include "CellularIndicator.hpp"
 #include "DialPolicy.hpp"
+#include "mskdsp/ConfigDatabase.h"
 
 namespace {
 namespace Proto = CellularDialerProto;
@@ -96,6 +101,100 @@ TEST(CellularDialerConfig, RejectsMalformedAtArgumentsAndProbeAddresses) {
   config.set_probe_address("239.0.0.2");
   EXPECT_FALSE(CellularDialer::ValidateConfig(config).empty());
 }
+
+class CellularDialerConfigPersistenceTest : public testing::Test {
+protected:
+  void SetUp() override {
+    originalPath_ = std::filesystem::current_path();
+    auto pattern = (std::filesystem::temp_directory_path() / "mskdsp-cellular-config-XXXXXX").string();
+    const auto directory = ::mkdtemp(pattern.data());
+    ASSERT_NE(directory, nullptr);
+    tempPath_ = directory;
+    std::filesystem::current_path(tempPath_);
+  }
+
+  ~CellularDialerConfigPersistenceTest() override {
+    if (tempPath_.empty()) {
+      return;
+    }
+    std::error_code error;
+    std::filesystem::current_path(originalPath_, error);
+    if (!error) {
+      std::filesystem::remove_all(tempPath_, error);
+    }
+    EXPECT_FALSE(error) << error.message();
+  }
+
+  static void LoadConfig(CellularDialer::CellularDialer &module) {
+    std::stop_source stopped;
+    stopped.request_stop();
+    module.start(stopped.get_token());
+  }
+
+private:
+  std::filesystem::path originalPath_;
+  std::filesystem::path tempPath_;
+};
+
+// 无配置时读取预填值不会落盘，首次保存会生成修订号，重复保存沿用该修订号。
+TEST_F(CellularDialerConfigPersistenceTest, PersistsDefaultOnlyOnFirstSave) {
+  CellularDialer::CellularDialer module;
+  LoadConfig(module);
+  const auto defaults = module.GetConfig();
+  EXPECT_EQ(defaults.apn(), "cmnet");
+  EXPECT_FALSE(defaults.enabled());
+  EXPECT_EQ(defaults.revision(), 0u);
+  EXPECT_FALSE(std::filesystem::exists(mskdsp::ConfigDatabase{}.dbPath()));
+
+  Proto::SetConfigRequest request;
+  *request.mutable_config() = defaults;
+  request.set_expected_revision(defaults.revision());
+  Proto::DialerConfig saved;
+  ASSERT_TRUE(module.SetConfig(request, &saved).ok());
+  EXPECT_EQ(saved.apn(), "cmnet");
+  EXPECT_FALSE(saved.enabled());
+  EXPECT_EQ(saved.revision(), 1u);
+
+  request.set_expected_revision(saved.revision());
+  Proto::DialerConfig repeated;
+  ASSERT_TRUE(module.SetConfig(request, &repeated).ok());
+  EXPECT_EQ(repeated.revision(), 1u);
+
+  CellularDialer::CellularDialer reloaded;
+  LoadConfig(reloaded);
+  const auto restored = reloaded.GetConfig();
+  EXPECT_EQ(restored.apn(), "cmnet");
+  EXPECT_FALSE(restored.enabled());
+  EXPECT_EQ(restored.revision(), 1u);
+}
+
+class CellularDialerSavedApnTest : public CellularDialerConfigPersistenceTest,
+                                  public testing::WithParamInterface<const char *> {};
+
+// 已保存的自定义或空 APN 按原值加载，即使是修订号为 0 的旧记录。
+TEST_P(CellularDialerSavedApnTest, PreservesSavedApn) {
+  Proto::DialerConfig saved;
+  saved.set_apn(GetParam());
+  ASSERT_TRUE(mskdsp::ConfigDatabase{}
+                  .SaveBlob("CellularDialer", "dialer", saved.GetTypeName(), saved.SerializeAsString())
+                  .ok());
+
+  CellularDialer::CellularDialer module;
+  LoadConfig(module);
+  const auto restored = module.GetConfig();
+  EXPECT_EQ(restored.apn(), saved.apn());
+  EXPECT_FALSE(restored.enabled());
+  EXPECT_EQ(restored.revision(), 0u);
+
+  Proto::SetConfigRequest request;
+  *request.mutable_config() = saved;
+  request.set_expected_revision(0);
+  Proto::DialerConfig repeated;
+  ASSERT_TRUE(module.SetConfig(request, &repeated).ok());
+  EXPECT_EQ(repeated.revision(), 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(SavedApns, CellularDialerSavedApnTest, testing::Values("", "dispatch.example"));
 
 // NSA 的 LTE 锚点注册满足拨号前置条件，实际制式由小区响应判定。
 TEST(CellularDialerAt, SeparatesServingCellFromRegistration) {
