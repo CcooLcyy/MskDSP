@@ -43,6 +43,11 @@ if(EXISTS "${MSKDSP_VCPKG_LIB_DIR}/manual-link")
   string(APPEND MSKDSP_TEST_LIBRARY_PATH ":${MSKDSP_VCPKG_LIB_DIR}/manual-link")
 endif()
 
+add_executable(cellularDialer_test cellular_dialer_test.cc)
+target_include_directories(cellularDialer_test PRIVATE ../src/CellularDialer/include)
+target_link_libraries(cellularDialer_test PRIVATE dspProto GTest::gtest_main)
+mskdsp_add_isolated_test(cellularDialer_test)
+
 add_executable(platformAccess_test platform_access_test.cc)
 target_link_libraries(platformAccess_test PRIVATE platformAgent GTest::gtest_main)
 mskdsp_add_isolated_test(platformAccess_test)

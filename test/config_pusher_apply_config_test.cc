@@ -13,6 +13,7 @@
 
 #include "AVC.grpc.pb.h"
 #include "Calc.grpc.pb.h"
+#include "CellularDialer.grpc.pb.h"
 #include "ConfigPusher.h"
 #include "DataCenter.grpc.pb.h"
 #include "IEC61850.grpc.pb.h"
@@ -394,6 +395,88 @@ TEST(ConfigPusherApplyConfigTest, NoConfigReturnsEarly) {
   pusher.setConfigDirForTest(MakeTempDir());
 
   ConfigPusherTestPeer::ApplyConfig(pusher);
+}
+
+// 验证：只提供蜂窝拨号模板时，启动蜂窝拨号模块并通过配置接口下发完整请求。
+TEST(ConfigPusherApplyConfigTest, AppliesCellularDialerJsoncWithoutDataCenter) {
+  ScopedTempDir configDir;
+  ScopedCwd cwd(configDir.path());
+  WriteFile(configDir.path() / "cellular_dialer.jsonc", R"json(
+{
+  // 仅在专网现场提供此文件。
+  "config": {
+    "enabled": true,
+    "apn": "private.apn",
+    "probe_address": "10.0.0.1",
+    "probe_port": 2404
+  },
+  "expected_revision": "42"
+}
+)json");
+
+  class FakeCellularDialerService final : public CellularDialerProto::CellularDialerService::Service {
+  public:
+    grpc::Status SetConfig(grpc::ServerContext *,
+                           const CellularDialerProto::SetConfigRequest *request,
+                           CellularDialerProto::DialerConfig *response) override {
+      std::lock_guard lock(mutex);
+      requests.push_back(*request);
+      *response = request->config();
+      response->set_revision(43);
+      return grpc::Status::OK;
+    }
+
+    std::mutex mutex;
+    std::vector<CellularDialerProto::SetConfigRequest> requests;
+  } service;
+
+  grpc::ServerBuilder builder;
+  int port = 0;
+  builder.RegisterService(&service);
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  ASSERT_GT(port, 0);
+
+  auto stub = std::make_shared<testing::StrictMock<ModuleManagerProto::MockModuleManageStub>>();
+  {
+    InSequence sequence;
+    EXPECT_CALL(*stub, GetModuleInfo(_, _, _))
+        .WillOnce(Invoke([](grpc::ClientContext *, const ModuleManagerProto::Empty &, ModuleManagerProto::ModuleInfos *response) {
+          *response->add_module_info() = MakeModuleInfo("CellularDialer");
+          return grpc::Status::OK;
+        }));
+    EXPECT_CALL(*stub, GetRunningModuleInfo(_, _, _)).WillOnce(Return(grpc::Status::OK));
+    EXPECT_CALL(*stub, StartModule(_, _, _))
+        .WillOnce(Invoke([](grpc::ClientContext *, const ModuleManagerProto::ModuleInfo &request, ModuleManagerProto::Empty *) {
+          EXPECT_EQ(request.module_name(), "CellularDialer");
+          return grpc::Status::OK;
+        }));
+    EXPECT_CALL(*stub, GetRunningModuleInfo(_, _, _))
+        .WillOnce(Invoke([port](grpc::ClientContext *, const ModuleManagerProto::Empty &, ModuleManagerProto::ModuleRunningInfos *response) {
+          auto *running = response->add_module_running_info();
+          running->set_module_name("CellularDialer");
+          running->set_inner_grpc_server("127.0.0.1:" + std::to_string(port));
+          return grpc::Status::OK;
+        }));
+  }
+
+  ConfigPusherClass pusher;
+  pusher.setModuleManagerStub(stub);
+  pusher.setConfigDirForTest(configDir.path());
+  ConfigPusherTestPeer::ApplyConfig(pusher);
+  server->Shutdown();
+
+  std::lock_guard lock(service.mutex);
+  ASSERT_EQ(service.requests.size(), 1u);
+  const auto &request = service.requests.front();
+  ASSERT_TRUE(request.has_config());
+  EXPECT_TRUE(request.config().enabled());
+  EXPECT_EQ(request.config().apn(), "private.apn");
+  EXPECT_EQ(request.config().probe_address(), "10.0.0.1");
+  EXPECT_EQ(request.config().probe_port(), 2404u);
+  ASSERT_TRUE(request.has_expected_revision());
+  EXPECT_EQ(request.expected_revision(), 42u);
 }
 
 // 验证：即使存在模块 SQLite 持久化痕迹，但缺少对应 jsonc 配置时，ConfigPusher 仍按无配置处理并直接返回。

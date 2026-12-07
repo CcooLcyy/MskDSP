@@ -159,6 +159,7 @@ set(MSKDSP_MODULE_TARGETS
   ControlOrchestrator
   BoardIO
   DeviceInfo
+  CellularDialer
 )
 
 set(MSKDSP_VCPKG_INSTALL_DIR "")

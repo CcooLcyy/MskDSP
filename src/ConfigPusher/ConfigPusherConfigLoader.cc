@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 #include "Logger.h"
 #include "ModbusRTU.pb.h"
@@ -191,64 +192,78 @@ bool readFile(const std::filesystem::path &path, std::string *out) {
   *out = oss.str();
   return true;
 }
-}  // namespace
 
-std::optional<ConfigPusherProto::Config> LoadConfigFile(const std::filesystem::path &path) {
-  if (!std::filesystem::exists(path)) {
-    LOG_INFO("未找到 ConfigPusher 配置文件: {}", path.string());
+std::optional<std::string> readJsonc(const std::filesystem::path &path, std::string_view configName) {
+  std::error_code error;
+  const bool exists = std::filesystem::exists(path, error);
+  if (error) {
+    LOG_ERROR("检查 {} 配置文件失败: {}，原因={}", configName, path.string(), error.message());
+    return std::nullopt;
+  }
+  if (!exists) {
+    LOG_INFO("未找到 {} 配置文件: {}", configName, path.string());
     return std::nullopt;
   }
 
-  LOG_INFO("开始读取 ConfigPusher 配置文件: {}", path.string());
+  LOG_INFO("开始读取 {} 配置文件: {}", configName, path.string());
   std::string raw;
   if (!readFile(path, &raw)) {
-    LOG_ERROR("读取 ConfigPusher 配置文件失败: {}", path.string());
+    LOG_ERROR("读取 {} 配置文件失败: {}", configName, path.string());
     return std::nullopt;
   }
+  return stripJsonComments(raw);
+}
 
-  auto json = stripJsonComments(raw);
+template <typename Config>
+std::optional<Config> parseConfig(const std::string &json, const std::filesystem::path &path,
+                                  std::string_view configName) {
+  Config config;
+  google::protobuf::util::JsonParseOptions options;
+  options.ignore_unknown_fields = false;
+  auto parseStatus = google::protobuf::util::JsonStringToMessage(json, &config, options);
+  if (!parseStatus.ok()) {
+    LOG_ERROR("解析 {} 配置失败: {}", configName, parseStatus.ToString());
+    return std::nullopt;
+  }
+  LOG_INFO("{} 配置解析成功: {}", configName, path.string());
+  return config;
+}
+}  // 命名空间结束
+
+std::optional<ConfigPusherProto::Config> LoadConfigFile(const std::filesystem::path &path) {
+  auto json = readJsonc(path, "ConfigPusher");
+  if (!json) {
+    return std::nullopt;
+  }
   if (path.filename() == "modbus_rtu.jsonc") {
     size_t converted = 0;
-    json = normalizeModbusFunctionCodes(json, &converted);
+    *json = normalizeModbusFunctionCodes(*json, &converted);
     if (converted > 0) {
       LOG_INFO("ConfigPusher 已将 ModbusRTU 功能码十六进制写法转换为枚举值: 数量={}", converted);
     }
   }
-  ConfigPusherProto::Config config;
-  google::protobuf::util::JsonParseOptions options;
-  options.ignore_unknown_fields = false;
-  auto parseStatus = google::protobuf::util::JsonStringToMessage(json, &config, options);
-  if (!parseStatus.ok()) {
-    LOG_ERROR("解析 ConfigPusher 配置失败: {}", parseStatus.ToString());
-    return std::nullopt;
-  }
-  LOG_INFO("ConfigPusher 配置解析成功: {}", path.string());
-  return config;
+  return parseConfig<ConfigPusherProto::Config>(*json, path, "ConfigPusher");
 }
 
 std::optional<ConfigPusherProto::DataCenterConfig> LoadDataCenterConfigFile(const std::filesystem::path &path) {
-  if (!std::filesystem::exists(path)) {
-    LOG_INFO("未找到 DataCenter 配置文件: {}", path.string());
+  auto json = readJsonc(path, "DataCenter");
+  if (!json) {
+    return std::nullopt;
+  }
+  return parseConfig<ConfigPusherProto::DataCenterConfig>(*json, path, "DataCenter");
+}
+
+std::optional<CellularDialerProto::SetConfigRequest> LoadCellularDialerConfigFile(const std::filesystem::path &path) {
+  auto json = readJsonc(path, "蜂窝拨号");
+  if (!json) {
     return std::nullopt;
   }
 
-  LOG_INFO("开始读取 DataCenter 配置文件: {}", path.string());
-  std::string raw;
-  if (!readFile(path, &raw)) {
-    LOG_ERROR("读取 DataCenter 配置文件失败: {}", path.string());
+  auto request = parseConfig<CellularDialerProto::SetConfigRequest>(*json, path, "蜂窝拨号");
+  if (request && !request->has_config()) {
+    LOG_WARNING("蜂窝拨号配置文件缺少 config 对象: {}", path.string());
     return std::nullopt;
   }
-
-  auto json = stripJsonComments(raw);
-  ConfigPusherProto::DataCenterConfig config;
-  google::protobuf::util::JsonParseOptions options;
-  options.ignore_unknown_fields = false;
-  auto parseStatus = google::protobuf::util::JsonStringToMessage(json, &config, options);
-  if (!parseStatus.ok()) {
-    LOG_ERROR("解析 DataCenter 配置失败: {}", parseStatus.ToString());
-    return std::nullopt;
-  }
-  LOG_INFO("DataCenter 配置解析成功: {}", path.string());
-  return config;
+  return request;
 }
 }  // namespace ConfigPusher

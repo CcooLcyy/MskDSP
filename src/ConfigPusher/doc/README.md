@@ -65,11 +65,13 @@ README 这里只保留模块说明、启动方式、配置入口与基础语义�
   - `./conf/configPusher/agc.jsonc`
   - `./conf/configPusher/avc.jsonc`
   - `./conf/configPusher/calc.jsonc`
+  - `./conf/configPusher/cellular_dialer.jsonc`（仅用于显式配置专网拨号的现场，发布包不提供此文件）
   - `./conf/configPusher/iec104.jsonc`
   - `./conf/configPusher/iec61850.jsonc`
   - `./conf/configPusher/modbus_rtu.jsonc`
   - `./conf/configPusher/modbus_tcp.jsonc`
 - 使用 Protobuf JSON 映射：枚举需写全名（例如 `ROLE_SERVER`、`POINT_TYPE_FLOAT`、`FUNCTION_READ_COILS`）
+- 蜂窝拨号模板按 `CellularDialerProto.SetConfigRequest` 格式填写，`config` 为必填对象。例如 `{"config":{"enabled":true,"apn":"private.apn"}}`。将 APN 替换为现场值，按需同时填写 `probe_address` 和 `probe_port`。可填写 `expected_revision` 校验设备当前修订号。缺少模板时保留已持久化的拨号配置。
 - `modbus_rtu.jsonc` 的 `function` 支持十六进制字符串（`0x01`/`0x03`/`0x04`/`0x05`/`0x06`/`0x10`），解析时会自动转换为枚举值
 - `point_table.conn_name` 可省略（默认使用 `link.config.conn_name`）
 - DLT645 的 `point_table` 支持“仅 points”“仅 blocks”或“points + blocks”三种形式；只要存在任一有效点表内容，ConfigPusher 就会下发对应请求

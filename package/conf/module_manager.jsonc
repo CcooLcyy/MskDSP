@@ -16,6 +16,7 @@
     "Calc",
     "ControlOrchestrator",
     "BoardIO",
-    "DeviceInfo"
+    "DeviceInfo",
+    "CellularDialer"
   ]
 }

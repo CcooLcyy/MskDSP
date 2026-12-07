@@ -19,6 +19,7 @@
 #include "AGC.grpc.pb.h"
 #include "AVC.grpc.pb.h"
 #include "Calc.grpc.pb.h"
+#include "CellularDialer.grpc.pb.h"
 #include "ControlOrchestrator.grpc.pb.h"
 #include "ConfigPusher.pb.h"
 #include "ConfigPusherApplyAgc.h"
@@ -44,6 +45,7 @@
 #include "ModbusTCP.grpc.pb.h"
 #include "ConfigPusherApplyModbusTcp.h"
 #include "ModuleManager.grpc.pb.h"
+#include "ProtoLogUtil.hpp"
 #include "mskdsp/IEC61850Limits.hpp"
 
 namespace {
@@ -77,6 +79,7 @@ constexpr const char *kAgcConfigPath = "./conf/configPusher/agc.jsonc";
 constexpr const char *kAvcConfigPath = "./conf/configPusher/avc.jsonc";
 constexpr const char *kCalcConfigPath = "./conf/configPusher/calc.jsonc";
 constexpr const char *kControlOrchestratorConfigPath = "./conf/configPusher/control_orchestrator.jsonc";
+constexpr const char *kCellularDialerConfigPath = "./conf/configPusher/cellular_dialer.jsonc";
 constexpr const char *kModuleManagerAddress = "127.0.0.1:17000";
 constexpr const char *kDataCenterModuleName = "DataCenter";
 constexpr const char *kIec104ModuleName = "IEC104";
@@ -88,7 +91,47 @@ constexpr const char *kMqttManagerModuleName = "MQTTManager";
 constexpr const char *kAgcModuleName = "AGC";
 constexpr const char *kAvcModuleName = "AVC";
 constexpr const char *kCalcModuleName = "Calc";
+constexpr const char *kCellularDialerModuleName = "CellularDialer";
 constexpr auto kModuleStartTimeout = std::chrono::seconds(5);
+
+void applyCellularDialerConfig(const CellularDialerProto::SetConfigRequest &request,
+                               ModuleManagerProto::ModuleManage::StubInterface *moduleStub,
+                               const ModuleManagerProto::ModuleInfos &moduleInfos,
+                               const ModuleManagerProto::ModuleRunningInfos &running) {
+  auto runningDialer = findRunningInfo(running, kCellularDialerModuleName);
+  if (!runningDialer) {
+    auto moduleInfo = findModuleInfo(moduleInfos, kCellularDialerModuleName);
+    if (!moduleInfo) {
+      LOG_ERROR("未找到蜂窝拨号模块，跳过蜂窝拨号配置下发");
+      return;
+    }
+    LOG_INFO("蜂窝拨号模块未运行，开始启动模块");
+    if (!startModule(moduleStub, *moduleInfo)) {
+      LOG_ERROR("启动蜂窝拨号模块失败，跳过蜂窝拨号配置下发");
+      return;
+    }
+    runningDialer = waitForModule(moduleStub, kCellularDialerModuleName, kModuleStartTimeout);
+  }
+  if (!runningDialer || runningDialer->inner_grpc_server().empty()) {
+    LOG_ERROR("蜂窝拨号模块内部服务地址不可用，跳过蜂窝拨号配置下发");
+    return;
+  }
+
+  auto channel = grpc::CreateChannel(runningDialer->inner_grpc_server(), grpc::InsecureChannelCredentials());
+  auto stub = CellularDialerProto::CellularDialerService::NewStub(channel);
+  grpc::ClientContext context;
+  context.set_wait_for_ready(true);
+  context.set_deadline(std::chrono::system_clock::now() + kModuleStartTimeout);
+  CellularDialerProto::DialerConfig response;
+  LOG_INFO("发送 CellularDialer SetConfig 请求报文: {}", formatProtoForLog(request));
+  auto status = stub->SetConfig(&context, request, &response);
+  if (!status.ok()) {
+    LOG_ERROR("蜂窝拨号配置下发失败: 错误码={}，原因={}", static_cast<int>(status.error_code()), status.error_message());
+    return;
+  }
+  LOG_INFO("收到 CellularDialer SetConfig 响应报文: {}", formatProtoForLog(response));
+  LOG_INFO("蜂窝拨号配置下发完成，当前修订号={}", response.revision());
+}
 
 std::optional<std::filesystem::path> ResolveConfigPusherDir() {
   try {
@@ -209,6 +252,7 @@ void ConfigPusher::applyConfig() {
   auto avcConfig = LoadConfigFile(ResolveConfigPath(configDir, kAvcConfigPath));
   auto calcConfig = LoadConfigFile(ResolveConfigPath(configDir, kCalcConfigPath));
   auto controlOrchestratorConfig = LoadConfigFile(ResolveConfigPath(configDir, kControlOrchestratorConfigPath));
+  auto cellularDialerConfig = LoadCellularDialerConfigFile(ResolveConfigPath(configDir, kCellularDialerConfigPath));
 
   const bool hasIec104 = iec104Config && iec104Config->has_iec104();
   const bool hasIec61850 = iec61850Config && iec61850Config->has_iec61850();
@@ -225,8 +269,8 @@ void ConfigPusher::applyConfig() {
                                   hasAgc || hasAvc || hasCalc || hasControlOrchestrator || hasDataCenter;
   const bool wantsDataCenter = requiresDataCenter || hasIec61850;
   if (!hasIec104 && !hasIec61850 && !hasModbus && !hasModbusTcp && !hasDlt645 && !hasAgc &&
-      !hasAvc && !hasCalc && !hasControlOrchestrator && !hasDataCenter) {
-    LOG_INFO("配置中未包含 IEC104/IEC61850/ModbusRTU/ModbusTCP/DLT645/AGC/AVC/Calc/ControlOrchestrator/DataCenter 配置");
+      !hasAvc && !hasCalc && !hasControlOrchestrator && !hasDataCenter && !cellularDialerConfig) {
+    LOG_INFO("ConfigPusher 未找到需要下发的模块配置");
     return;
   }
   LOG_INFO("ConfigPusher 配置解析完成，开始准备下发配置");
@@ -250,6 +294,10 @@ void ConfigPusher::applyConfig() {
   if (!fetchRunningModuleInfos(moduleStub.get(), &running)) {
     LOG_ERROR("获取运行中模块信息失败，终止下发");
     return;
+  }
+
+  if (cellularDialerConfig) {
+    applyCellularDialerConfig(*cellularDialerConfig, moduleStub.get(), moduleInfos, running);
   }
 
   auto dataCenterInfo = findModuleInfo(moduleInfos, kDataCenterModuleName);
