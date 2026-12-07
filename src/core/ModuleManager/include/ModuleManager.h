@@ -4,6 +4,7 @@
 #include <boost/dll/runtime_symbol_info.hpp>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -45,7 +46,6 @@ public:
   static std::shared_ptr<LibInfo> create(ModuleManagerProto::ModuleInfo moduleInfo) {
     auto module = std::shared_ptr<LibInfo>(new LibInfo());
 
-    module->stopSource = {std::make_shared<std::stop_source>()};
     auto libPath = std::string("./module/") + moduleInfo.lib_name();
     LOG_INFO("加载模块库: {}", libPath);
     module->lib.load(libPath);
@@ -54,16 +54,14 @@ public:
     module->metaData = module->instance->metaData();
     module->thread = StartModuleThread(
         module->metaData.name,
-        [module](std::stop_token) { module->instance->start(module->stopSource->get_token()); });
+        [instance = module->instance](std::stop_token stop) { instance->start(stop); });
     return module;
   }
   ModuleInterface::MetaData MetaData() {
     return metaData;
   }
   void cleanUp() {
-    if (stopSource) {
-      stopSource->request_stop();
-    }
+    thread.request_stop();
     if (instance) {
       instance->shutdownServers();
     }
@@ -74,11 +72,9 @@ public:
     if (lib.is_loaded()) {
       lib.unload();
     }
-    stopSource.reset();
   }
 
 private:
-  std::shared_ptr<std::stop_source> stopSource;
   boost::dll::shared_library lib;
   std::shared_ptr<ModuleInterface::ModuleInterface> instance;
   std::jthread thread;
@@ -94,33 +90,35 @@ public:
 
   ModuleOpResult loadModule(ModuleManagerProto::ModuleInfo moduleInfo);
   ModuleOpResult unloadModule(ModuleManagerProto::ModuleInfo moduleInfo);
-  ModuleManagerProto::ModuleInfos &getModuleInfos();
+  const ModuleManagerProto::ModuleInfos &getModuleInfos();
   ModuleManagerProto::ModuleRunningInfos getModuleRunningInfos();
   void SetPlatformAccessControl(std::shared_ptr<PlatformAccessControl> control);
   void saveModuleStartConfig(ModuleManagerProto::ModuleInfos moduleInfos);
 
 private:
   void autoStartModulesFromConfig();
+  void stopAllModules();
   void ensureModuleInfos();
   void initModuleInfos();
   ModuleManagerProto::ModuleVersion parseVersion(std::string libName);
   ModuleOpResult resolveModuleName(const ModuleManagerProto::ModuleInfo &moduleInfo, std::string *moduleName);
-  ModuleOpResult startModuleByName(const std::string &moduleName);
-  ModuleOpResult stopModuleByName(const std::string &moduleName);
+  ModuleOpResult startModuleByName(const std::string &moduleName, std::unique_lock<std::mutex> &lock);
+  ModuleOpResult stopModuleByName(const std::string &moduleName, std::unique_lock<std::mutex> &lock);
   ModuleOpResult resolveStartOrder(const std::string &moduleName, std::vector<std::string> *order);
   ModuleOpResult resolveStopOrder(const std::string &moduleName, std::vector<std::string> *order);
   bool isModuleRunning(const std::string &moduleName) const;
-  bool stopRunningModuleByName(const std::string &moduleName);
+  bool stopRunningModuleByName(const std::string &moduleName, std::unique_lock<std::mutex> &lock);
 
+  std::mutex lifecycleMutex_;
+  std::atomic_bool stopping_{false};
+  bool moduleStopInProgress_{false};
   ModuleManagerProto::ModuleInfos moduleInfos_;
   std::vector<std::shared_ptr<LibInfo>> libInfoVec_;
   std::shared_ptr<ModuleManagerServiceImpl> moduleManagerService_;
   std::shared_ptr<grpc::Service> alarmService_;
-  ModuleManagerProto::ModuleInfos moduleConfig_;
   std::unordered_map<std::string, ModuleManagerProto::ModuleInfo> moduleInfoByName_;
   std::unordered_map<std::string, std::vector<std::string>> reverseDependencies_;
   std::unordered_map<std::string, boost::dll::shared_library> manifestLibs_;
   bool moduleInfosReady_{false};
-  std::atomic_bool moduleInfosBuilding_{false};
 };
 }  // namespace ModuleManager

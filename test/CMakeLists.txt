@@ -132,7 +132,12 @@ target_link_libraries(moduleManager_test PRIVATE
   moduleManager
 )
 
+target_compile_definitions(moduleManager_test PRIVATE
+  MSKDSP_TEST_EXECUTABLE="$<TARGET_FILE:${PROJECT_NAME}>"
+)
+
 add_dependencies(moduleManager_test
+  ${PROJECT_NAME}
   moduleManagerDummyModule
   moduleManagerAvcTraceModule
   moduleManagerDataCenterTraceModule

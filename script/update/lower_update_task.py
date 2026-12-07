@@ -28,6 +28,12 @@ HOST_ROOT = Path("/data/mskdsp")
 TERMINAL = {"succeeded", "rolled_back", "rollback_failed", "failed"}
 MAX_PACKAGE = 4 * 1024**3
 MANAGED_MARKER = b"MSKDSP_MANAGED_UPDATE_V1=1"
+PREPARATION_FAILURE_EXIT = 78
+PREPARATION_FAILURE_MARKER = f"MSKDSP_PREPARE_FAILURE_EXIT_V1={PREPARATION_FAILURE_EXIT}".encode("ascii")
+
+
+class InstallationPreparationFailure(RuntimeError):
+    """安装器返回保留的替换前失败码；只有声明支持的安装包可以按此解释。"""
 
 
 def operation_id(value):
@@ -531,6 +537,7 @@ class Backend:
         snapshot["modules"] = self.module_sockets(snapshot)
         snapshot["update_payload_bytes"] = total
         snapshot["update_candidate_tag"] = manifest[0]["RepoTags"][0]
+        snapshot["update_preparation_failure_exit"] = PREPARATION_FAILURE_MARKER in header.splitlines()
         self.health(snapshot["Image"], snapshot["modules"], timeout=5)
         return snapshot
 
@@ -679,14 +686,35 @@ class Backend:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                 raise RuntimeError("安装命令超过 30 分钟，安装进程组已终止") from None
+        if code == PREPARATION_FAILURE_EXIT:
+            raise InstallationPreparationFailure(f"安装命令失败，退出码 {code}")
         if code:
             raise RuntimeError(f"安装命令失败，退出码 {code}")
 
-    def restore(self, snapshot, log):
+    def stop_container(self, log):
+        container_id = self.command("docker", "container", "ls", "--all", "--no-trunc",
+                                    "--filter", "name=^/mskdsp$", "--format", "{{.ID}}")
+        if not container_id:
+            return
+        if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise RuntimeError("无法确认回退前的业务容器身份")
+
+        log("正在停止业务容器，等待应用退出最多 25 秒")
         try:
-            self.command("docker", "rm", "-f", "mskdsp")
-        except RuntimeError:
-            pass
+            self.command("docker", "stop", "--time", "25", container_id)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            log("Docker 停止命令失败，继续确认业务容器状态: " + str(error))
+        state = json.loads(self.command("docker", "inspect", "--format", "{{json .State}}", container_id))
+        if (not isinstance(state, dict) or state.get("Status") not in ("exited", "created")
+                or state.get("Running") is not False or state.get("Pid") != 0
+                or not isinstance(state.get("ExitCode"), int)):
+            raise RuntimeError(f"业务容器仍在运行或状态未知，无法恢复文件: {state}")
+        if state["ExitCode"] == 137:
+            log("业务容器以 137 退出，可能因停止超时而收到 SIGKILL")
+        self.command("docker", "rm", container_id)
+        log("业务容器已停止并移除")
+
+    def restore(self, snapshot, log):
         system_bus = "/run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro"
         bus_arguments = ["-v", system_bus] if system_bus in snapshot.get("HostConfig", {}).get("Binds", []) else []
         dns_arguments = ["--dns", "127.0.0.53"] if snapshot.get("HostConfig", {}).get("Dns") == ["127.0.0.53"] else []
@@ -818,6 +846,7 @@ class TaskManager:
             changed = False
             committed = False
             old = None
+            pinned_tag = None
             try:
                 self.save(data, "preparing", "检查包身份、架构、部署及本地恢复条件")
                 log = self.log_path(data)
@@ -855,9 +884,15 @@ class TaskManager:
                 atomic_json(backup / "deployment.json", snapshot)
                 tag = "mskdsp-rollback:" + operation
                 self.backend.pin_image(snapshot["Image"], tag)
+                pinned_tag = tag
                 self.save(data, "installing", "恢复材料已保存，正在执行应用安装")
                 changed = True
-                self.backend.install(package, log)
+                try:
+                    self.backend.install(package, log)
+                except InstallationPreparationFailure:
+                    if snapshot.get("update_preparation_failure_exit"):
+                        changed = False
+                    raise
                 self.save(data, "verifying", "核对新版本容器、镜像、管理端口和原模块本地 socket")
                 actual = self.backend.health(data["expected_image_id"], snapshot["modules"])
                 runtime_image = getattr(self.backend, "last_runtime_image", actual)
@@ -876,12 +911,8 @@ class TaskManager:
                 else:
                     self.save(data, "rolling_back", "更新失败，宿主机正在自动恢复: " + str(failure), exit_code=1)
                     try:
-                        # 先停止候选容器，防止恢复配置时仍有进程写入。
-                        if isinstance(self.backend, Backend):
-                            try:
-                                self.backend.command("docker", "rm", "-f", "mskdsp")
-                            except RuntimeError:
-                                pass
+                        # 确认候选容器退出并移除后，才能恢复共享模块与配置。
+                        self.backend.stop_container(lambda message: self.log(data, message))
                         for name in ("module", "conf"):
                             target = self.host / name
                             if self.secure:
@@ -897,12 +928,12 @@ class TaskManager:
                         self.save(data, "rollback_failed", "更新和自动恢复均失败，恢复材料已保留，需要人工处理: " + str(rollback), exit_code=2)
             # 非关键历史清理在终态之后执行；失败只留日志，不改变安装/恢复结果。
             try:
-                self.cleanup_terminal(data, snapshot, old)
+                self.cleanup_terminal(data, snapshot, old, pinned_tag)
             except Exception as warning:
                 self.log(data, "非关键历史清理失败，稍后可人工清理: " + str(warning))
             return self.query(operation)
 
-    def cleanup_terminal(self, data, snapshot, old):
+    def cleanup_terminal(self, data, snapshot, old, pinned_tag=None):
         operation = data["operation_id"]
         directory = self.root / operation
         backup = directory / "backup"
@@ -929,6 +960,8 @@ class TaskManager:
                 self.backend.cleanup_image(candidate, keep)
         elif data["phase"] == "failed" and backup.exists():
             shutil.rmtree(backup)
+            if pinned_tag:
+                self.backend.remove_pin(pinned_tag)
         if data["phase"] in {"succeeded", "rolled_back", "failed"}:
             (directory / "package").unlink(missing_ok=True)
 

@@ -16,6 +16,7 @@
 #include <boost/json.hpp>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -47,6 +48,8 @@ constexpr const char *kBootConfigModeEnvName = "MSKDSP_BOOT_CONFIG_MODE";
 constexpr const char *kBootConfigModeConfigPusher = "CONFIG_PUSHER";
 constexpr const char *kBootConfigModeUpper = "UPPER";
 constexpr const char *kConfigPusherModuleName = "ConfigPusher";
+constexpr const char *kManagerStopping = "模块管理器正在停止";
+constexpr const char *kModuleStopping = "正在清理退出中的模块，请稍后重试";
 
 struct ModuleSqliteAutoStartRule {
   std::string_view moduleName;
@@ -313,30 +316,6 @@ uint64_t hashBytes(const uint8_t *data, size_t size) {
   return hash;
 }
 
-class ModuleInfosBuildGuard {
-public:
-  ModuleInfosBuildGuard(std::atomic_bool &flag, std::string_view reason) :
-    flag_(flag) {
-    bool expected = false;
-    acquired_ = flag_.compare_exchange_strong(expected, true);
-    if (!acquired_) {
-      LOG_WARNING("模块清单正在构建，检测到并发访问: {}", reason);
-    }
-  }
-  ~ModuleInfosBuildGuard() {
-    if (acquired_) {
-      flag_.store(false);
-    }
-  }
-  bool acquired() const {
-    return acquired_;
-  }
-
-private:
-  std::atomic_bool &flag_;
-  bool acquired_{false};
-};
-
 bool isRuntimeLibName(std::string_view path) {
   return path.find("libprotobuf") != std::string_view::npos ||
       path.find("libgrpc++") != std::string_view::npos ||
@@ -349,7 +328,8 @@ bool isRuntimeLibName(std::string_view path) {
       path.find("libatomic") != std::string_view::npos;
 }
 
-bool waitForInnerGrpcReady(const ModuleInterface::MetaData &metaData, std::chrono::milliseconds timeout) {
+bool waitForInnerGrpcReady(const ModuleInterface::MetaData &metaData, std::chrono::milliseconds timeout,
+                           const std::atomic_bool &stopping) {
   if (metaData.innerGRPCServer.rfind("unix:", 0) != 0) {
     LOG_INFO("模块内部服务不是 unix socket，跳过 socket ready 等待: 模块={}, 地址={}", metaData.name, metaData.innerGRPCServer);
     return true;
@@ -357,7 +337,7 @@ bool waitForInnerGrpcReady(const ModuleInterface::MetaData &metaData, std::chron
   const auto sockPath = std::filesystem::path(metaData.innerGRPCServer.substr(5));
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   std::shared_ptr<grpc::Channel> channel;
-  while (std::chrono::steady_clock::now() < deadline) {
+  while (!stopping.load() && std::chrono::steady_clock::now() < deadline) {
     std::error_code ec;
     if (std::filesystem::exists(sockPath, ec)) {
       if (!channel) {
@@ -375,7 +355,9 @@ bool waitForInnerGrpcReady(const ModuleInterface::MetaData &metaData, std::chron
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
-  LOG_ERROR("等待模块内部 gRPC 服务 ready 超时: 模块={}, socket={}, 超时毫秒={}", metaData.name, sockPath.string(), timeout.count());
+  if (!stopping.load()) {
+    LOG_ERROR("等待模块内部 gRPC 服务 ready 超时: 模块={}, socket={}, 超时毫秒={}", metaData.name, sockPath.string(), timeout.count());
+  }
   return false;
 }
 
@@ -876,8 +858,16 @@ ModuleManager::ModuleManager() :
   metaData_.outerGRPCServer = std::string("0.0.0.0:17000");
   reservePort(metaData_.outerGRPCServer);
 }
-ModuleManager::~ModuleManager() {}
+ModuleManager::~ModuleManager() {
+  stopAllModules();
+}
 void ModuleManager::start(std::stop_token stopToken) {
+  // 同步停机标志，在后台启动或 RPC 返回前拒绝新的模块启动。
+  std::stop_callback markStopping(stopToken, [this] { stopping_.store(true); });
+  if (stopping_.load()) {
+    stopAllModules();
+    return;
+  }
   LOG_INFO("正在启动模块管理器");
   const auto startTime = std::chrono::steady_clock::now();
   auto logElapsed = [&](std::string_view step) {
@@ -897,6 +887,7 @@ void ModuleManager::start(std::stop_token stopToken) {
   logElapsed("gRPC 客户端符号预加载阶段结束");
   moduleManagerService_->getModuleManager(this);
   logElapsed("模块管理器注入到服务完成");
+  std::unique_lock lock(lifecycleMutex_);
   auto grpcBuildBegin = std::chrono::steady_clock::now();
   LOG_INFO("开始构建 gRPC 服务");
   grpcServerBuilder(std::vector<std::shared_ptr<grpc::Service>>{moduleManagerService_, alarmService_});
@@ -911,23 +902,43 @@ void ModuleManager::start(std::stop_token stopToken) {
   logElapsed("启动 gRPC 后自检完成");
   auto moduleInfosBegin = std::chrono::steady_clock::now();
   LOG_INFO("开始扫描模块清单");
-  initModuleInfos();
+  ensureModuleInfos();
   LOG_INFO("完成扫描模块清单，耗时: {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - moduleInfosBegin).count());
   logElapsed("模块清单扫描完成");
+  lock.unlock();
   auto autoStartBegin = std::chrono::steady_clock::now();
   LOG_INFO("开始解析自动启动配置并启动模块");
-  autoStartModulesFromConfig();
+  if (!stopping_.load()) {
+    autoStartModulesFromConfig();
+  }
   LOG_INFO("完成解析自动启动配置并启动模块，耗时: {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - autoStartBegin).count());
   logElapsed("自动启动流程完成");
-  while (!stopToken.stop_requested()) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+  {
+    std::mutex waitMutex;
+    std::unique_lock waitLock(waitMutex);
+    std::condition_variable_any stopped;
+    stopped.wait(waitLock, stopToken, [] { return false; });
   }
+  stopAllModules();
+}
+void ModuleManager::stopAllModules() {
+  stopping_.store(true);
+  // 管理器 RPC 可能正在获取生命周期锁，关闭入口时不能持有这把锁。
   shutdownServers();
+  std::vector<std::shared_ptr<LibInfo>> running;
+  {
+    std::lock_guard lock(lifecycleMutex_);
+    running.swap(libInfoVec_);
+  }
+  // 依赖先启动，按相反顺序停止，直到所有模块线程退出。
+  for (auto it = running.rbegin(); it != running.rend(); ++it) {
+    const auto name = (*it)->MetaData().name;
+    LOG_INFO("进程停机，正在停止模块: {}", name);
+    (*it)->cleanUp();
+    LOG_INFO("进程停机，模块已停止: {}", name);
+  }
 }
 void ModuleManager::ensureModuleInfos() {
-  if (moduleInfosBuilding_.load()) {
-    LOG_WARNING("模块清单正在构建，确保模块清单时检测到并发访问");
-  }
   if (!moduleInfosReady_) {
     initModuleInfos();
   }
@@ -1039,16 +1050,19 @@ void ModuleManager::autoStartModulesFromConfig() {
     }
   }
 
+  if (stopping_.load()) {
+    return;
+  }
   if (bootConfigMode == kBootConfigModeConfigPusher) {
     clearManagedPersistentSqliteForConfigPusher();
   }
 
-  if (!autoStartModules.empty() || bootConfigMode == kBootConfigModeUpper) {
-    ensureModuleInfos();
-  }
-
   int started = 0;
   auto tryStartModule = [this, &bootConfigMode, &started](const std::string &moduleName, std::string_view reason) {
+    std::unique_lock lock(lifecycleMutex_);
+    if (stopping_.load()) {
+      return;
+    }
     if (bootConfigMode == kBootConfigModeUpper && moduleName == kConfigPusherModuleName) {
       LOG_INFO("当前 boot_config_mode={}，跳过自动启动模块: {}", bootConfigMode, moduleName);
       return;
@@ -1057,7 +1071,7 @@ void ModuleManager::autoStartModulesFromConfig() {
     const bool alreadyRunning = isModuleRunning(moduleName);
     LOG_INFO("因{}自动启动模块: {}", reason, moduleName);
 
-    auto result = startModuleByName(moduleName);
+    auto result = startModuleByName(moduleName, lock);
     if (!result.ok()) {
       LOG_ERROR("自动启动模块 {} 失败: {}", moduleName, result.message);
       return;
@@ -1071,7 +1085,7 @@ void ModuleManager::autoStartModulesFromConfig() {
     tryStartModule(moduleName, "auto_start_modules 配置");
   }
 
-  if (bootConfigMode == kBootConfigModeUpper) {
+  if (!stopping_.load() && bootConfigMode == kBootConfigModeUpper) {
     LOG_INFO("当前 boot_config_mode={}，开始按 SQLite 持久化配置痕迹自动启动模块", bootConfigMode);
     const auto modulesBySqlite = collectUpperModeAutoStartModulesBySqlite();
     if (modulesBySqlite.empty()) {
@@ -1085,24 +1099,33 @@ void ModuleManager::autoStartModulesFromConfig() {
   LOG_INFO("自动启动完成，新增启动 {} 个模块", started);
 }
 ModuleOpResult ModuleManager::loadModule(ModuleManagerProto::ModuleInfo moduleInfo) {
+  if (stopping_.load()) {
+    return {ModuleOpError::kFailedPrecondition, kManagerStopping};
+  }
+  std::unique_lock lock(lifecycleMutex_);
   ensureModuleInfos();
   std::string moduleName;
   auto resolveResult = resolveModuleName(moduleInfo, &moduleName);
   if (!resolveResult.ok()) {
     return resolveResult;
   }
-  return startModuleByName(moduleName);
+  return startModuleByName(moduleName, lock);
 }
 ModuleOpResult ModuleManager::unloadModule(ModuleManagerProto::ModuleInfo moduleInfo) {
+  if (stopping_.load()) {
+    return {ModuleOpError::kFailedPrecondition, kManagerStopping};
+  }
+  std::unique_lock lock(lifecycleMutex_);
   ensureModuleInfos();
   std::string moduleName;
   auto resolveResult = resolveModuleName(moduleInfo, &moduleName);
   if (!resolveResult.ok()) {
     return resolveResult;
   }
-  return stopModuleByName(moduleName);
+  return stopModuleByName(moduleName, lock);
 }
-ModuleManagerProto::ModuleInfos &ModuleManager::getModuleInfos() {
+const ModuleManagerProto::ModuleInfos &ModuleManager::getModuleInfos() {
+  std::lock_guard lock(lifecycleMutex_);
   ensureModuleInfos();
   return moduleInfos_;
 }
@@ -1131,7 +1154,13 @@ ModuleOpResult ModuleManager::resolveModuleName(const ModuleManagerProto::Module
   }
   return {ModuleOpError::kOk, {}};
 }
-ModuleOpResult ModuleManager::startModuleByName(const std::string &moduleName) {
+ModuleOpResult ModuleManager::startModuleByName(const std::string &moduleName, std::unique_lock<std::mutex> &lock) {
+  if (stopping_.load()) {
+    return {ModuleOpError::kFailedPrecondition, kManagerStopping};
+  }
+  if (moduleStopInProgress_) {
+    return {ModuleOpError::kFailedPrecondition, kModuleStopping};
+  }
   auto infoIt = moduleInfoByName_.find(moduleName);
   if (infoIt == moduleInfoByName_.end()) {
     return {ModuleOpError::kNotFound, "未找到模块: " + moduleName};
@@ -1153,6 +1182,7 @@ ModuleOpResult ModuleManager::startModuleByName(const std::string &moduleName) {
   LOG_INFO("启动模块 {}，依赖顺序: {}", moduleName, joinNames(order, " -> "));
 
   std::vector<std::string> started;
+  libInfoVec_.reserve(libInfoVec_.size() + order.size());
   auto findRunningLibInfo = [this](const std::string &name) -> std::shared_ptr<LibInfo> {
     auto libInfoIt = std::find_if(libInfoVec_.begin(), libInfoVec_.end(), [&](const std::shared_ptr<LibInfo> &lib) {
       return lib->MetaData().name == name;
@@ -1163,12 +1193,18 @@ ModuleOpResult ModuleManager::startModuleByName(const std::string &moduleName) {
     return *libInfoIt;
   };
   for (size_t i = 0; i < order.size(); ++i) {
+    if (stopping_.load()) {
+      return {ModuleOpError::kFailedPrecondition, kManagerStopping};
+    }
     const auto &name = order[i];
     const bool dependencyForLater = moduleIsDependencyOfLaterModule(name, order, i, moduleInfoByName_);
     if (auto runningLibInfo = findRunningLibInfo(name)) {
       LOG_INFO("模块已在运行，跳过启动: {}", name);
       if (dependencyForLater &&
-          !waitForInnerGrpcReady(runningLibInfo->MetaData(), std::chrono::seconds(5))) {
+          !waitForInnerGrpcReady(runningLibInfo->MetaData(), std::chrono::seconds(5), stopping_)) {
+        if (stopping_.load()) {
+          return {ModuleOpError::kFailedPrecondition, kManagerStopping};
+        }
         LOG_ERROR("已运行依赖模块内部服务未 ready，停止继续启动后续模块: 依赖模块={}", name);
         return {ModuleOpError::kInternal, "依赖模块内部服务未 ready: " + name};
       }
@@ -1182,19 +1218,22 @@ ModuleOpResult ModuleManager::startModuleByName(const std::string &moduleName) {
     } catch (const std::exception &ex) {
       LOG_ERROR("启动模块 {} 失败: {}", name, ex.what());
       for (auto it = started.rbegin(); it != started.rend(); ++it) {
-        if (stopRunningModuleByName(*it)) {
+        if (stopRunningModuleByName(*it, lock)) {
           LOG_INFO("回滚停止模块: {}", *it);
         }
       }
       return {ModuleOpError::kInternal, std::string("启动模块失败: ") + ex.what()};
     }
-    if (dependencyForLater && !waitForInnerGrpcReady(libInfo->MetaData(), std::chrono::seconds(5))) {
+    if (dependencyForLater && !waitForInnerGrpcReady(libInfo->MetaData(), std::chrono::seconds(5), stopping_)) {
+      if (stopping_.load()) {
+        return {ModuleOpError::kFailedPrecondition, kManagerStopping};
+      }
       LOG_ERROR("依赖模块内部服务未 ready，停止继续启动后续模块: 依赖模块={}", name);
-      if (stopRunningModuleByName(name)) {
+      if (stopRunningModuleByName(name, lock)) {
         LOG_INFO("回滚停止未 ready 的依赖模块: {}", name);
       }
       for (auto it = started.rbegin(); it != started.rend(); ++it) {
-        if (stopRunningModuleByName(*it)) {
+        if (stopRunningModuleByName(*it, lock)) {
           LOG_INFO("回滚停止模块: {}", *it);
         }
       }
@@ -1205,7 +1244,13 @@ ModuleOpResult ModuleManager::startModuleByName(const std::string &moduleName) {
   }
   return {ModuleOpError::kOk, {}};
 }
-ModuleOpResult ModuleManager::stopModuleByName(const std::string &moduleName) {
+ModuleOpResult ModuleManager::stopModuleByName(const std::string &moduleName, std::unique_lock<std::mutex> &lock) {
+  if (stopping_.load()) {
+    return {ModuleOpError::kFailedPrecondition, kManagerStopping};
+  }
+  if (moduleStopInProgress_) {
+    return {ModuleOpError::kFailedPrecondition, kModuleStopping};
+  }
   auto infoIt = moduleInfoByName_.find(moduleName);
   if (infoIt == moduleInfoByName_.end()) {
     return {ModuleOpError::kNotFound, "未找到模块: " + moduleName};
@@ -1224,7 +1269,7 @@ ModuleOpResult ModuleManager::stopModuleByName(const std::string &moduleName) {
       LOG_INFO("模块未运行，跳过停止: {}", name);
       continue;
     }
-    if (!stopRunningModuleByName(name)) {
+    if (!stopRunningModuleByName(name, lock)) {
       LOG_ERROR("停止模块失败: {}", name);
       return {ModuleOpError::kInternal, "停止模块失败: " + name};
     }
@@ -1376,18 +1421,25 @@ bool ModuleManager::isModuleRunning(const std::string &moduleName) const {
     return lib->MetaData().name == moduleName;
   });
 }
-bool ModuleManager::stopRunningModuleByName(const std::string &moduleName) {
+bool ModuleManager::stopRunningModuleByName(const std::string &moduleName, std::unique_lock<std::mutex> &lock) {
   auto libInfoIt = std::find_if(libInfoVec_.begin(), libInfoVec_.end(), [&](const std::shared_ptr<LibInfo> &elem) {
     return elem->MetaData().name == moduleName;
   });
   if (libInfoIt == libInfoVec_.end()) {
     return false;
   }
-  libInfoIt->get()->cleanUp();
+  auto lib = std::move(*libInfoIt);
   libInfoVec_.erase(libInfoIt);
+  // 模块退出期间仍可查询运行状态，但新的启停操作须等待本次清理结束后重试。
+  moduleStopInProgress_ = true;
+  lock.unlock();
+  lib->cleanUp();
+  lock.lock();
+  moduleStopInProgress_ = false;
   return true;
 }
 ModuleManagerProto::ModuleRunningInfos ModuleManager::getModuleRunningInfos() {
+  std::lock_guard lock(lifecycleMutex_);
   ModuleManagerProto::ModuleRunningInfos result;
   for (const auto &lib : libInfoVec_) {
     auto moduleRunningInfo = result.add_module_running_info();
@@ -1419,19 +1471,17 @@ void ModuleManager::saveModuleStartConfig(ModuleManagerProto::ModuleInfos module
     LOG_ERROR("ModuleManager 启动模块列表配置保存失败: {}", status.error_message());
     return;
   }
-  moduleConfig_ = moduleInfos;
 }
 void ModuleManager::initModuleInfos() {
-  ModuleInfosBuildGuard buildGuard(moduleInfosBuilding_, "initModuleInfos");
   selfCheckAutoStartConfig("扫描模块前", metaData_.name, true);
   moduleInfos_.Clear();
   moduleInfoByName_.clear();
   reverseDependencies_.clear();
-  moduleInfosReady_ = true;
   const std::filesystem::path libDir("./module");
   LOG_INFO("模块目录: {}", libDir.string());
   if (!std::filesystem::exists(libDir) || !std::filesystem::is_directory(libDir)) {
     LOG_WARNING("模块目录不存在或不可访问: {}", libDir.string());
+    moduleInfosReady_ = true;
     return;
   }
 
@@ -1491,6 +1541,7 @@ void ModuleManager::initModuleInfos() {
       reverseDependencies_[dependency.module_name()].push_back(info.module_name());
     }
   }
+  moduleInfosReady_ = true;
   LOG_INFO("模块清单扫描完成: 总数 {}, 可用 {}, 无效 {}", total, available, invalid);
 }
 ModuleManagerProto::ModuleVersion ModuleManager::parseVersion(std::string libName) {

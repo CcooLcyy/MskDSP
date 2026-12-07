@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <boost/json.hpp>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -249,6 +250,11 @@ void ModuleInterface::grpcServerBuilder(const std::vector<std::shared_ptr<grpc::
 void ModuleInterface::grpcServerBuilder(
     const std::vector<std::shared_ptr<grpc::Service>>& services,
     int maxReceiveMessageBytes) {
+  std::lock_guard lock(serverMutex_);
+  if (serversStopped_) {
+    LOG_INFO("模块正在停止，跳过构建 gRPC 服务: {}", metaData_.name);
+    return;
+  }
   selfCheckGrpcConfig("gRPC 构建前", metaData_.name, true);
   if (services.empty()) {
     LOG_ERROR("gRPC 服务启动失败，未提供任何服务对象");
@@ -308,12 +314,19 @@ void ModuleInterface::grpcServerBuilder(
   });
 }
 void ModuleInterface::shutdownServers() {
+  std::lock_guard lock(serverMutex_);
+  if (serversStopped_) {
+    return;
+  }
+  serversStopped_ = true;
   if (server_) {
-    server_->Shutdown();
+    LOG_INFO("关闭模块 gRPC 服务: {}", metaData_.name);
+    server_->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(1));
   }
   if (serverThread_.joinable()) {
     serverThread_.join();
   }
+  server_.reset();
   // 当模块卸载后需要将占用的端口释放
   releasePort(metaData_.outerGRPCServer);
 }

@@ -60,6 +60,9 @@ class FakeBackend:
             raise RuntimeError("模拟本地健康失败")
         return self.image
 
+    def stop_container(self, log):
+        log("模拟候选容器已退出")
+
     def restore(self, snapshot, log):
         self.restore_log = log
         self.restored = True
@@ -154,8 +157,21 @@ class UpdateTaskTest(unittest.TestCase):
     def test_health_failure_restores(self):
         self.submit()
         self.backend.fail_health = True
-        result = self.manager.run(self.op)
+        candidate_config = self.host / "conf" / "candidate"
+
+        def install_candidate(package, log):
+            candidate_config.write_text("新配置", encoding="utf-8")
+
+        def confirm_stop(log):
+            self.assertEqual(candidate_config.read_text(encoding="utf-8"), "新配置")
+            log("模拟候选容器已退出")
+
+        with patch.object(self.backend, "install", side_effect=install_candidate), \
+                patch.object(self.backend, "stop_container", side_effect=confirm_stop) as stop:
+            result = self.manager.run(self.op)
+        stop.assert_called_once()
         self.assertEqual(result["phase"], "rolled_back")
+        self.assertFalse(candidate_config.exists())
         self.assertTrue(self.backend.restored)
         self.assertEqual(result["actual_image_id"], "sha256:" + "a" * 64)
         self.assertFalse((self.root / "tasks" / self.op / "backup").exists())
@@ -163,6 +179,40 @@ class UpdateTaskTest(unittest.TestCase):
         log = self.host / "log" / "update" / self.op / "task.log"
         self.assertEqual(self.backend.restore_log, log)
         self.assertIn("已自动恢复原镜像", log.read_text(encoding="utf-8"))
+
+    # 不能确认候选容器退出时保留现场文件和恢复材料。
+    def test_rollback_does_not_write_if_container_stop_unconfirmed(self):
+        self.submit()
+        self.backend.fail_health = True
+        candidate_config = self.host / "conf" / "original"
+
+        def install_candidate(package, log):
+            candidate_config.write_text("新配置", encoding="utf-8")
+
+        with patch.object(self.backend, "install", side_effect=install_candidate), \
+                patch.object(self.backend, "stop_container", side_effect=RuntimeError("无法确认容器退出")):
+            result = self.manager.run(self.op)
+        self.assertEqual(result["phase"], "rollback_failed")
+        self.assertFalse(self.backend.restored)
+        self.assertEqual(candidate_config.read_text(encoding="utf-8"), "新配置")
+        self.assertEqual((self.manager.root / self.op / "backup" / "conf" / "original").read_text(), "conf")
+
+    # 仅带能力标记的新包可以用专用退出码保留仍在运行的旧容器。
+    def test_preparation_failure_preserves_running_container_only_for_supported_package(self):
+        for supports_code in (False, True):
+            with self.subTest(supports_code=supports_code):
+                operation = str(uuid.uuid4())
+                self.submit(operation)
+                snapshot = self.backend.preflight(self.package, self.expected)
+                snapshot["update_preparation_failure_exit"] = supports_code
+                with patch.object(self.backend, "preflight", return_value=snapshot), \
+                        patch.object(self.backend, "install", side_effect=task.InstallationPreparationFailure("暂存失败")), \
+                        patch.object(self.backend, "stop_container", wraps=self.backend.stop_container) as stop:
+                    result = self.manager.run(operation)
+                self.assertEqual(result["phase"], "failed" if supports_code else "rolled_back")
+                self.assertEqual(stop.call_count, 0 if supports_code else 1)
+                self.assertFalse((self.manager.root / operation / "backup").exists())
+                self.assertIn("mskdsp-rollback:" + operation, self.backend.previous_deleted)
 
     # 受理后阶段日志写入失败仍要完成健康检查失败后的回退。
     def test_log_write_failure_does_not_prevent_rollback(self):
@@ -322,6 +372,36 @@ class UpdateTaskTest(unittest.TestCase):
 
 
 class BackendContractTest(unittest.TestCase):
+    # 已退出的旧容器可在 SIGKILL 后普通删除；运行、未知和查询失败均终止回退。
+    def test_stop_container_requires_confirmed_exit(self):
+        container_id = "a" * 64
+        for found, state, removed in (
+            ("", None, False),
+            (container_id, {"Status": "exited", "Running": False, "Pid": 0, "ExitCode": 137}, True),
+            (container_id, {"Status": "running", "Running": True, "Pid": 123, "ExitCode": 0}, False),
+            (container_id, {"Status": "unknown", "Running": False, "Pid": 0, "ExitCode": 0}, False),
+            (container_id, RuntimeError("查询失败"), False),
+        ):
+            with self.subTest(found=bool(found), state=state):
+                backend = task.Backend()
+                log = MagicMock()
+                results = [found, "", state if isinstance(state, Exception) else json.dumps(state), ""]
+                with patch.object(backend, "command", side_effect=results) as command:
+                    if found and not removed:
+                        with self.assertRaises(RuntimeError):
+                            backend.stop_container(log)
+                    else:
+                        backend.stop_container(log)
+                calls = [call.args for call in command.call_args_list]
+                if found:
+                    self.assertEqual(calls[1], ("docker", "stop", "--time", "25", container_id))
+                    self.assertEqual(calls[2][:2], ("docker", "inspect"))
+                else:
+                    self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[3:], [("docker", "rm", container_id)] if removed else [])
+                if removed:
+                    self.assertIn("137", str(log.call_args_list))
+
     # 唯一允许的新默认 DNS 是共享 host resolved，且必须配合系统总线挂载。
     def test_host_resolved_dns_requires_system_bus(self):
         backend = task.Backend()
@@ -507,6 +587,9 @@ class BackendContractTest(unittest.TestCase):
             log.write_bytes(b"accepted\n")
             backend.install(Path("package"), log)
             self.assertEqual(log.read_bytes(), b"accepted\ninstaller output\n")
+            process.wait.return_value = task.PREPARATION_FAILURE_EXIT
+            with self.assertRaises(task.InstallationPreparationFailure):
+                backend.install(Path("package"), log)
         self.assertEqual(popen.call_args.args[0], ["/bin/bash", "package", "start"])
         self.assertEqual(popen.call_args.kwargs["env"]["MSKDSP_MANAGED_UPDATE"], "1")
         data = self.default_snapshot()
@@ -546,6 +629,10 @@ class BackendContractTest(unittest.TestCase):
             with patch.object(backend, "command", side_effect=command), patch.object(backend, "inspect", return_value=snapshot), patch.object(backend, "module_sockets", return_value=["DataCenter"]), patch.object(backend, "health", return_value="old"), patch.object(task.shutil, "which", return_value="fake"), patch.object(task.platform, "machine", return_value="x86_64"):
                 result = backend.preflight(package, expected)
                 self.assertEqual(result["update_candidate_tag"], "mskdsp:new")
+                self.assertFalse(result["update_preparation_failure_exit"])
+                package.write_bytes(package.read_bytes().replace(b"__ARCHIVE_BELOW__\n",
+                    task.PREPARATION_FAILURE_MARKER + b"\n__ARCHIVE_BELOW__\n", 1))
+                self.assertTrue(backend.preflight(package, expected)["update_preparation_failure_exit"])
                 with self.assertRaisesRegex(ValueError, "镜像身份"):
                     backend.preflight(package, "sha256:" + "f" * 64)
                 with patch.object(task.platform, "machine", return_value="aarch64"):

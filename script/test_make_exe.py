@@ -106,19 +106,39 @@ elif args[:1] == ["load"]:
     if not state.get("keep_old_on_load"):
         state["installed_archive"] = state["payload_archive"]
 elif args[:1] == ["cp"]:
+    if state.get("stage_fail"):
+        sys.exit(24)
     target = Path(args[-1])
     if target.is_dir() or args[-1].endswith("/"):
         target.mkdir(parents=True, exist_ok=True)
         (target / "default.json").write_text("{}", encoding="utf-8")
+        if target.name == "conf":
+            (target / "module_manager.jsonc").write_text("{}", encoding="utf-8")
     else:
         target.write_text("{}", encoding="utf-8")
 elif args[:1] == ["run"]:
     if state.get("run_fail"):
         sys.exit(23)
-    state["running"] = not state.get("run_stopped")
+    state["container_status"] = "exited" if state.get("run_stopped") else "running"
     print("mock-container")
+elif args[:2] == ["container", "ls"]:
+    if state.get("container_status"):
+        print("a" * 64)
+elif args[:1] == ["stop"]:
+    if state.get("stop_result") != "running":
+        state["container_status"] = "exited"
 elif args[:1] == ["inspect"]:
-    print("true" if state.get("running") else "false")
+    running = state.get("container_status") == "running"
+    if args[-1] == "a" * 64:
+        if state.get("stop_result") == "unknown":
+            sys.exit(25)
+        exit_code = 137 if state.get("stop_result") == "killed" else 0
+        print(state["container_status"], str(running).lower(), 123 if running else 0, exit_code)
+    else:
+        print(str(running).lower())
+elif args == ["rm", "a" * 64]:
+    assert state["container_status"] == "exited", "只能移除已退出的容器"
+    state["container_status"] = ""
 elif args[:1] == ["create"]:
     print("mock-init")
 state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -178,6 +198,9 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
                       managed_update: bool = False,
                       system_bus_socket: bool | None = None,
                       resolved_stub: bool | None = None,
+                      container_status: str = "",
+                      stop_result: str = "",
+                      command: str = "start",
                       **options: bool) -> subprocess.CompletedProcess[str]:
         archive_options = {key: options.pop(key) for key in list(options)
                            if key in {"corrupt_config", "corrupt_manifest", "wrong_link", "multiple",
@@ -192,7 +215,7 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
         image_archive(self.installed, content=existing_content)
         state = {"current_id": current_id, "loaded_id": loaded_id or identity["config_id"],
                  "installed_archive": str(self.installed), "payload_archive": str(self.payload),
-                 "calls": [], **options}
+                 "container_status": container_status, "stop_result": stop_result, "calls": [], **options}
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
         env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                "MOCK_DOCKER_STATE": str(self.state_path), "PYTHONIOENCODING": "utf-8"}
@@ -257,7 +280,7 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
                 preserved = self.root / "runtime" / directory
                 preserved.mkdir(parents=True, exist_ok=True)
                 (preserved / "preserve.txt").write_text("现场内容", encoding="utf-8")
-        return subprocess.run([self.bash, bash_path(package), "start"], env=env,
+        return subprocess.run([self.bash, bash_path(package), command], env=env,
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
 
     def calls(self, command: str) -> list[list[str]]:
@@ -266,20 +289,71 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
 
     # 宿主机准备失败必须发生在替换旧业务容器与现场模块之前。
     def test_host_prepare_failure_preserves_old_container(self):
-        result = self.run_installer(host_prepare_fail=True)
+        result = self.run_installer(host_prepare_fail=True, container_status="running")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls('host-network-prepare'), [['host-network-prepare']])
+        self.assertEqual(self.calls('stop'), [])
         self.assertEqual(self.calls('rm'), [])
         self.assertEqual(self.calls('run'), [])
 
     # 完整镜像身份校验后先准备宿主机，再进入任何现场目录或容器替换。
     def test_host_prepare_runs_after_identity_before_container_replacement(self):
-        result = self.run_installer()
+        result = self.run_installer(container_status="running")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         state = json.loads(self.state_path.read_text())['calls']
         prepared = state.index(['host-network-prepare'])
         self.assertLess(next(i for i, call in enumerate(state) if call[0] == 'load'), prepared)
-        self.assertLess(prepared, state.index(['rm', '-f', 'mskdsp']))
+        stopped = state.index(['stop', '--time', '25', 'a' * 64])
+        removed = state.index(['rm', 'a' * 64])
+        for index, call in enumerate(state):
+            if call[0] == "cp":
+                self.assertLess(prepared, index)
+                self.assertLess(index, stopped)
+        self.assertLess(stopped, removed)
+        self.assertEqual(state[stopped + 1][0], "inspect")
+
+    # 停止无法确认时不移除业务容器、不修改现场文件，也不创建新容器。
+    def test_unconfirmed_stop_preserves_existing_installation(self):
+        for directory in ("conf", "module"):
+            preserved = self.root / "runtime" / directory
+            preserved.mkdir(parents=True)
+            (preserved / "preserve.txt").write_text(directory, encoding="utf-8")
+        for outcome in ("running", "unknown"):
+            with self.subTest(outcome=outcome):
+                result = self.run_installer(container_status="running", stop_result=outcome)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.calls("stop"), [["stop", "--time", "25", "a" * 64]])
+                self.assertNotIn(["rm", "a" * 64], self.calls("rm"))
+                self.assertEqual(self.calls("run"), [])
+                for directory in ("conf", "module"):
+                    preserved = self.root / "runtime" / directory
+                    self.assertEqual(sorted(path.name for path in preserved.iterdir()), ["preserve.txt"])
+                    self.assertEqual((preserved / "preserve.txt").read_text(encoding="utf-8"), directory)
+
+    # 候选文件提取失败必须发生在停止旧容器前。
+    def test_staging_failure_preserves_old_container(self):
+        result = self.run_installer(container_status="running", stage_fail=True, managed_update=True)
+        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertEqual(self.calls("stop"), [])
+        self.assertEqual(self.calls("run"), [])
+
+    # 已发起停止后，后续容器启动失败必须按常规失败处理。
+    def test_managed_failure_after_stop_is_not_preparation_failure(self):
+        result = self.run_installer(container_status="running", run_fail=True, managed_update=True)
+        self.assertNotEqual(result.returncode, 78)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls("stop"), [["stop", "--time", "25", "a" * 64]])
+
+    # 手工停止确认 137 后记录强制终止并正常移除，已经没有容器时重复停止成功。
+    def test_manual_stop_handles_forced_exit_and_absent_container(self):
+        result = self.run_installer(command="stop", container_status="running", stop_result="killed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("137", result.stderr)
+        self.assertEqual(self.calls("rm"), [["rm", "a" * 64]])
+        result = self.run_installer(command="stop")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls("stop"), [])
+        self.assertEqual(self.calls("rm"), [])
 
     # 匹配平台与常见别名均允许安装，避免安装行为依赖当前测试机平台。
     def test_matching_host_and_payload_platforms_are_allowed(self) -> None:
@@ -412,6 +486,7 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
             with self.subTest(current_id=current_id):
                 result = self.run_installer(
                     current_id=current_id,
+                    container_status="running" if current_id else "",
                     existing_content=b'{"architecture":"amd64","os":"linux","old":true}')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 run = self.calls("run")[0]
@@ -420,9 +495,10 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
                 self.assertIn("--privileged", run)
                 self.assertEqual(len(self.calls("load")), 1)
                 state = json.loads(self.state_path.read_text(encoding="utf-8"))
-                self.assertIn(["rm", "-f", "mskdsp"], state["calls"])
-                self.assertLess(state["calls"].index(["rm", "-f", "mskdsp"]),
-                                state["calls"].index(run))
+                if current_id:
+                    self.assertLess(state["calls"].index(["rm", "a" * 64]), state["calls"].index(run))
+                else:
+                    self.assertEqual(self.calls("stop"), [])
 
     # 只在系统总线套接字存在时只读挂载，缺失时保持旧设备的安装能力。
     def test_install_optional_system_bus_socket(self) -> None:

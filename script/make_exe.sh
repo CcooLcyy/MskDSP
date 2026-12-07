@@ -134,11 +134,15 @@ IMAGE_MANIFEST_ID=""
 LOCAL_IMAGE_ID=""
 PAYLOAD_TAR=""
 PAYLOAD_TMP_DIR=""
+INSTALL_STAGING_DIR=""
+INSTALL_SWITCH_STARTED=0
 NEED_UPDATE=0
 CLEANUP_REPO=0
 IMAGE_REPO=""
 # 宿主机独立更新器识别此标记；仅受管理模式保留回退镜像。
 MSKDSP_MANAGED_UPDATE_V1=1
+# 受管理任务用此专用退出码识别尚未发起停止的失败。
+MSKDSP_PREPARE_FAILURE_EXIT_V1=78
 
 usage() {
   cat <<USAGE
@@ -451,95 +455,89 @@ cleanup_repo_tags() {
   done < <(docker images --format '{{.Repository}}:{{.Tag}}' "${IMAGE_REPO}" 2>/dev/null | sort -u)
 }
 
-ensure_module_dir() {
+stage_module_dir() {
   local module_dir="${HOST_DIR}/module"
-  local need_copy_module=0
-
-  if [[ "${NEED_UPDATE}" -eq 1 ]]; then
-    if [[ -d "${module_dir}" ]]; then
-      find "${module_dir}" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-    fi
-    need_copy_module=1
-  else
-    if [[ -z "$(ls -A "${module_dir}" 2>/dev/null || true)" ]]; then
-      need_copy_module=1
-    fi
-  fi
-
-  if [[ "${need_copy_module}" -eq 0 ]]; then
+  if [[ "${NEED_UPDATE}" -eq 0 && -n "$(ls -A "${module_dir}" 2>/dev/null || true)" ]]; then
     return 0
   fi
 
-  mkdir -p "${module_dir}"
-  if [[ "${NEED_UPDATE}" -eq 1 ]]; then
-    echo "镜像已更新，重新同步模块目录到宿主机: ${module_dir}"
-  else
-    echo "模块目录为空，初始化模块到宿主机: ${module_dir}"
-  fi
+  local staged_module="${INSTALL_STAGING_DIR}/module"
   local init_name="mskdsp-init-$$"
+  mkdir "${staged_module}"
   docker create --name "${init_name}" "${LOCAL_IMAGE_ID}" >/dev/null
-  if ! docker cp "${init_name}:${CONTAINER_DIR}/module/." "${module_dir}/"; then
+  if ! docker cp "${init_name}:${CONTAINER_DIR}/module/." "${staged_module}/"; then
     docker rm -f "${init_name}" >/dev/null 2>&1 || true
-    die "模块目录初始化失败: ${module_dir}"
+    die "从镜像暂存模块失败，未替换既有业务容器"
   fi
   docker rm "${init_name}" >/dev/null
 }
 
-ensure_default_conf() {
-  local conf_dir="${HOST_DIR}/conf"
-  local conf_is_empty=0
+stage_default_conf() {
+  local staged_conf="${INSTALL_STAGING_DIR}/conf"
+  local staged_config="${staged_conf}/module_manager.jsonc"
   local init_name="mskdsp-conf-init-$$"
-  local staging_dir=""
-  local staged_config=""
-
-  if [[ ! -d "${conf_dir}" || -z "$(ls -A "${conf_dir}" 2>/dev/null || true)" ]]; then
-    conf_is_empty=1
-  fi
-  mkdir -p "${conf_dir}"
-
+  mkdir "${staged_conf}"
   if ! docker create --name "${init_name}" "${LOCAL_IMAGE_ID}" >/dev/null; then
     die "创建配置同步临时容器失败: ${init_name}"
   fi
-
-  if [[ "${conf_is_empty}" -eq 1 ]]; then
-    echo "配置目录为空，初始化默认配置到宿主机: ${conf_dir}"
-    if ! docker cp "${init_name}:${CONTAINER_DIR}/conf/." "${conf_dir}/"; then
-      docker rm -f "${init_name}" >/dev/null 2>&1 || true
-      die "初始化配置目录失败: ${conf_dir}"
-    fi
-  else
-    echo "配置目录已有现场配置，将仅同步模块启动策略并保留其他配置: ${conf_dir}"
-  fi
-
-  if ! staging_dir="$(mktemp -d "${conf_dir}/.module-manager-sync.XXXXXX")"; then
+  if ! docker cp "${init_name}:${CONTAINER_DIR}/conf/." "${staged_conf}/"; then
     docker rm -f "${init_name}" >/dev/null 2>&1 || true
-    die "创建模块启动策略临时目录失败，原配置保持不变: ${conf_dir}"
+    die "从镜像暂存默认配置失败，未替换既有业务容器"
   fi
-  staged_config="${staging_dir}/module_manager.jsonc"
-
-  if ! docker cp "${init_name}:${CONTAINER_DIR}/conf/module_manager.jsonc" "${staged_config}"; then
-    rm -f "${staged_config}" 2>/dev/null || true
-    rmdir "${staging_dir}" 2>/dev/null || true
-    docker rm -f "${init_name}" >/dev/null 2>&1 || true
-    die "从镜像同步模块启动策略失败，原配置保持不变: ${conf_dir}/module_manager.jsonc"
-  fi
-  if [[ ! -s "${staged_config}" ]]; then
-    rm -f "${staged_config}" 2>/dev/null || true
-    rmdir "${staging_dir}" 2>/dev/null || true
-    docker rm -f "${init_name}" >/dev/null 2>&1 || true
-    die "镜像中的模块启动策略为空，原配置保持不变: ${CONTAINER_DIR}/conf/module_manager.jsonc"
-  fi
-  if ! mv -f "${staged_config}" "${conf_dir}/module_manager.jsonc"; then
-    rm -f "${staged_config}" 2>/dev/null || true
-    rmdir "${staging_dir}" 2>/dev/null || true
-    docker rm -f "${init_name}" >/dev/null 2>&1 || true
-    die "替换模块启动策略失败，原配置保持不变: ${conf_dir}/module_manager.jsonc"
-  fi
-  rmdir "${staging_dir}" 2>/dev/null || true
   if ! docker rm "${init_name}" >/dev/null 2>&1; then
     echo "警告: 清理配置同步临时容器失败，可稍后手动删除: ${init_name}" >&2
   fi
-  echo "已从镜像同步模块启动策略: ${conf_dir}/module_manager.jsonc"
+  if [[ -L "${staged_config}" || ! -f "${staged_config}" || ! -s "${staged_config}" ]]; then
+    die "镜像中的模块启动策略无效，未替换既有业务容器: ${CONTAINER_DIR}/conf/module_manager.jsonc"
+  fi
+}
+
+apply_runtime_files() {
+  local module_dir="${HOST_DIR}/module"
+  local conf_dir="${HOST_DIR}/conf"
+  if [[ -d "${INSTALL_STAGING_DIR}/module" ]]; then
+    mkdir -p "${module_dir}"
+    find "${module_dir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    cp -a "${INSTALL_STAGING_DIR}/module/." "${module_dir}/"
+    echo "已从镜像同步模块目录: ${module_dir}"
+  fi
+
+  mkdir -p "${conf_dir}"
+  local conf_entries
+  conf_entries="$(ls -A "${conf_dir}")"
+  if [[ -z "${conf_entries}" ]]; then
+    cp -a "${INSTALL_STAGING_DIR}/conf/." "${conf_dir}/"
+    echo "已从镜像初始化默认配置: ${conf_dir}"
+    return 0
+  fi
+
+  local staging_dir staged_config
+  staging_dir="$(mktemp -d "${conf_dir}/.module-manager-sync.XXXXXX")"
+  staged_config="${staging_dir}/module_manager.jsonc"
+  if ! cp -a "${INSTALL_STAGING_DIR}/conf/module_manager.jsonc" "${staged_config}" \
+    || ! mv -fT "${staged_config}" "${conf_dir}/module_manager.jsonc"; then
+    rm -f "${staged_config}" 2>/dev/null || true
+    rmdir "${staging_dir}" 2>/dev/null || true
+    die "替换模块启动策略失败: ${conf_dir}/module_manager.jsonc"
+  fi
+  rmdir "${staging_dir}" 2>/dev/null || true
+  echo "已从镜像同步模块启动策略并保留其他现场配置: ${conf_dir}/module_manager.jsonc"
+}
+
+cleanup_install() {
+  local code="$1"
+  cleanup_payload
+  if [[ -n "${INSTALL_STAGING_DIR}" ]]; then
+    rm -rf -- "${INSTALL_STAGING_DIR}" || echo "警告: 清理安装暂存目录失败: ${INSTALL_STAGING_DIR}" >&2
+  fi
+  if [[ "${MSKDSP_MANAGED_UPDATE:-0}" == "1" && "${code}" -ne 0 ]]; then
+    if [[ "${INSTALL_SWITCH_STARTED}" -eq 0 ]]; then
+      exit "${MSKDSP_PREPARE_FAILURE_EXIT_V1}"
+    fi
+    if [[ "${code}" -eq "${MSKDSP_PREPARE_FAILURE_EXIT_V1}" ]]; then
+      exit 1
+    fi
+  fi
 }
 
 ensure_log_dir() {
@@ -560,18 +558,22 @@ prepare_host_network() {
 }
 
 start_container() {
+  trap 'cleanup_install "$?"' EXIT
   require_cmd docker
   require_cmd python3
-  trap cleanup_payload EXIT
 
   load_image_if_needed
   prepare_host_network
   cleanup_repo_tags
-  ensure_module_dir
-  ensure_default_conf
+  mkdir -p "${HOST_DIR}"
+  INSTALL_STAGING_DIR="$(mktemp -d "${HOST_DIR}/.install-stage.XXXXXX")"
+  stage_module_dir
+  stage_default_conf
   ensure_log_dir
 
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  INSTALL_SWITCH_STARTED=1
+  stop_container
+  apply_runtime_files
   if [[ "${1:-}" == "--" ]]; then
     shift
   fi
@@ -613,7 +615,28 @@ start_container() {
 
 stop_container() {
   require_cmd docker
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  local container_id state
+  container_id="$(docker container ls --all --no-trunc --filter "name=^/${CONTAINER_NAME}$" --format '{{.ID}}')" \
+    || die "无法查询业务容器，状态未知: ${CONTAINER_NAME}"
+  if [[ -z "${container_id}" ]]; then
+    return 0
+  fi
+  [[ "${container_id}" =~ ^[0-9a-f]{64}$ ]] || die "无法确认业务容器身份: ${CONTAINER_NAME}"
+
+  echo "正在停止业务容器，等待应用退出最多 25 秒: ${CONTAINER_NAME}"
+  if ! docker stop --time 25 "${container_id}" >/dev/null; then
+    echo "警告: Docker 停止命令失败，继续确认业务容器状态: ${CONTAINER_NAME}" >&2
+  fi
+  state="$(docker inspect --format '{{.State.Status}} {{.State.Running}} {{.State.Pid}} {{.State.ExitCode}}' "${container_id}")" \
+    || die "无法确认业务容器已退出: ${CONTAINER_NAME}"
+  if [[ ! "${state}" =~ ^(exited|created)\ false\ 0\ [0-9]+$ ]]; then
+    die "业务容器仍在运行或状态未知: ${CONTAINER_NAME} (${state})"
+  fi
+  if [[ "${state}" == "exited false 0 137" ]]; then
+    echo "警告: 业务容器以 137 退出，可能因停止超时而收到 SIGKILL: ${CONTAINER_NAME}" >&2
+  fi
+  docker rm "${container_id}" >/dev/null || die "业务容器已退出，但移除失败: ${CONTAINER_NAME}"
+  echo "业务容器已停止并移除: ${CONTAINER_NAME}"
 }
 
 main() {

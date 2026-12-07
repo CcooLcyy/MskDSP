@@ -59,6 +59,8 @@ protected:
   std::stop_token stopToken_;
 
 private:
+  std::mutex serverMutex_;
+  bool serversStopped_{false};
   // 对外服务端口从17001开始
   int port_{17001};
   static std::set<std::string> allocatedPorts_;

@@ -1,6 +1,7 @@
 #include <boost/dll.hpp>
 #include <condition_variable>
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <stop_token>
@@ -37,10 +38,9 @@ public:
   void start(std::stop_token stopToken) override {
     std::mutex mu;
     std::condition_variable_any cv;
-    std::stop_callback cb(stopToken, [&cv]() { cv.notify_all(); });
-
     std::unique_lock lock(mu);
-    cv.wait(lock, [&stopToken]() { return stopToken.stop_requested(); });
+    cv.wait(lock, stopToken, [] { return false; });
+    std::ofstream(std::string("./log/module-manager-test-") + kTestModuleName + ".stopped") << "线程已退出\n";
   }
 };
 

@@ -136,6 +136,29 @@ TEST(ModuleInterfaceTest, GrpcServerBuilderServesListLinksAndShutdownServersClea
   module.Shutdown();
 }
 
+// 验证：停止先于 gRPC 构建时，模块线程不能重新开始监听。
+TEST(ModuleInterfaceTest, ShutdownBeforeBuildPreventsLateListening) {
+  ResetTestEnv();
+  TestModule module;
+  const LibInfo libInfo{
+      .VERSION_MAJOR = "0",
+      .VERSION_MINOR = "0",
+      .VERSION_PATCH = "1",
+      .VERSION = "0.0.1",
+      .LIB_NAME = "ModuleInterfaceTestEarlyStop",
+  };
+  module.InitForTest(libInfo);
+  module.Shutdown();
+
+  auto service = std::make_shared<ModbusRTUListLinksService>();
+  module.BuildServers(service);
+  auto channel = grpc::CreateChannel(module.metaData().innerGRPCServer,
+                                     grpc::InsecureChannelCredentials());
+  EXPECT_FALSE(channel->WaitForConnected(
+      std::chrono::system_clock::now() + std::chrono::milliseconds(300)));
+  module.Shutdown();
+}
+
 // 验证：模块可按需提高gRPC接收上限，使超过默认4MiB的SCL内容能够通过真实RPC到达服务端。
 TEST(ModuleInterfaceTest, GrpcServerBuilderSupportsConfiguredReceiveLimit) {
   ResetTestEnv();

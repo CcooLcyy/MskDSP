@@ -1,19 +1,34 @@
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
 #include <grpcpp/server_context.h>
 #include <gtest/gtest.h>
+#include <spawn.h>
+#include <sys/wait.h>
 
+#include <boost/log/expressions.hpp>
+#include <boost/log/utility/setup/console.hpp>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <stop_token>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include "ModuleManager.h"
 #include "ModuleManagerGrpcService.h"
 #include "mskdsp/ConfigDatabase.h"
 
+extern char **environ;
+
 namespace {
 namespace fs = std::filesystem;
+using namespace std::chrono_literals;
 
 constexpr const char *kDummyModuleName = "Dummy";
 constexpr const char *kAvcModuleName = "AVC";
@@ -154,6 +169,97 @@ int CountRunningModuleByName(const ModuleManagerProto::ModuleRunningInfos &infos
   return count;
 }
 
+class ModuleManagerStartup {
+public:
+  explicit ModuleManagerStartup(ModuleManager::ModuleManager &mgr)
+      : worker_([&mgr](std::stop_token stop) { mgr.start(stop); }) {}
+
+  ~ModuleManagerStartup() {
+    Stop();
+    boost::log::core::get()->remove_sink(sink_);
+  }
+
+  bool WaitForAutoStart() {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    do {
+      {
+        auto backend = sink_->locked_backend();
+        if (logs_.view().find("自动启动流程完成") != std::string_view::npos) {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(20ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+  }
+
+  void Stop() {
+    if (worker_.joinable()) {
+      worker_.request_stop();
+      worker_.join();
+    }
+  }
+
+private:
+  std::ostringstream logs_;
+  decltype(boost::log::add_console_log(logs_)) sink_ = boost::log::add_console_log(
+      logs_, boost::log::keywords::format = (boost::log::expressions::stream << boost::log::expressions::smessage));
+  std::jthread worker_;
+};
+
+fs::path DummyStoppedPath() {
+  return LogDir() / "module-manager-test-Dummy.stopped";
+}
+
+class MskDSPChild {
+public:
+  ~MskDSPChild() {
+    if (pid_ > 0) {
+      ::kill(pid_, SIGKILL);
+      while (::waitpid(pid_, nullptr, 0) == -1 && errno == EINTR) {
+      }
+    }
+  }
+
+  int Start() {
+    char executable[] = MSKDSP_TEST_EXECUTABLE;
+    char *const arguments[] = {executable, nullptr};
+    pid_t child = -1;
+    const int result = ::posix_spawn(&child, executable, nullptr, nullptr, arguments, environ);
+    if (result == 0) {
+      pid_ = child;
+    }
+    return result;
+  }
+
+  int Signal(int signal) const {
+    return ::kill(pid_, signal);
+  }
+
+  std::optional<int> Wait() {
+    const auto deadline = std::chrono::steady_clock::now() + 25s;
+    do {
+      int status = 0;
+      const auto waited = ::waitpid(pid_, &status, WNOHANG);
+      if (waited == pid_) {
+        pid_ = -1;
+        return status;
+      }
+      if (waited < 0 && errno != EINTR) {
+        if (errno == ECHILD) {
+          pid_ = -1;
+        }
+        return std::nullopt;
+      }
+      std::this_thread::sleep_for(20ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return std::nullopt;
+  }
+
+private:
+  pid_t pid_{-1};
+};
+
 class ModuleManagerTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -250,17 +356,69 @@ TEST_F(ModuleManagerTest, AutoStartModulesFromJsonConfig) {
 )jsonc");
 
   ModuleManager::ModuleManager mgr;
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
 
   auto running = mgr.getModuleRunningInfos();
   ASSERT_EQ(running.module_running_info_size(), 1);
   EXPECT_EQ(running.module_running_info(0).module_name(), kDummyModuleName);
 
-  const auto dummyInfo = FindModuleInfoByName(mgr.getModuleInfos(), kDummyModuleName);
-  mgr.unloadModule(dummyInfo);
+  startup.Stop();
   EXPECT_EQ(mgr.getModuleRunningInfos().module_running_info_size(), 0);
+  EXPECT_TRUE(fs::exists(DummyStoppedPath()));
+}
+
+// 验证：管理器收到已经生效的停机请求时不会加载模块，启动 RPC 返回前置条件失败。
+TEST_F(ModuleManagerTest, ModuleStartRpcIsRejectedAfterStopRequested) {
+  WriteAutoStartConfig(R"({"auto_start_modules":["Dummy"]})");
+  ModuleManager::ModuleManager mgr;
+  std::stop_source stopSource;
+  stopSource.request_stop();
+  mgr.start(stopSource.get_token());
+
+  ModuleManager::ModuleManagerServiceImpl service;
+  service.getModuleManager(&mgr);
+  grpc::ServerContext context;
+  ModuleManagerProto::ModuleInfo dummyInfo;
+  dummyInfo.set_module_name(kDummyModuleName);
+  ModuleManagerProto::Empty out;
+  EXPECT_EQ(service.StartModule(&context, &dummyInfo, &out).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  EXPECT_EQ(mgr.getModuleRunningInfos().module_running_info_size(), 0);
+  EXPECT_FALSE(fs::exists(DummyStoppedPath()));
+}
+
+// 验证：真实主进程处理 Docker 使用的 SIGTERM 和交互式 SIGINT，等待假模块线程收尾后正常退出。
+TEST_F(ModuleManagerTest, ProcessSignalsWaitForModuleThreadCleanup) {
+  WriteAutoStartConfig(R"({"auto_start_modules":["Dummy"]})");
+  const auto address = "unix:" + (fs::absolute(SocketDir()) / "moduleManager.sock").string();
+  for (const int signal : {SIGTERM, SIGINT}) {
+    SCOPED_TRACE(signal);
+    MskDSPChild child;
+    ASSERT_EQ(child.Start(), 0);
+    auto channel = grpc::CreateChannel(address, grpc::InsecureChannelCredentials());
+    auto stub = ModuleManagerProto::ModuleManage::NewStub(channel);
+    const auto deadline = std::chrono::system_clock::now() + 5s;
+    ASSERT_TRUE(channel->WaitForConnected(deadline));
+    bool running = false;
+    do {
+      grpc::ClientContext context;
+      context.set_deadline(deadline);
+      ModuleManagerProto::Empty request;
+      ModuleManagerProto::ModuleRunningInfos response;
+      running = stub->GetRunningModuleInfo(&context, request, &response).ok() &&
+                CountRunningModuleByName(response, kDummyModuleName) == 1;
+      if (!running) {
+        std::this_thread::sleep_for(20ms);
+      }
+    } while (!running && std::chrono::system_clock::now() < deadline);
+    ASSERT_TRUE(running) << "发出停止信号前假模块必须已加载";
+    ASSERT_EQ(child.Signal(signal), 0);
+    const auto status = child.Wait();
+    ASSERT_TRUE(status.has_value()) << "进程没有在容器停机期限内退出";
+    ASSERT_TRUE(WIFEXITED(*status));
+    EXPECT_EQ(WEXITSTATUS(*status), 0);
+    EXPECT_TRUE(fs::remove(DummyStoppedPath())) << "进程退出前必须完成假模块收尾";
+  }
 }
 
 // 验证：全新安装没有 SQLite 配置痕迹时，`UPPER` 模式仍会按显式业务模块列表启动所有可用模块；
@@ -295,32 +453,23 @@ TEST_F(ModuleManagerTest, UpperModeExplicitBusinessModuleListStartsWithoutSqlite
 )jsonc");
 
   ModuleManager::ModuleManager mgr;
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
-
   const auto &infos = mgr.getModuleInfos();
-  const auto running = mgr.getModuleRunningInfos();
-  int availableBusinessModuleCount = 0;
+  std::vector<std::string> availableBusinessModules;
   for (const auto &moduleName : businessModules) {
-    if (!HasUsableModuleInfo(infos, moduleName)) {
-      continue;
+    if (HasUsableModuleInfo(infos, moduleName)) {
+      availableBusinessModules.push_back(moduleName);
     }
-    ++availableBusinessModuleCount;
+  }
+  ASSERT_FALSE(availableBusinessModules.empty())
+      << "当前测试环境至少应提供一个轻量业务模块";
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
+  const auto running = mgr.getModuleRunningInfos();
+  for (const auto &moduleName : availableBusinessModules) {
     EXPECT_EQ(CountRunningModuleByName(running, moduleName), 1)
         << "显式列出的可用业务模块未启动: " << moduleName;
   }
-  ASSERT_GT(availableBusinessModuleCount, 0)
-      << "当前测试环境至少应提供一个轻量业务模块";
   EXPECT_EQ(CountRunningModuleByName(running, "ConfigPusher"), 0);
-
-  for (const auto &moduleName : businessModules) {
-    if (CountRunningModuleByName(mgr.getModuleRunningInfos(), moduleName) == 0) {
-      continue;
-    }
-    mgr.unloadModule(FindModuleInfoByName(infos, moduleName));
-  }
-  EXPECT_EQ(mgr.getModuleRunningInfos().module_running_info_size(), 0);
 }
 
 // 验证：显式自动启动列表包含重复项时，每个模块仍只会保留一个运行实例。
@@ -333,19 +482,13 @@ TEST_F(ModuleManagerTest, UpperModeExplicitAutoStartDeduplicatesRepeatedEntries)
 )jsonc");
 
   ModuleManager::ModuleManager mgr;
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
 
   const auto running = mgr.getModuleRunningInfos();
   EXPECT_EQ(CountRunningModuleByName(running, kDummyModuleName), 1);
   EXPECT_EQ(CountRunningModuleByName(running, kAvcModuleName), 1);
   EXPECT_EQ(running.module_running_info_size(), 2);
-
-  const auto &infos = mgr.getModuleInfos();
-  mgr.unloadModule(FindModuleInfoByName(infos, kDummyModuleName));
-  mgr.unloadModule(FindModuleInfoByName(infos, kAvcModuleName));
-  EXPECT_EQ(mgr.getModuleRunningInfos().module_running_info_size(), 0);
 }
 
 // 验证：`CONFIG_PUSHER` 模式下即使存在 SQLite 持久化配置痕迹，也只按 jsonc 中的 auto_start_modules 启动模块。
@@ -366,17 +509,12 @@ TEST_F(ModuleManagerTest, ConfigPusherModeIgnoresSqlitePersistentTraceAutoStart)
 }
 )jsonc");
 
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
 
   const auto running = mgr.getModuleRunningInfos();
   EXPECT_EQ(CountRunningModuleByName(running, kDummyModuleName), 1);
   EXPECT_EQ(CountRunningModuleByName(running, candidate->first), 0);
-
-  const auto dummyInfo = FindModuleInfoByName(mgr.getModuleInfos(), kDummyModuleName);
-  mgr.unloadModule(dummyInfo);
-  EXPECT_EQ(mgr.getModuleRunningInfos().module_running_info_size(), 0);
 }
 
 // 验证：`CONFIG_PUSHER` 模式会在启动任何模块前删除受管 SQLite 持久化配置，但不会误删无关 SQLite 配置。
@@ -394,9 +532,8 @@ TEST_F(ModuleManagerTest, ConfigPusherModeCleansManagedSqliteBeforeModuleStart) 
 )jsonc");
 
   ModuleManager::ModuleManager mgr;
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
 
   bool hasState = true;
   ASSERT_TRUE(db.HasAnyBlob("DataCenter", {"state"}, &hasState).ok());
@@ -410,9 +547,6 @@ TEST_F(ModuleManagerTest, ConfigPusherModeCleansManagedSqliteBeforeModuleStart) 
 
   const auto running = mgr.getModuleRunningInfos();
   EXPECT_EQ(CountRunningModuleByName(running, kDummyModuleName), 1);
-
-  const auto dummyInfo = FindModuleInfoByName(mgr.getModuleInfos(), kDummyModuleName);
-  mgr.unloadModule(dummyInfo);
 }
 
 // 验证：`UPPER` 模式下发现 SQLite 持久化配置痕迹时，会自动启动对应模块。
@@ -432,9 +566,8 @@ TEST_F(ModuleManagerTest, UpperModeAutoStartsModuleFromSqlitePersistentTrace) {
 }
 )jsonc");
 
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
 
   const auto running = mgr.getModuleRunningInfos();
   EXPECT_EQ(CountRunningModuleByName(running, candidate->first), 1);
@@ -443,28 +576,24 @@ TEST_F(ModuleManagerTest, UpperModeAutoStartsModuleFromSqlitePersistentTrace) {
 // 验证：`auto_start_modules` 与 SQLite 持久化配置痕迹同时命中时，重复启动会被安全跳过。
 TEST_F(ModuleManagerTest, UpperModeSqliteTraceAutoStartCoexistsWithAutoStartModules) {
   ModuleManager::ModuleManager mgr;
-  const auto &infos = mgr.getModuleInfos();
-  const auto candidate = FindAvailableSqliteTraceableModule(infos);
-  if (!candidate.has_value()) {
-    GTEST_SKIP() << "当前测试环境未提供可验证 SQLite 持久化痕迹自动启动的真实模块";
-  }
 
   mskdsp::ConfigDatabase db(ConfDir() / "config.db");
-  ASSERT_TRUE(db.SaveBlob(candidate->first, candidate->second, "test.Payload", "payload").ok());
-  WriteAutoStartConfig(std::string(R"jsonc(
+  ASSERT_TRUE(db.SaveBlob(kDataCenterModuleName, "state", "test.Payload", "payload").ok());
+  ASSERT_TRUE(db.SaveBlob(kAvcModuleName, "groups", "test.Payload", "payload").ok());
+  WriteAutoStartConfig(R"jsonc(
 {
   "boot_config_mode": "UPPER",
-  "auto_start_modules": [")jsonc") +
-                       candidate->first + R"jsonc("]
+  "auto_start_modules": ["DataCenter"]
 }
 )jsonc");
 
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
 
   const auto running = mgr.getModuleRunningInfos();
-  EXPECT_EQ(CountRunningModuleByName(running, candidate->first), 1);
+  EXPECT_EQ(CountRunningModuleByName(running, kDataCenterModuleName), 1);
+  EXPECT_EQ(CountRunningModuleByName(running, kAvcModuleName), 1);
+  EXPECT_EQ(running.module_running_info_size(), 2);
 }
 
 // 验证：自动启动配置读取或解析失败时，会按安全模式回退为 `UPPER` 并继续按 SQLite 持久化配置痕迹自动启动模块。
@@ -483,9 +612,8 @@ TEST_F(ModuleManagerTest, InvalidAutoStartConfigFallsBackToUpperSqliteTraceAutoS
   "boot_config_mode":
 )jsonc");
 
-  std::stop_source stopSource;
-  stopSource.request_stop();
-  mgr.start(stopSource.get_token());
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
 
   const auto running = mgr.getModuleRunningInfos();
   EXPECT_EQ(CountRunningModuleByName(running, candidate->first), 1);
