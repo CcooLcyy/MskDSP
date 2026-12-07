@@ -5,7 +5,9 @@
 #include <memory>
 #include <mutex>
 #include <stop_token>
+#include <string>
 
+#include "Logger.h"
 #include "ModuleManager.pb.h"
 #include "ModuleInterface.h"
 
@@ -25,6 +27,17 @@ const LibInfo kDummyLibInfo{
     .LIB_NAME = kTestModuleName,
 };
 
+void WriteThreadMarker(const char *state) {
+  // 用例在启动进程前已创建配置目录，线程状态文件独立于日志目录的生命周期。
+  const auto path = std::string("./conf/module-manager-test-") + kTestModuleName + "." + state;
+  std::ofstream marker(path);
+  marker << "线程状态已记录\n";
+  marker.close();
+  if (!marker) {
+    LOG_ERROR("写入测试模块线程状态失败: {}", path);
+  }
+}
+
 // 供单元测试使用的最小模块实现。它不会主动启动任何 gRPC 服务，
 // 以保持测试稳定且执行迅速。
 class DummyModule final : public ModuleInterface::ModuleInterface {
@@ -36,11 +49,12 @@ public:
   }
 
   void start(std::stop_token stopToken) override {
+    WriteThreadMarker("started");
     std::mutex mu;
     std::condition_variable_any cv;
     std::unique_lock lock(mu);
     cv.wait(lock, stopToken, [] { return false; });
-    std::ofstream(std::string("./log/module-manager-test-") + kTestModuleName + ".stopped") << "线程已退出\n";
+    WriteThreadMarker("stopped");
   }
 };
 

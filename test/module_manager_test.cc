@@ -82,7 +82,7 @@ bool IsTestModuleLibFile(const std::string &name) {
 }
 
 void CleanTestEnvKeepDummyLib() {
-  // 清理并重建 conf/socket/log，覆盖目录创建相关代码路径。
+  // 重建配置目录，保留应用自行创建套接字和日志目录的路径。
   fs::remove_all(ConfDir());
   fs::remove_all(SocketDir());
   fs::remove_all(LogDir());
@@ -207,8 +207,23 @@ private:
   std::jthread worker_;
 };
 
+fs::path DummyStartedPath() {
+  return ConfDir() / "module-manager-test-Dummy.started";
+}
+
 fs::path DummyStoppedPath() {
-  return LogDir() / "module-manager-test-Dummy.stopped";
+  return ConfDir() / "module-manager-test-Dummy.stopped";
+}
+
+bool WaitForDummyThread() {
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  do {
+    if (fs::exists(DummyStartedPath())) {
+      return true;
+    }
+    std::this_thread::sleep_for(20ms);
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
 }
 
 class MskDSPChild {
@@ -362,6 +377,7 @@ TEST_F(ModuleManagerTest, AutoStartModulesFromJsonConfig) {
   auto running = mgr.getModuleRunningInfos();
   ASSERT_EQ(running.module_running_info_size(), 1);
   EXPECT_EQ(running.module_running_info(0).module_name(), kDummyModuleName);
+  ASSERT_TRUE(WaitForDummyThread()) << "停止前假模块线程必须已进入运行函数";
 
   startup.Stop();
   EXPECT_EQ(mgr.getModuleRunningInfos().module_running_info_size(), 0);
@@ -384,6 +400,7 @@ TEST_F(ModuleManagerTest, ModuleStartRpcIsRejectedAfterStopRequested) {
   ModuleManagerProto::Empty out;
   EXPECT_EQ(service.StartModule(&context, &dummyInfo, &out).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
   EXPECT_EQ(mgr.getModuleRunningInfos().module_running_info_size(), 0);
+  EXPECT_FALSE(fs::exists(DummyStartedPath()));
   EXPECT_FALSE(fs::exists(DummyStoppedPath()));
 }
 
@@ -393,6 +410,7 @@ TEST_F(ModuleManagerTest, ProcessSignalsWaitForModuleThreadCleanup) {
   const auto address = "unix:" + (fs::absolute(SocketDir()) / "moduleManager.sock").string();
   for (const int signal : {SIGTERM, SIGINT}) {
     SCOPED_TRACE(signal);
+    fs::remove(DummyStartedPath());
     MskDSPChild child;
     ASSERT_EQ(child.Start(), 0);
     auto channel = grpc::CreateChannel(address, grpc::InsecureChannelCredentials());
@@ -412,6 +430,7 @@ TEST_F(ModuleManagerTest, ProcessSignalsWaitForModuleThreadCleanup) {
       }
     } while (!running && std::chrono::system_clock::now() < deadline);
     ASSERT_TRUE(running) << "发出停止信号前假模块必须已加载";
+    ASSERT_TRUE(WaitForDummyThread()) << "发出停止信号前假模块线程必须已进入运行函数";
     ASSERT_EQ(child.Signal(signal), 0);
     const auto status = child.Wait();
     ASSERT_TRUE(status.has_value()) << "进程没有在容器停机期限内退出";
