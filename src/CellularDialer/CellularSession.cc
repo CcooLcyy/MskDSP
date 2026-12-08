@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <utility>
 
 #include <net/if.h>
@@ -38,6 +39,30 @@ std::string_view RegistrationCommand(Proto::NetworkMode mode) {
 
 std::string_view RegistrationPrefix(Proto::NetworkMode mode) {
   return mode == Proto::MODE_SA ? "+C5GREG:" : "+CEREG:";
+}
+
+std::string_view RegistrationStateName(int state) {
+  switch (state) {
+    case 0: return "未注册";
+    case 1: return "本地网络已注册";
+    case 2: return "正在搜网或尝试注册";
+    case 3: return "注册被拒";
+    case 4: return "注册状态未知";
+    case 5: return "漫游网络已注册";
+    case 8: return "仅限紧急服务";
+    default: return "未识别注册状态";
+  }
+}
+
+std::string DescribeRegistration(const std::optional<RegistrationReply>& reply) {
+  if (!reply) {
+    return "未取得有效注册状态";
+  }
+  auto description = std::format("状态码={}，状态={}", reply->state, RegistrationStateName(reply->state));
+  if (reply->rejection) {
+    description += std::format("，拒绝类型={}，拒绝原因码={}", reply->rejection->type, reply->rejection->code);
+  }
+  return description;
 }
 
 std::string_view Trim(std::string_view text) {
@@ -209,6 +234,8 @@ void CellularDialer::RunSession(const Proto::DialerConfig& config, AtRecoveryCoo
     }
     const auto delay = policy.Fail(failure);
     if (failure == FailureKind::Network && policy.mode() != lastMode) {
+      LOG_INFO("蜂窝拨号准备切换制式，轮次={}，当前制式={}，下一制式={}，等待秒={}，原因={}",
+               status.attempt(), ModeArgument(lastMode), ModeArgument(policy.mode()), delay.count(), status.last_error());
       if (lastMode != Proto::MODE_LTE) {
         status.set_fallback_reason(std::format("{} 未建立数据链路：{}", ModeArgument(lastMode),
                                                status.last_error()));
@@ -272,30 +299,67 @@ FailureKind CellularDialer::DialOnce(const Proto::DialerConfig& config, Proto::D
   SetPhase(status, Proto::PHASE_REGISTERING, std::format("等待 {} 注册", modeArgument));
   const auto preference = at.Command("AT+QNWPREFCFG=\"mode_pref\"", stopToken);
   const auto configuredMode = AtLine(preference.text, "+QNWPREFCFG: \"mode_pref\",");
-  if (!preference.ok || !configuredMode || Trim(*configuredMode) != modeArgument) {
+  const bool reuseMode = preference.ok && configuredMode && Trim(*configuredMode) == modeArgument;
+  if (!reuseMode) {
     const auto chosen = at.Command(std::format("AT+QNWPREFCFG=\"mode_pref\",{}", modeArgument), stopToken);
     if (!chosen.ok) {
       return reportAtFailure("设置选网模式失败", chosen, FailureKind::Network);
     }
   }
 
-  const auto registrationDeadline = Clock::now() + kRegistrationTimeout;
+  const auto registrationCommand = RegistrationCommand(mode);
+  const auto registrationPrefix = RegistrationPrefix(mode);
+  LOG_INFO("开始蜂窝注册，轮次={}，选网制式={}，查询命令={}，选网设置={}，等待上限秒={}",
+           status.attempt(), modeArgument, registrationCommand, reuseMode ? "沿用模组设置" : "已下发选网设置",
+           kRegistrationTimeout.count());
+  const auto registrationStart = Clock::now();
+  const auto registrationDeadline = registrationStart + kRegistrationTimeout;
+  const auto elapsedMilliseconds = [registrationStart] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - registrationStart).count();
+  };
   AtResponse registration;
-  while (!stopToken.stop_requested() && Clock::now() < registrationDeadline) {
-    registration = at.Command(RegistrationCommand(mode), stopToken);
-    if (AtTransportFailed(registration)) {
-      return reportAtFailure("读取注册状态失败", registration, FailureKind::Local);
+  std::optional<RegistrationReply> latestReply;
+  std::optional<RegistrationReply> lastValidReply;
+  const auto reportRegistrationFailure = [&](std::string_view stage, FailureKind kind) {
+    if (!stopToken.stop_requested()) {
+      std::string_view lastQuery = "命令失败";
+      if (registration.ok) {
+        lastQuery = latestReply ? "已读到状态" : "回包缺少有效状态";
+      }
+      LOG_WARNING("蜂窝注册未完成，轮次={}，选网制式={}，查询命令={}，耗时毫秒={}，原因={}，"
+                  "最近有效状态=[{}]，最后查询={}，AT错误码={}",
+                  status.attempt(), modeArgument, registrationCommand, elapsedMilliseconds(), stage,
+                  DescribeRegistration(lastValidReply), lastQuery,
+                  registration.errorCode.empty() ? "无" : registration.errorCode);
     }
-    if (registration.ok && ParseRegistration(registration.text, RegistrationPrefix(mode)).value_or(false)) {
+    return reportAtFailure(stage, registration, kind);
+  };
+  while (!stopToken.stop_requested() && Clock::now() < registrationDeadline) {
+    registration = at.Command(registrationCommand, stopToken);
+    latestReply = registration.ok ? ParseRegistration(registration.text, registrationPrefix) : std::nullopt;
+    if (AtTransportFailed(registration)) {
+      return reportRegistrationFailure("读取注册状态失败", FailureKind::Local);
+    }
+    if (latestReply && latestReply->IsRegistered()) {
       status.set_registered(true);
       break;
+    }
+    if (latestReply && latestReply != lastValidReply) {
+      lastValidReply = latestReply;
+      LOG_INFO("蜂窝注册状态变化，轮次={}，选网制式={}，查询命令={}，耗时毫秒={}，{}",
+               status.attempt(), modeArgument, registrationCommand, elapsedMilliseconds(), DescribeRegistration(latestReply));
     }
     Wait(stopToken, 2s);
   }
   if (!status.registered()) {
-    return reportAtFailure("蜂窝注册超时", registration, FailureKind::Network);
+    if (stopToken.stop_requested()) {
+      LOG_INFO("蜂窝注册已取消，轮次={}，选网制式={}，耗时毫秒={}，最近有效状态=[{}]",
+               status.attempt(), modeArgument, elapsedMilliseconds(), DescribeRegistration(lastValidReply));
+    }
+    return reportRegistrationFailure("蜂窝注册超时", FailureKind::Network);
   }
-  LOG_INFO("蜂窝网络已注册，选网模式={}", modeArgument);
+  LOG_INFO("蜂窝网络已注册，轮次={}，选网模式={}，查询命令={}，耗时毫秒={}，{}",
+           status.attempt(), modeArgument, registrationCommand, elapsedMilliseconds(), DescribeRegistration(latestReply));
   ReadOperator(at, status, stopToken);
   ReadRadio(at, status, stopToken);
   SetPhase(status, Proto::PHASE_DIALING, "检查专网 APN 和 CID 1 激活状态");

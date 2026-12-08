@@ -102,19 +102,27 @@ inline std::optional<std::string_view> AtLine(std::string_view text, std::string
   return std::nullopt;
 }
 
-inline std::optional<int> AtInteger(std::string_view part) {
+inline std::optional<int> AtFieldInteger(std::string_view part) {
   const auto start = part.find_first_not_of(" \t");
   if (start == std::string_view::npos) {
     return std::nullopt;
   }
-  part.remove_prefix(start);
-  part = part.substr(0, part.find_first_of(", \t"));
+  part = part.substr(start, part.find_last_not_of(" \t") - start + 1);
   int value = 0;
   const auto result = std::from_chars(part.data(), part.data() + part.size(), value);
   if (result.ec != std::errc{} || result.ptr != part.data() + part.size()) {
     return std::nullopt;
   }
   return value;
+}
+
+inline std::optional<int> AtInteger(std::string_view part) {
+  const auto start = part.find_first_not_of(" \t");
+  if (start == std::string_view::npos) {
+    return std::nullopt;
+  }
+  part.remove_prefix(start);
+  return AtFieldInteger(part.substr(0, part.find_first_of(", \t")));
 }
 
 inline std::optional<bool> ParseCid1Active(std::string_view text) {
@@ -139,7 +147,43 @@ inline std::optional<bool> ParseCid1Active(std::string_view text) {
   return std::nullopt;
 }
 
-inline std::optional<bool> ParseRegistration(std::string_view text, std::string_view prefix) {
+struct RegistrationRejection {
+  int type;
+  int code;
+
+  bool operator==(const RegistrationRejection&) const = default;
+};
+
+struct RegistrationReply {
+  int state;
+  std::optional<RegistrationRejection> rejection;
+
+  bool IsRegistered() const { return state == 1 || state == 5; }
+  bool operator==(const RegistrationReply&) const = default;
+};
+
+// 保留逗号之间的空字段，跳过引号内的逗号。
+inline std::optional<std::string_view> TakeAtField(std::string_view& fields) {
+  bool quoted = false;
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    if (fields[i] == '"') {
+      quoted = !quoted;
+    }
+    if (fields[i] == ',' && !quoted) {
+      const auto field = fields.substr(0, i);
+      fields.remove_prefix(i + 1);
+      return field;
+    }
+  }
+  if (quoted) {
+    return std::nullopt;
+  }
+  const auto field = fields;
+  fields = {};
+  return field;
+}
+
+inline std::optional<RegistrationReply> ParseRegistration(std::string_view text, std::string_view prefix) {
   const auto line = AtLine(text, prefix);
   if (!line) {
     return std::nullopt;
@@ -152,7 +196,28 @@ inline std::optional<bool> ParseRegistration(std::string_view text, std::string_
   if (!state) {
     return std::nullopt;
   }
-  return *state == 1 || *state == 5;
+  RegistrationReply reply{*state, std::nullopt};
+  if (reply.IsRegistered()) {
+    return reply;
+  }
+
+  // 5GS 在拒绝原因之前比 EPS 多两个 Allowed NSSAI 字段。
+  // 部分固件会省略可选组，仅在明确的字段位置读取原因码。
+  constexpr std::size_t kEpsCauseTypeIndex = 5;
+  constexpr std::size_t kFiveGsCauseTypeIndex = 7;
+  const auto causeTypeIndex = prefix == "+C5GREG:" ? kFiveGsCauseTypeIndex : kEpsCauseTypeIndex;
+  auto fields = *line;
+  for (std::size_t i = 0; i < causeTypeIndex; ++i) {
+    if (fields.empty() || !TakeAtField(fields)) {
+      return reply;
+    }
+  }
+  const auto type = TakeAtField(fields).and_then(AtFieldInteger);
+  const auto code = TakeAtField(fields).and_then(AtFieldInteger);
+  if ((type == 0 || type == 1) && code && *code >= 0) {
+    reply.rejection = RegistrationRejection{*type, *code};
+  }
+  return reply;
 }
 
 inline CellularDialerProto::NetworkMode ParseServingMode(std::string_view text) {

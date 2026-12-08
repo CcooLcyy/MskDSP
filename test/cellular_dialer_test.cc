@@ -221,10 +221,59 @@ TEST(CellularDialerAt, SeparatesServingCellFromRegistration) {
             Proto::MODE_LTE);
   EXPECT_EQ(CellularDialer::ParseServingMode("+QENG: \"servingcell\",\"SEARCH\""),
             Proto::MODE_UNSPECIFIED);
-  EXPECT_EQ(CellularDialer::ParseRegistration("+CEREG: 0,5\r\nOK", "+CEREG:"), true);
-  EXPECT_EQ(CellularDialer::ParseRegistration("+C5GREG: 0,1\r\nOK", "+C5GREG:"), true);
-  EXPECT_EQ(CellularDialer::ParseRegistration("+CEREG: 0,3\r\nOK", "+CEREG:"), false);
+  const auto roaming = CellularDialer::ParseRegistration("+CEREG: 0,5\r\nOK", "+CEREG:");
+  ASSERT_TRUE(roaming.has_value());
+  EXPECT_TRUE(roaming->IsRegistered());
+  const auto home = CellularDialer::ParseRegistration("+C5GREG: 0,1\r\nOK", "+C5GREG:");
+  ASSERT_TRUE(home.has_value());
+  EXPECT_TRUE(home->IsRegistered());
+}
+
+// 保留正常 AT 回包中的未注册、搜网、拒绝和有限服务状态，区分缺少有效状态的回包。
+TEST(CellularDialerAt, PreservesUnregisteredStatusesForDiagnostics) {
+  for (const int state : {0, 2, 3, 8}) {
+    SCOPED_TRACE(state);
+    const auto eps = CellularDialer::ParseRegistration("+CEREG: 0," + std::to_string(state), "+CEREG:");
+    const auto fiveGs = CellularDialer::ParseRegistration("+C5GREG: 0," + std::to_string(state), "+C5GREG:");
+    ASSERT_TRUE(eps.has_value());
+    ASSERT_TRUE(fiveGs.has_value());
+    EXPECT_EQ(eps->state, state);
+    EXPECT_EQ(fiveGs->state, state);
+    EXPECT_FALSE(eps->IsRegistered());
+    EXPECT_FALSE(fiveGs->IsRegistered());
+    EXPECT_FALSE(eps->rejection.has_value());
+    EXPECT_FALSE(fiveGs->rejection.has_value());
+  }
   EXPECT_EQ(CellularDialer::ParseRegistration("OK", "+CEREG:"), std::nullopt);
+  EXPECT_EQ(CellularDialer::ParseRegistration("+CEREG: 2", "+CEREG:"), std::nullopt);
+  EXPECT_EQ(CellularDialer::ParseRegistration("+CEREG: 0,invalid", "+CEREG:"), std::nullopt);
+}
+
+// 用 EPS 和 5GS 的协议字段位置识别拒绝原因，避免把定时器、NSSAI 或部分字段写成原因。
+TEST(CellularDialerAt, ReadsRegistrationRejectionWithoutMisreadingOtherFields) {
+  const auto eps = CellularDialer::ParseRegistration(
+      R"(+CEREG: 5,3,"00AB","01DEADB",7,0,13,"00100001","01000111")", "+CEREG:");
+  ASSERT_TRUE(eps.has_value());
+  ASSERT_TRUE(eps->rejection.has_value());
+  EXPECT_EQ(eps->rejection->type, 0);
+  EXPECT_EQ(eps->rejection->code, 13);
+
+  const auto fiveGs = CellularDialer::ParseRegistration("+C5GREG: 3,3,,,,,,1,27", "+C5GREG:");
+  ASSERT_TRUE(fiveGs.has_value());
+  ASSERT_TRUE(fiveGs->rejection.has_value());
+  EXPECT_EQ(fiveGs->rejection->type, 1);
+  EXPECT_EQ(fiveGs->rejection->code, 27);
+
+  const auto ambiguous = CellularDialer::ParseRegistration(
+      R"(+C5GREG: 3,3,"0001A2","0123456789",11,1,"27")", "+C5GREG:");
+  ASSERT_TRUE(ambiguous.has_value());
+  EXPECT_EQ(ambiguous->state, 3);
+  EXPECT_FALSE(ambiguous->rejection.has_value());
+
+  const auto malformed = CellularDialer::ParseRegistration("+CEREG: 3,3,,,,0,15 invalid", "+CEREG:");
+  ASSERT_TRUE(malformed.has_value());
+  EXPECT_EQ(malformed->state, 3);
+  EXPECT_FALSE(malformed->rejection.has_value());
 }
 
 // 多上下文回包中，只按 CID 1 判断激活状态。
