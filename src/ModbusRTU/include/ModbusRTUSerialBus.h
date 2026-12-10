@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/serial_port.hpp>
+#include <boost/system/error_code.hpp>
 #include <grpcpp/support/status.h>
 
 #include "ModbusRTUBus.h"
@@ -39,12 +41,24 @@ public:
   const ModbusRTUProto::SerialConfig& config() const;
 
 private:
+  using Clock = std::chrono::steady_clock;
+
+  struct TimedRead {
+    boost::system::error_code error;
+    std::size_t bytes = 0;
+    bool timedOut = false;
+  };
+
   grpc::Status ensureOpenLocked();
-  grpc::Status writeRequestLocked(const std::vector<uint8_t>& frame);
+  std::chrono::microseconds characterTime(double characters) const;
+  grpc::Status waitForIdleLocked();
+  template <typename ReadResponse>
+  grpc::Status exchangeLocked(const std::vector<uint8_t>& frame, ReadResponse readResponse);
+  void enterRecoveryLocked(Clock::time_point txEnd, const grpc::Status& status);
+  TimedRead readUntilLocked(uint8_t* data, std::size_t capacity, std::size_t minimum, Clock::time_point deadline);
   grpc::Status readExactLocked(uint8_t* data,
                                size_t len,
-                               std::chrono::milliseconds timeout,
-                               bool countTimeout = true);
+                               std::chrono::milliseconds timeout);
   grpc::Status readResponseLocked(
       uint8_t expectedDeviceId,
       uint8_t expectedFunction,
@@ -69,6 +83,7 @@ private:
   std::mutex mu_;
   bool opened_ = false;
   size_t consecutiveTimeouts_ = 0;
+  Clock::time_point recoveryUntil_ = Clock::time_point::min();
 };
 
 }  // namespace ModbusRTU

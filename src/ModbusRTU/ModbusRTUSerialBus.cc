@@ -1,9 +1,12 @@
 #include "ModbusRTUSerialBus.h"
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <format>
+#include <sys/ioctl.h>
 #include <vector>
 
 #include <boost/asio/read.hpp>
@@ -71,6 +74,33 @@ void SerialBus::Close() {
   opened_ = false;
 }
 
+template <typename ReadResponse>
+grpc::Status SerialBus::exchangeLocked(const std::vector<uint8_t>& frame, ReadResponse readResponse) {
+  auto status = waitForIdleLocked();
+  if (!status.ok()) {
+    return status;
+  }
+
+  boost::system::error_code ec;
+  const auto written = boost::asio::write(port_, boost::asio::buffer(frame), ec);
+  // 从写入驱动的时刻再预留整段报文的线上发送时间，覆盖低速口和部分写入。
+  const auto txEnd = Clock::now() + characterTime(static_cast<double>(written));
+  if (ec) {
+    status = grpc::Status(grpc::StatusCode::UNAVAILABLE, std::format("串口写入失败: {}", ec.message()));
+  } else {
+    LOG_INFO("ModbusRTU 报文发送: 设备={}, 长度={}, 数据={}", config_.device(), frame.size(), bytesToHex(frame));
+    status = readResponse();
+  }
+
+  // 合法的 Modbus 异常回包也完整结束了事务。
+  if (status.ok() || status.error_code() == grpc::StatusCode::FAILED_PRECONDITION) {
+    consecutiveTimeouts_ = 0;
+  } else {
+    enterRecoveryLocked(txEnd, status);
+  }
+  return status;
+}
+
 grpc::Status SerialBus::ReadCoil(BusTarget target, uint16_t address, bool* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
@@ -91,13 +121,8 @@ grpc::Status SerialBus::ReadCoil(BusTarget target, uint16_t address, bool* out) 
   frame.push_back(0x01);
   appendCrc(&frame);
 
-  status = writeRequestLocked(frame);
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> data;
-  status = readResponseLocked(target.deviceId, kFunctionReadCoils, 1, &data);
+  status = exchangeLocked(frame, [&] { return readResponseLocked(target.deviceId, kFunctionReadCoils, 1, &data); });
   if (!status.ok()) {
     return status;
   }
@@ -151,13 +176,10 @@ grpc::Status SerialBus::ReadHoldingRegisters(BusTarget target,
   frame.push_back(static_cast<uint8_t>(quantity & 0xFF));
   appendCrc(&frame);
 
-  status = writeRequestLocked(frame);
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> data;
-  status = readResponseLocked(target.deviceId, kFunctionReadHoldingRegisters, quantity, &data);
+  status = exchangeLocked(frame, [&] {
+    return readResponseLocked(target.deviceId, kFunctionReadHoldingRegisters, quantity, &data);
+  });
   if (!status.ok()) {
     return status;
   }
@@ -214,11 +236,7 @@ grpc::Status SerialBus::WriteSingleCoil(BusTarget target, uint16_t address, bool
   appendCrc(&frame);
   LOG_INFO("ModbusRTU 写单线圈请求: 设备={}, 地址={}, 值={}, 报文={}",
            config_.device(), address, value, bytesToHex(frame));
-  status = writeRequestLocked(frame);
-  if (!status.ok()) {
-    return status;
-  }
-  return readWriteSingleCoilResponseLocked(target.deviceId, address, value);
+  return exchangeLocked(frame, [&] { return readWriteSingleCoilResponseLocked(target.deviceId, address, value); });
 }
 
 grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
@@ -248,13 +266,10 @@ grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
   frame.push_back(static_cast<uint8_t>(quantity & 0xFF));
   appendCrc(&frame);
 
-  status = writeRequestLocked(frame);
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> data;
-  status = readResponseLocked(target.deviceId, kFunctionReadInputRegisters, quantity, &data);
+  status = exchangeLocked(frame, [&] {
+    return readResponseLocked(target.deviceId, kFunctionReadInputRegisters, quantity, &data);
+  });
   if (!status.ok()) {
     return status;
   }
@@ -294,11 +309,7 @@ grpc::Status SerialBus::WriteSingleRegister(BusTarget target, uint16_t address, 
   frame.push_back(static_cast<uint8_t>(value & 0xFF));
   appendCrc(&frame);
 
-  status = writeRequestLocked(frame);
-  if (!status.ok()) {
-    return status;
-  }
-  return readWriteSingleRegisterResponseLocked(target.deviceId, address, value);
+  return exchangeLocked(frame, [&] { return readWriteSingleRegisterResponseLocked(target.deviceId, address, value); });
 }
 
 grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
@@ -333,11 +344,9 @@ grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
   }
   appendCrc(&frame);
 
-  status = writeRequestLocked(frame);
-  if (!status.ok()) {
-    return status;
-  }
-  return readWriteMultipleRegistersResponseLocked(target.deviceId, address, quantity);
+  return exchangeLocked(frame, [&] {
+    return readWriteMultipleRegistersResponseLocked(target.deviceId, address, quantity);
+  });
 }
 
 grpc::Status SerialBus::ensureOpenLocked() {
@@ -346,6 +355,9 @@ grpc::Status SerialBus::ensureOpenLocked() {
   }
   if (config_.device().empty()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "serial.device 不能为空");
+  }
+  if (config_.baud_rate() == 0) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "serial.baud_rate 不能为空");
   }
 
   boost::system::error_code ec;
@@ -409,84 +421,121 @@ grpc::Status SerialBus::ensureOpenLocked() {
   return grpc::Status::OK;
 }
 
-grpc::Status SerialBus::writeRequestLocked(const std::vector<uint8_t>& frame) {
-  boost::system::error_code ec;
-  boost::asio::write(port_, boost::asio::buffer(frame), ec);
-  if (ec) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, std::format("串口写入失败: {}", ec.message()));
-  }
-  LOG_INFO("ModbusRTU 报文发送: 设备={}, 长度={}, 数据={}",
-           config_.device(),
-           frame.size(),
-           bytesToHex(frame));
-  return grpc::Status::OK;
+std::chrono::microseconds SerialBus::characterTime(double characters) const {
+  const bool hasParity = config_.parity() == ModbusRTUProto::PARITY_EVEN ||
+                         config_.parity() == ModbusRTUProto::PARITY_ODD;
+  const auto stopBits = config_.stop_bits() == ModbusRTUProto::STOP_BITS_TWO ? 2 : 1;
+  const auto bits = 1 + config_.data_bits() + hasParity + stopBits;
+  return std::chrono::ceil<std::chrono::microseconds>(
+      std::chrono::duration<double>(characters * bits / config_.baud_rate()));
 }
 
-grpc::Status SerialBus::readExactLocked(uint8_t* data,
-                                        size_t len,
-                                        std::chrono::milliseconds timeout,
-                                        bool countTimeout) {
-  if (len == 0) {
+grpc::Status SerialBus::waitForIdleLocked() {
+  const auto gap = config_.baud_rate() > 19200 ? std::chrono::microseconds(1750) : characterTime(3.5);
+  auto idleAt = std::max(Clock::now(), recoveryUntil_) + gap;
+  const auto deadline = idleAt + std::chrono::milliseconds(config_.read_timeout_ms());
+  size_t discarded = 0;
+  std::array<uint8_t, 256> buffer{};
+  while (idleAt <= deadline) {
+    const auto result = readUntilLocked(buffer.data(), buffer.size(), 1, idleAt);
+    if (result.error && !result.timedOut) {
+      LOG_WARNING("ModbusRTU 串口等待静默时读取失败: 设备={}, 原因={}", config_.device(), result.error.message());
+      return {grpc::StatusCode::UNAVAILABLE, std::format("串口等待静默时读取失败: {}", result.error.message())};
+    }
+    if (result.bytes > 0) {
+      discarded += result.bytes;
+      idleAt = std::max(Clock::now(), recoveryUntil_) + gap;
+      continue;
+    }
+    if (!result.timedOut) {
+      return {grpc::StatusCode::UNAVAILABLE, "串口等待静默时读取结束"};
+    }
+
+    // 定时器和输入就绪可能同时到达，确认取消读取后驱动的接收队列仍为空。
+    int available = 0;
+    int rc;
+    do {
+      rc = ::ioctl(port_.native_handle(), FIONREAD, &available);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+      const boost::system::error_code ec(errno, boost::system::generic_category());
+      return {grpc::StatusCode::UNAVAILABLE, std::format("检查串口接收队列失败: {}", ec.message())};
+    }
+    if (available > 0) {
+      idleAt = Clock::now() + gap;
+      continue;
+    }
+    if (discarded != 0) {
+      LOG_INFO("ModbusRTU 串口已恢复静默: 设备={}, 丢弃字节数={}", config_.device(), discarded);
+    }
     return grpc::Status::OK;
   }
+  LOG_WARNING("ModbusRTU 串口等待静默超时: 设备={}, 丢弃字节数={}", config_.device(), discarded);
+  return {grpc::StatusCode::DEADLINE_EXCEEDED, "串口等待静默超时"};
+}
 
-  boost::system::error_code readEc;
-  size_t bytesRead = 0;
-  bool timedOut = false;
+void SerialBus::enterRecoveryLocked(Clock::time_point txEnd, const grpc::Status& status) {
+  const auto timeout = std::chrono::milliseconds(config_.read_timeout_ms());
+  recoveryUntil_ = std::max(Clock::now(), txEnd) + timeout;
+  LOG_WARNING("ModbusRTU 串口事务失败，开始隔离迟到回包: 设备={}, 隔离时间={}ms, 原因={}",
+              config_.device(), timeout.count(), status.error_message());
+  if (status.error_code() != grpc::StatusCode::DEADLINE_EXCEEDED) {
+    consecutiveTimeouts_ = 0;
+    return;
+  }
+  if (++consecutiveTimeouts_ < kMaxConsecutiveTimeouts) {
+    return;
+  }
+  LOG_WARNING("ModbusRTU 串口连续事务超时，准备重置: device={}, 连续超时次数={}",
+              config_.device(), consecutiveTimeouts_);
+  boost::system::error_code ec;
+  port_.close(ec);
+  if (ec) {
+    LOG_WARNING("ModbusRTU 串口重置关闭失败: device={}, 原因={}", config_.device(), ec.message());
+  } else {
+    LOG_INFO("ModbusRTU 串口已重置: device={}", config_.device());
+  }
+  opened_ = false;
+  consecutiveTimeouts_ = 0;
+}
+
+SerialBus::TimedRead SerialBus::readUntilLocked(uint8_t* data, size_t capacity, size_t minimum,
+                                              Clock::time_point deadline) {
+  TimedRead result;
+  bool completed = false;
   boost::asio::steady_timer timer(io_);
-  timer.expires_after(timeout);
+  timer.expires_at(deadline);
 
-  boost::asio::async_read(port_, boost::asio::buffer(data, len),
+  boost::asio::async_read(port_, boost::asio::buffer(data, capacity), boost::asio::transfer_at_least(minimum),
                           [&](const boost::system::error_code& ec, size_t bytes) {
-                            readEc = ec;
-                            bytesRead = bytes;
+                            result.error = ec;
+                            result.bytes = bytes;
+                            completed = true;
                             timer.cancel();
                           });
   timer.async_wait([&](const boost::system::error_code& ec) {
-    if (!ec) {
-      timedOut = true;
-      port_.cancel();
+    if (!ec && !completed) {
+      result.timedOut = true;
+      boost::system::error_code ignored;
+      port_.cancel(ignored);
     }
   });
 
   io_.restart();
   io_.run();
+  return result;
+}
 
-  if (timedOut) {
-    if (countTimeout) {
-      ++consecutiveTimeouts_;
-      if (consecutiveTimeouts_ >= kMaxConsecutiveTimeouts) {
-        LOG_WARNING("ModbusRTU 串口连续读取超时，准备重置: device={}, 连续超时次数={}, 超时={}ms",
-                    config_.device(),
-                    consecutiveTimeouts_,
-                    timeout.count());
-        boost::system::error_code ec;
-        port_.close(ec);
-        if (ec) {
-          LOG_WARNING("ModbusRTU 串口重置关闭失败: device={}, 原因={}", config_.device(), ec.message());
-        } else {
-          LOG_INFO("ModbusRTU 串口已重置: device={}", config_.device());
-        }
-        opened_ = false;
-        consecutiveTimeouts_ = 0;
-      }
-    }
+grpc::Status SerialBus::readExactLocked(uint8_t* data, size_t len, std::chrono::milliseconds timeout) {
+  const auto result = readUntilLocked(data, len, len, Clock::now() + timeout);
+  if (result.timedOut) {
     return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "串口读取超时");
   }
-  if (readEc) {
-    if (countTimeout) {
-      consecutiveTimeouts_ = 0;
-    }
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, std::format("串口读取失败: {}", readEc.message()));
+  if (result.error) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, std::format("串口读取失败: {}", result.error.message()));
   }
-  if (bytesRead != len) {
-    if (countTimeout) {
-      consecutiveTimeouts_ = 0;
-    }
+  if (result.bytes != len) {
     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "串口读取不完整");
-  }
-  if (countTimeout) {
-    consecutiveTimeouts_ = 0;
   }
   return grpc::Status::OK;
 }
@@ -584,6 +633,9 @@ grpc::Status SerialBus::readWriteSingleRegisterResponseLocked(
   }
 
   if (header[1] == static_cast<uint8_t>(kFunctionWriteSingleRegister | 0x80)) {
+    if (header[0] != expectedDeviceId) {
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "响应设备地址不匹配");
+    }
     std::array<uint8_t, 3> body{};
     status = readExactLocked(body.data(), body.size(), timeout);
     if (!status.ok()) {
@@ -702,6 +754,9 @@ grpc::Status SerialBus::readWriteMultipleRegistersResponseLocked(
   }
 
   if (header[1] == static_cast<uint8_t>(kFunctionWriteMultipleRegisters | 0x80)) {
+    if (header[0] != expectedDeviceId) {
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "响应设备地址不匹配");
+    }
     std::array<uint8_t, 3> body{};
     status = readExactLocked(body.data(), body.size(), timeout);
     if (!status.ok()) {

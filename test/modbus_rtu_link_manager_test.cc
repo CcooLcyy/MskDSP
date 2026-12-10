@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fcntl.h>
+#include <future>
 #include <memory>
 #include <poll.h>
 #include <sstream>
@@ -393,6 +394,118 @@ bool WaitForSubscriptionCreateCount(const FakeDataCenterState& state,
 }
 
 }  // 命名空间结束
+
+class ModbusRtuSerialBusRecoveryPtyTest : public ::testing::TestWithParam<grpc::StatusCode> {};
+
+// 验证：超时后的有效迟到响应、站号错误后的迟到帧尾均不会混入下一笔读取。
+TEST_P(ModbusRtuSerialBusRecoveryPtyTest, DiscardsLateBytesBeforeReadingDifferentAddress) {
+  ScopedPseudoTty pty;
+  ASSERT_TRUE(pty.ok()) << pty.error();
+
+  auto serial = MakeLinkReq("late-response", pty.slavePath().c_str(), 9600, 1).config().serial();
+  serial.set_read_timeout_ms(500);
+  ModbusRTU::SerialBus bus(serial);
+  ASSERT_TRUE(bus.Open().ok());
+
+  uint16_t firstValue = 0;
+  auto firstRead = std::async(std::launch::async, [&] {
+    return bus.ReadHoldingRegister({1, "late-response"}, 10, &firstValue);
+  });
+  std::vector<uint8_t> request;
+  ASSERT_TRUE(pty.readExact(&request, 8, 1000));
+  std::vector<uint8_t> expectedFirstRequest{1, 3, 0, 10, 0, 1};
+  ModbusRTU::SerialBus::appendCrc(&expectedFirstRequest);
+  EXPECT_EQ(request, expectedFirstRequest);
+
+  std::vector<uint8_t> lateResponse{1, 3, 2, 0, 42};
+  const bool wrongStation = GetParam() == grpc::StatusCode::UNAVAILABLE;
+  if (wrongStation) {
+    lateResponse.front() = 2;
+  }
+  ModbusRTU::SerialBus::appendCrc(&lateResponse);
+  if (wrongStation) {
+    const auto headerEnd = lateResponse.begin() + 3;
+    ASSERT_TRUE(pty.writeAll(std::vector<uint8_t>(lateResponse.begin(), headerEnd)));
+    lateResponse.erase(lateResponse.begin(), headerEnd);
+  }
+  ASSERT_EQ(firstRead.get().error_code(), GetParam());
+
+  uint16_t nextValue = 0;
+  std::promise<void> nextReadStarted;
+  auto nextReadReady = nextReadStarted.get_future();
+  auto nextRead = std::async(std::launch::async, [&] {
+    nextReadStarted.set_value();
+    return bus.ReadHoldingRegister({1, "late-response"}, 11, &nextValue);
+  });
+  ASSERT_EQ(nextReadReady.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  const bool sentDuringRecovery = pty.readExact(&request, 8, 60);
+  EXPECT_FALSE(sentDuringRecovery);
+
+  ASSERT_TRUE(pty.writeAll(lateResponse));
+  if (!sentDuringRecovery) {
+    ASSERT_TRUE(pty.readExact(&request, 8, 2000));
+  }
+  std::vector<uint8_t> expectedNextRequest{1, 3, 0, 11, 0, 1};
+  ModbusRTU::SerialBus::appendCrc(&expectedNextRequest);
+  EXPECT_EQ(request, expectedNextRequest);
+
+  std::vector<uint8_t> freshResponse{1, 3, 2, 0, 99};
+  ModbusRTU::SerialBus::appendCrc(&freshResponse);
+  ASSERT_TRUE(pty.writeAll(freshResponse));
+  const auto status = nextRead.get();
+  ASSERT_TRUE(status.ok()) << status.error_message();
+  EXPECT_EQ(nextValue, 99u);
+}
+
+INSTANTIATE_TEST_SUITE_P(TimeoutAndWrongStation, ModbusRtuSerialBusRecoveryPtyTest,
+                         ::testing::Values(grpc::StatusCode::DEADLINE_EXCEEDED, grpc::StatusCode::UNAVAILABLE));
+
+// 验证：同一串口的下一笔事务须在正常响应后的最小帧间静默时间结束后发送。
+TEST(ModbusRtuSerialBusPtyTest, WaitsForInterFrameSilenceOnSharedBus) {
+  ScopedPseudoTty pty;
+  ASSERT_TRUE(pty.ok()) << pty.error();
+
+  const auto serial = MakeLinkReq("frame-silence", pty.slavePath().c_str(), 300, 1).config().serial();
+  ModbusRTU::SerialBus bus(serial);
+  ASSERT_TRUE(bus.Open().ok());
+
+  uint16_t firstValue = 0;
+  auto firstRead = std::async(std::launch::async, [&] {
+    return bus.ReadHoldingRegister({1, "first-station"}, 10, &firstValue);
+  });
+  std::vector<uint8_t> request;
+  ASSERT_TRUE(pty.readExact(&request, 8, 1000));
+  ASSERT_EQ(request.front(), 1);
+
+  std::promise<void> writeStarted;
+  auto writeReady = writeStarted.get_future();
+  auto nextWrite = std::async(std::launch::async, [&] {
+    writeStarted.set_value();
+    return bus.WriteSingleRegister({2, "next-station"}, 10, 99);
+  });
+  ASSERT_EQ(writeReady.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+
+  std::vector<uint8_t> firstResponse{1, 3, 2, 0, 42};
+  ModbusRTU::SerialBus::appendCrc(&firstResponse);
+  const auto responseStarted = std::chrono::steady_clock::now();
+  ASSERT_TRUE(pty.writeAll(firstResponse));
+  ASSERT_TRUE(pty.readExact(&request, 1, 1000));
+  const auto observedSilence = std::chrono::steady_clock::now() - responseStarted;
+  // PTY 不按波特率发送，使用 300 baud 的 8N1 放大 3.5 字符对应的静默时间。
+  constexpr auto minimumSilence = std::chrono::microseconds(116667);
+  EXPECT_GE(observedSilence, minimumSilence);
+  EXPECT_EQ(request.front(), 2);
+  std::vector<uint8_t> writeTail;
+  ASSERT_TRUE(pty.readExact(&writeTail, 7, 1000));
+  request.insert(request.end(), writeTail.begin(), writeTail.end());
+  std::vector<uint8_t> expectedWrite{2, 6, 0, 10, 0, 99};
+  ModbusRTU::SerialBus::appendCrc(&expectedWrite);
+  EXPECT_EQ(request, expectedWrite);
+  ASSERT_TRUE(pty.writeAll(request));
+  ASSERT_TRUE(firstRead.get().ok());
+  ASSERT_TRUE(nextWrite.get().ok());
+  EXPECT_EQ(firstValue, 42u);
+}
 
 // 验证：create_only UpsertLink 会向 DataCenter 取/建 conn_id，并回填到 LinkInfo。
 TEST(ModbusRtuLinkManagerTest, UpsertLinkCreateOnlyReturnsConnId) {
