@@ -201,6 +201,57 @@ TEST(Dlt645PointTableTest, AllowsReadBlockWritePointWithSameDefinition) {
   EXPECT_TRUE(table.BlockTags().find("A") != table.BlockTags().end());
 }
 
+// 验证：追加比较 DI 时忽略十六进制字母大小写，保留已有数据，且同一 DI 可追加不同位。
+TEST(Dlt645PointTableTest, AppendRejectsAddressAndTagConflictsWithoutChangingTable) {
+  using namespace DLT645Proto;
+  DLT645::PointTable table;
+  UpsertPointTableRequest existing;
+  auto bit = MakePoint("原位点", "02ab0000", 2, DATA_TYPE_BOOL, ACCESS_READ_ONLY);
+  bit.set_bit_index(0);
+  *existing.add_points() = bit;
+  auto *existingBlock = existing.add_blocks();
+  existingBlock->set_block_di("04ab00ff");
+  existingBlock->set_block_data_len(2);
+  *existingBlock->add_items() = MakeBlockItem("原块子项", 2, DATA_TYPE_UINT16, ACCESS_READ_ONLY);
+  ASSERT_TRUE(table.Upsert(existing.points(), existing.blocks(), true).ok());
+
+  AppendPointTableRequest additions;
+  bit.set_tag("新位点");
+  bit.set_di("02AB0000");
+  bit.set_bit_index(1);
+  *additions.add_points() = bit;
+  auto *candidate = additions.add_points();
+  *candidate = bit;
+  candidate->set_tag("冲突位点");
+  candidate->set_bit_index(0);
+  EXPECT_EQ(table.Append(additions.points(), additions.blocks()).error_code(),
+            grpc::StatusCode::ALREADY_EXISTS);
+  EXPECT_FALSE(table.FindByTag("新位点").has_value());
+
+  additions.mutable_points()->RemoveLast();
+  auto *block = additions.add_blocks();
+  block->set_block_di("04AB00FF");
+  block->set_block_data_len(2);
+  *block->add_items() = MakeBlockItem("新块子项", 2, DATA_TYPE_UINT16, ACCESS_READ_ONLY);
+  EXPECT_EQ(table.Append(additions.points(), additions.blocks()).error_code(),
+            grpc::StatusCode::ALREADY_EXISTS);
+  block->set_block_di("040000FF");
+  block->mutable_items(0)->set_tag("原位点");
+  EXPECT_EQ(table.Append(additions.points(), additions.blocks()).error_code(),
+            grpc::StatusCode::ALREADY_EXISTS);
+  EXPECT_FALSE(table.FindByTag("新位点").has_value());
+
+  block->mutable_items(0)->set_tag("新块子项");
+  ASSERT_TRUE(table.Append(additions.points(), additions.blocks()).ok());
+  ASSERT_EQ(table.Blocks().size(), 2u);
+  EXPECT_EQ(table.Blocks().front().diText, "04ab00ff");
+  const auto old = table.FindByTag("原位点");
+  ASSERT_TRUE(old.has_value());
+  EXPECT_EQ(old->diText, "02ab0000");
+  EXPECT_EQ(table.Append(additions.points(), additions.blocks()).error_code(),
+            grpc::StatusCode::ALREADY_EXISTS);
+}
+
 // 验证：单点与数据块子项优先使用十进制文本，并以固定 20 位小数回显。
 TEST(Dlt645PointTableTest, DecimalEngineeringFieldsTakePriorityAndRoundTrip) {
   PointTable table;

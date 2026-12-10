@@ -44,6 +44,7 @@ public:
   grpc::Status StopLink(const std::string &connName);
   grpc::Status DeleteLink(const std::string &connName);
   grpc::Status UpsertPointTable(const DLT645Proto::UpsertPointTableRequest &request);
+  grpc::Status AppendPointTable(const DLT645Proto::AppendPointTableRequest &request);
   grpc::Status GetPointTable(const std::string &connName, DLT645Proto::PointTable *out) const;
   void LoadPersistedConfig();
   void TryAutoStartReadyLinks(std::string_view trigger);
@@ -193,6 +194,8 @@ private:
   void shutdownForDestroy() noexcept;
   void stopLinkThreadsForDestroy(const std::shared_ptr<LinkRuntime> &link) noexcept;
 
+  // 链路与点表共用整表落盘，配置写事务持有此锁直到完成。
+  std::mutex configWriteMutex_;
   mutable std::mutex mu_;
   std::unordered_map<std::string, std::shared_ptr<LinkRuntime>> linksByName_;
   std::unordered_map<std::string, uint32_t> archiveRefCountByKey_;

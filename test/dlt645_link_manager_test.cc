@@ -2452,6 +2452,117 @@ TEST(Dlt645LinkManagerTest, UpsertPointTableRejectsInvalidPoint) {
   EXPECT_EQ(st.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
+// 验证：模板批量追加识别 PCD 连接快照，保存后保留原点和数据块且连接保持停止。
+TEST(Dlt645LinkManagerTest, AppendPointTableChecksIdentityAndPersistsMixedBatch) {
+  using namespace DLT645Proto;
+  ScopedTempDir dir;
+  const auto db = dir.path() / "config.db";
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  LinkManager mgr("DLT645", db);
+  mgr.setDataCenterStub(stub);
+
+  UpsertLinkRequest linkReq;
+  *linkReq.mutable_config() = MakeValidLinkConfig("conn-template", COMM_MODE_LORA);
+  LinkInfo link;
+  ASSERT_TRUE(mgr.UpsertLink(linkReq, &link).ok());
+  AppendPointTableRequest additions;
+  additions.set_conn_name("conn-template");
+  additions.set_expected_conn_id(link.conn_id());
+  *additions.mutable_expected_link_config() = link.config();
+  *additions.add_points() = MakePointProto("新点", "02010100", 2, DATA_TYPE_UINT16);
+  auto *block = additions.add_blocks();
+  block->set_block_di("0202FF00");
+  block->set_block_data_len(2);
+  *block->add_items() = MakeBlockItemProto("新块子项", 2, DATA_TYPE_UINT16);
+  EXPECT_EQ(mgr.AppendPointTable(additions).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+
+  linkReq.mutable_config()->set_protocol_variant(PROTOCOL_VARIANT_DLT645_PCD);
+  linkReq.mutable_config()->set_device_no("01");
+  ASSERT_TRUE(mgr.UpsertLink(linkReq, &link).ok());
+  EXPECT_EQ(mgr.AppendPointTable(additions).error_code(), grpc::StatusCode::ABORTED);
+  *additions.mutable_expected_link_config() = link.config();
+
+  UpsertPointTableRequest original;
+  original.set_conn_name("conn-template");
+  *original.add_points() = MakePointProto("原点", "02010200", 2, DATA_TYPE_UINT16);
+  ASSERT_TRUE(mgr.UpsertPointTable(original).ok());
+  EXPECT_CALL(*stub, GetConnTags(_, _, _))
+      .WillOnce(Return(grpc::Status(grpc::StatusCode::NOT_FOUND, "连接标签注册表未找到")));
+  ASSERT_TRUE(mgr.AppendPointTable(additions).ok());
+  EXPECT_EQ(mgr.AppendPointTable(additions).error_code(), grpc::StatusCode::ALREADY_EXISTS);
+
+  ASSERT_TRUE(mgr.GetLink("conn-template", &link).ok());
+  EXPECT_EQ(link.state(), LINK_STATE_STOPPED);
+  PointTablesConfig persisted;
+  ASSERT_TRUE(DLT645::DLT645PointTableStore(db).Load(&persisted).ok());
+  ASSERT_EQ(persisted.point_tables_size(), 1);
+  const auto &table = persisted.point_tables(0);
+  EXPECT_EQ(table.points_size(), 2);
+  ASSERT_EQ(table.blocks_size(), 1);
+  EXPECT_EQ(table.blocks(0).items(0).tag(), "新块子项");
+}
+
+// 验证：DataCenter 同步失败时，批量追加恢复落盘配置和原标签，并保留内存点表。
+TEST(Dlt645LinkManagerTest, AppendPointTableRestoresOldTableWhenTagSyncFails) {
+  using namespace DLT645Proto;
+  ScopedTempDir dir;
+  const auto db = dir.path() / "config.db";
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  LinkManager mgr("DLT645", db);
+  mgr.setDataCenterStub(stub);
+
+  UpsertLinkRequest linkReq;
+  *linkReq.mutable_config() = MakeValidLinkConfig("conn-template-recover", COMM_MODE_LORA);
+  linkReq.mutable_config()->set_protocol_variant(PROTOCOL_VARIANT_DLT645_PCD);
+  linkReq.mutable_config()->set_device_no("01");
+  LinkInfo link;
+  ASSERT_TRUE(mgr.UpsertLink(linkReq, &link).ok());
+
+  UpsertPointTableRequest original;
+  original.set_conn_name(link.config().conn_name());
+  *original.add_points() = MakePointProto("原点", "02010200", 2, DATA_TYPE_UINT16);
+  ASSERT_TRUE(mgr.UpsertPointTable(original).ok());
+
+  EXPECT_CALL(*stub, GetConnTags(_, _, _))
+      .WillOnce([](grpc::ClientContext *, const DataCenterProto::GetConnTagsRequest &,
+                   DataCenterProto::ConnTags *out) {
+        out->add_tags("原点");
+        out->add_tags("注册表原有标签");
+        return grpc::Status::OK;
+      });
+  EXPECT_CALL(*stub, UpsertConnTags(_, _, _))
+      .WillOnce([](grpc::ClientContext *, const DataCenterProto::UpsertConnTagsRequest &req,
+                   DataCenterProto::Empty *) {
+        EXPECT_FALSE(req.replace());
+        EXPECT_EQ(req.tags_size(), 2);
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE, "标签同步失败");
+      })
+      .WillOnce([](grpc::ClientContext *, const DataCenterProto::UpsertConnTagsRequest &req,
+                   DataCenterProto::Empty *) {
+        EXPECT_TRUE(req.replace());
+        EXPECT_THAT(req.tags(), ::testing::ElementsAre("原点", "注册表原有标签"));
+        return grpc::Status::OK;
+      });
+
+  AppendPointTableRequest additions;
+  additions.set_conn_name(link.config().conn_name());
+  additions.set_expected_conn_id(link.conn_id());
+  *additions.mutable_expected_link_config() = link.config();
+  *additions.add_points() = MakePointProto("新点", "02010100", 2, DATA_TYPE_UINT16);
+  EXPECT_EQ(mgr.AppendPointTable(additions).error_code(), grpc::StatusCode::UNAVAILABLE);
+
+  DLT645Proto::PointTable live;
+  ASSERT_TRUE(mgr.GetPointTable(link.config().conn_name(), &live).ok());
+  ASSERT_EQ(live.points_size(), 1);
+  EXPECT_EQ(live.points(0).tag(), "原点");
+  PointTablesConfig persisted;
+  ASSERT_TRUE(DLT645::DLT645PointTableStore(db).Load(&persisted).ok());
+  ASSERT_EQ(persisted.point_tables_size(), 1);
+  EXPECT_EQ(persisted.point_tables(0).SerializeAsString(), live.SerializeAsString());
+}
+
 // 验证：解析响应 Base64 失败时返回错误。
 TEST(Dlt645LinkManagerTest, ParseResponsePayloadRejectsInvalidBase64) {
   LinkManager mgr("DLT645");

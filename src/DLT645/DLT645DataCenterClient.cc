@@ -118,6 +118,13 @@ grpc::Status DataCenterClient::DeleteConnection(const std::string& connName) {
   return stub->DeleteConnection(&ctx, req, &resp);
 }
 
+grpc::Status DataCenterClient::GetConnTags(uint32_t connId, DataCenterProto::ConnTags* out) {
+  DataCenterProto::GetConnTagsRequest request;
+  request.set_conn_id(connId);
+  grpc::ClientContext context;
+  return getStub()->GetConnTags(&context, request, out);
+}
+
 grpc::Status DataCenterClient::UpsertConnTags(uint32_t connId, const std::vector<std::string>& tags, bool replace) {
   if (connId == 0) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "conn_id 不能为空");

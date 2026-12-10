@@ -42,6 +42,9 @@ public:
   grpc::Status UpsertPointTable(grpc::ServerContext* context,
                                 const DLT645Proto::UpsertPointTableRequest* request,
                                 DLT645Proto::Empty* response) override;
+  grpc::Status AppendPointTable(grpc::ServerContext* context,
+                                const DLT645Proto::AppendPointTableRequest* request,
+                                DLT645Proto::Empty* response) override;
   grpc::Status GetPointTable(grpc::ServerContext* context,
                              const DLT645Proto::GetPointTableRequest* request,
                              DLT645Proto::PointTable* response) override;

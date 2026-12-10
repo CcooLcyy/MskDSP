@@ -28,6 +28,7 @@ public:
                                 const std::string& newConnName,
                                 DataCenterProto::ConnectionInfo* out);
   grpc::Status DeleteConnection(const std::string& connName);
+  grpc::Status GetConnTags(uint32_t connId, DataCenterProto::ConnTags* out);
   grpc::Status UpsertConnTags(uint32_t connId, const std::vector<std::string>& tags, bool replace);
   grpc::Status GetLatest(uint32_t connId, const std::vector<std::string>& tags, DataCenterProto::GetLatestResponse* out);
 

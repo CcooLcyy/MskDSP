@@ -214,6 +214,28 @@ grpc::Status DLT645GrpcServiceImpl::UpsertPointTable(grpc::ServerContext*,
   return status;
 }
 
+grpc::Status DLT645GrpcServiceImpl::AppendPointTable(grpc::ServerContext*,
+                                                     const DLT645Proto::AppendPointTableRequest* request,
+                                                     DLT645Proto::Empty*) {
+  if (module_ == nullptr) {
+    LOG_ERROR("DLT645 服务未就绪");
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
+  }
+  if (request == nullptr) {
+    LOG_ERROR("DLT645 AppendPointTable 请求为空");
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求为空");
+  }
+  auto status = module_->linkManager().AppendPointTable(*request);
+  if (status.ok()) {
+    LOG_INFO("DLT645 模板点表追加成功: conn_name={}, 单点数={}, 数据块数={}",
+             request->conn_name(), request->points_size(), request->blocks_size());
+  } else {
+    LOG_WARNING("DLT645 模板点表追加失败: conn_name={}, 单点数={}, 数据块数={}, 原因={}",
+                request->conn_name(), request->points_size(), request->blocks_size(), status.error_message());
+  }
+  return status;
+}
+
 grpc::Status DLT645GrpcServiceImpl::GetPointTable(grpc::ServerContext*,
                                                   const DLT645Proto::GetPointTableRequest* request,
                                                   DLT645Proto::PointTable* response) {

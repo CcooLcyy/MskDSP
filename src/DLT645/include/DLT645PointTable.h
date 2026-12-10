@@ -49,6 +49,8 @@ public:
   grpc::Status Upsert(const google::protobuf::RepeatedPtrField<DLT645Proto::Point>& points,
                       const google::protobuf::RepeatedPtrField<DLT645Proto::Block>& blocks,
                       bool replace);
+  grpc::Status Append(const google::protobuf::RepeatedPtrField<DLT645Proto::Point>& points,
+                      const google::protobuf::RepeatedPtrField<DLT645Proto::Block>& blocks);
   std::optional<Point> FindByTag(const std::string& tag) const;
   std::vector<Point> Points() const;
   const std::vector<Block>& Blocks() const;

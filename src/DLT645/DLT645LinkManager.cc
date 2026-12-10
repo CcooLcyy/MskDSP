@@ -512,6 +512,7 @@ void LinkManager::stopLinkThreadsForDestroy(const std::shared_ptr<LinkRuntime> &
 }
 
 void LinkManager::LoadPersistedConfig() {
+  std::unique_lock writeLock(configWriteMutex_);
   if (shuttingDown_.load(std::memory_order_acquire)) {
     LOG_WARNING("DLT645 跳过加载本地持久化配置: 原因=模块正在销毁");
     return;
@@ -686,6 +687,7 @@ void LinkManager::LoadPersistedConfig() {
   }
 
   LOG_INFO("DLT645 本地持久化配置加载完成: 链路数={}", linksSnapshot.links_size());
+  writeLock.unlock();
   TryAutoStartReadyLinks("持久化恢复完成后");
 }
 
@@ -775,6 +777,7 @@ grpc::Status LinkManager::UpsertLink(const DLT645Proto::UpsertLinkRequest &reque
   const auto connName = normalized.conn_name();
   LOG_INFO("DLT645 开始创建或更新链路配置: conn_name={}, create_only={}", connName, request.create_only());
 
+  std::lock_guard writeLock(configWriteMutex_);
   DLT645Proto::LinksConfig linksConfig;
   DLT645Proto::PointTablesConfig pointTablesConfig;
   DLT645Proto::LinkInfo info;
@@ -970,6 +973,7 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
     return status;
   }
 
+  std::lock_guard writeLock(configWriteMutex_);
   uint32_t expectedConnId = 0;
   bool reservedRenameName = false;
   DLT645Proto::LinksConfig linksConfig;
@@ -1447,6 +1451,7 @@ grpc::Status LinkManager::DeleteLink(const std::string &connName) {
     return status;
   }
 
+  std::lock_guard writeLock(configWriteMutex_);
   status = StopLink(connName);
   if (!status.ok() && status.error_code() != grpc::StatusCode::NOT_FOUND) {
     return status;
@@ -1500,6 +1505,7 @@ grpc::Status LinkManager::UpsertPointTable(const DLT645Proto::UpsertPointTableRe
     return status;
   }
 
+  std::lock_guard writeLock(configWriteMutex_);
   PointTable current;
   uint32_t connId = 0;
   std::jthread archiveRetryThread;
@@ -1553,6 +1559,96 @@ grpc::Status LinkManager::UpsertPointTable(const DLT645Proto::UpsertPointTableRe
     return status;
   }
   LOG_INFO("DLT645 点表配置更新成功，当前不会自动启动链路连接功能，等待显式调用 StartLink: conn_name={}", request.conn_name());
+  return grpc::Status::OK;
+}
+
+grpc::Status LinkManager::AppendPointTable(const DLT645Proto::AppendPointTableRequest &request) {
+  const auto &connName = request.conn_name();
+  auto status = validateConnName(connName);
+  if (!status.ok()) {
+    return status;
+  }
+  if (!request.expected_conn_id() || !request.has_expected_link_config()) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "追加点表必须提供连接 ID 和完整连接配置");
+  }
+
+  std::lock_guard writeLock(configWriteMutex_);
+  std::shared_ptr<LinkRuntime> link;
+  {
+    std::lock_guard lock(mu_);
+    auto it = linksByName_.find(connName);
+    if (it == linksByName_.end()) {
+      return grpc::Status(grpc::StatusCode::NOT_FOUND, "连接不存在");
+    }
+    link = it->second;
+  }
+
+  std::lock_guard requestLock(link->requestMutex);
+  PointTable next;
+  DLT645Proto::PointTablesConfig previousConfig;
+  {
+    std::lock_guard lock(mu_);
+    if (shuttingDown_.load(std::memory_order_acquire)) {
+      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块正在关闭");
+    }
+    if (link->connId != request.expected_conn_id() ||
+        link->config.SerializeAsString() != request.expected_link_config().SerializeAsString()) {
+      return grpc::Status(grpc::StatusCode::ABORTED, "连接身份或配置已变化，请刷新点表后重试");
+    }
+    if (link->config.protocol_variant() != DLT645Proto::PROTOCOL_VARIANT_DLT645_PCD) {
+      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "仅支持向 PCD 连接追加模板点表");
+    }
+    if (link->state != DLT645Proto::LINK_STATE_STOPPED || link->archiveRetrying) {
+      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "追加点表前请停止链路及后台档案重试");
+    }
+    next = link->pointTable;
+    previousConfig = dumpPointTablesConfigLocked();
+  }
+
+  status = next.Append(request.points(), request.blocks());
+  if (!status.ok()) {
+    return status;
+  }
+
+  DataCenterProto::ConnTags previousRegistry;
+  status = dataCenter_.GetConnTags(link->connId, &previousRegistry);
+  if (!status.ok() && status.error_code() != grpc::StatusCode::NOT_FOUND) {
+    return status;
+  }
+  const auto previousTags = status.ok()
+      ? std::vector<std::string>(previousRegistry.tags().begin(), previousRegistry.tags().end())
+      : link->pointTable.Tags();
+
+  auto nextConfig = previousConfig;
+  auto *tables = nextConfig.mutable_point_tables();
+  auto existingTable = std::find_if(tables->begin(), tables->end(), [&connName](const auto &table) {
+    return table.conn_name() == connName;
+  });
+  next.ToProto(connName, existingTable == tables->end() ? tables->Add() : &*existingTable);
+  status = savePointTablesConfig(nextConfig);
+  if (!status.ok()) {
+    return status;
+  }
+
+  status = dataCenter_.UpsertConnTags(link->connId, next.Tags(), false);
+  if (!status.ok()) {
+    const auto restoreConfig = savePointTablesConfig(previousConfig);
+    const auto restoreTags = dataCenter_.UpsertConnTags(link->connId, previousTags, true);
+    if (!restoreConfig.ok() || !restoreTags.ok()) {
+      LOG_ERROR("DLT645 追加点表失败且未能完整恢复: conn_name={}, 同步标签={}, 恢复点表={}, 恢复标签={}",
+                connName, status.error_message(), restoreConfig.error_message(), restoreTags.error_message());
+      return grpc::Status(grpc::StatusCode::INTERNAL, "追加点表失败且未能完整恢复原配置，请检查下位机日志");
+    }
+    LOG_WARNING("DLT645 追加点表同步标签失败，已恢复原配置: conn_name={}, 原因={}",
+                connName, status.error_message());
+    return status;
+  }
+
+  {
+    std::lock_guard lock(mu_);
+    link->pointTable = std::move(next);
+    link->pointTableConfigured = true;
+  }
   return grpc::Status::OK;
 }
 
@@ -1816,6 +1912,7 @@ grpc::Status LinkManager::maybeAutoStartLink(const std::string &connName, std::s
 }
 
 void LinkManager::autoStartEligibleLinks(std::string_view trigger) {
+  std::lock_guard writeLock(configWriteMutex_);
   if (shuttingDown_.load(std::memory_order_acquire)) {
     LOG_INFO("DLT645 跳过批量自动启动连接: 触发来源={}, 原因=模块正在销毁", trigger);
     return;

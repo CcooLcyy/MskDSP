@@ -39,6 +39,29 @@ bool validateBitPosition(uint32_t dataLen, uint32_t byteIndex, uint32_t bitIndex
   return byteIndex < dataLen && bitIndex < 8;
 }
 
+std::string normalizeDi(std::string di) {
+  for (auto& ch : di) {
+    if (ch >= 'a' && ch <= 'f') {
+      ch = static_cast<char>(ch - 'a' + 'A');
+    }
+  }
+  return di;
+}
+
+struct DiPoint {
+  uint32_t dataLen;
+  uint32_t byteIndex;
+  std::optional<uint32_t> bitIndex;
+};
+
+template <typename Point>
+bool hasValidAppendType(const Point& point) {
+  return DLT645Proto::DataType_IsValid(point.type()) &&
+      DLT645Proto::AccessMode_IsValid(point.access()) &&
+      (point.type() == DLT645Proto::DATA_TYPE_BOOL ||
+       (!point.has_byte_index() && !point.has_bit_index()));
+}
+
 std::expected<mskdsp::numeric::Decimal20, mskdsp::numeric::DecimalError>
 pointDecimal(std::string_view decimalText, double legacyValue) {
   return mskdsp::numeric::ParseConfiguredDecimal(decimalText, legacyValue);
@@ -107,6 +130,71 @@ grpc::Status PointTable::Upsert(const google::protobuf::RepeatedPtrField<DLT645P
     }
   }
   return grpc::Status::OK;
+}
+
+grpc::Status PointTable::Append(
+    const google::protobuf::RepeatedPtrField<DLT645Proto::Point>& points,
+    const google::protobuf::RepeatedPtrField<DLT645Proto::Block>& blocks) {
+  if (points.empty() && blocks.empty()) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "没有要追加的单点或数据块");
+  }
+
+  std::unordered_set<std::string> tags = blockTags_;
+  std::unordered_map<std::string, std::vector<DiPoint>> pointsByDi;
+  for (const auto& [tag, point] : byTag_) {
+    tags.insert(tag);
+    pointsByDi[normalizeDi(point.diText)].push_back(
+        {point.dataLen, point.byteIndex.value_or(0),
+         point.type == DLT645Proto::DATA_TYPE_BOOL ? point.bitIndex : std::nullopt});
+  }
+  std::unordered_set<std::string> blockDis;
+  for (const auto& block : blocks_) {
+    blockDis.insert(normalizeDi(block.diText));
+  }
+
+  for (const auto& point : points) {
+    if (!hasValidAppendType(point)) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "单点类型、访问属性或位索引非法");
+    }
+    if (!tags.insert(point.tag()).second) {
+      return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "点位标签已存在: " + point.tag());
+    }
+    auto di = normalizeDi(point.di());
+    if (blockDis.contains(di)) {
+      return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "单点 DI 已被数据块使用: " + di);
+    }
+    const DiPoint candidate{
+        point.data_len(), point.byte_index(),
+        isBitBool(point) ? std::optional<uint32_t>(point.bit_index()) : std::nullopt};
+    auto& existingPoints = pointsByDi[di];
+    for (const auto& existing : existingPoints) {
+      if (!candidate.bitIndex || !existing.bitIndex ||
+          (candidate.byteIndex == existing.byteIndex && candidate.bitIndex == existing.bitIndex)) {
+        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "单点 DI 或位位置已存在: " + di);
+      }
+      if (candidate.dataLen != existing.dataLen) {
+        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "同 DI 位点的字节数冲突: " + di);
+      }
+    }
+    existingPoints.push_back(candidate);
+  }
+
+  for (const auto& block : blocks) {
+    auto di = normalizeDi(block.block_di());
+    if (pointsByDi.contains(di) || !blockDis.insert(di).second) {
+      return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "数据块 DI 或同地址单点已存在: " + di);
+    }
+    for (const auto& item : block.items()) {
+      if (!hasValidAppendType(item) || item.access() != DLT645Proto::ACCESS_READ_ONLY) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "数据块子项类型、访问属性或位索引非法");
+      }
+      if (!tags.insert(item.tag()).second) {
+        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "数据块子项标签已存在: " + item.tag());
+      }
+    }
+  }
+
+  return Upsert(points, blocks, false);
 }
 
 std::optional<PointTable::Point> PointTable::FindByTag(const std::string& tag) const {
@@ -372,7 +460,7 @@ grpc::Status PointTable::validateBlock(const DLT645Proto::Block& block) {
   if (block.items_size() == 0) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "数据块 items 不能为空");
   }
-  uint32_t totalLen = 0;
+  uint64_t totalLen = 0;
   for (const auto& item : block.items()) {
     auto status = validateBlockItem(item);
     if (!status.ok()) {
