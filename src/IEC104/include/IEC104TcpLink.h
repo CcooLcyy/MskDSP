@@ -22,6 +22,8 @@
 
 namespace IEC104 {
 
+class FrameCapture;
+
 struct PointValue {
   uint32_t ioa = 0;
   IEC104Proto::PointType type = IEC104Proto::POINT_TYPE_UNSPECIFIED;
@@ -71,7 +73,8 @@ public:
   using AlarmRaisedCallback = std::function<void(mskdsp::alarm::Kind)>;
   using StartDtCallback = std::function<void()>;
 
-  explicit TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming = {});
+  explicit TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming = {},
+                   std::shared_ptr<FrameCapture> frameCapture = {});
   ~TcpLink();
 
   TcpLink(const TcpLink&) = delete;
@@ -126,6 +129,7 @@ private:
 
   IEC104Proto::LinkConfig config_;
   const LinkAlarmTiming alarmTiming_;
+  const std::shared_ptr<FrameCapture> frameCapture_;
   mutable std::mutex mu_;
   std::jthread thread_;
 

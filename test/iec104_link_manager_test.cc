@@ -178,7 +178,7 @@ TEST(IEC104LinkManagerTest, UpsertLinkCreateOnlyRejectsWhenDataCenterAlreadyHasK
   EXPECT_EQ(st.error_code(), grpc::StatusCode::ALREADY_EXISTS);
 }
 
-// 验证：DeleteLink 会调用 DataCenter.DeleteConnection，并移除本地 link 配置。
+// 验证：DeleteLink 会调用 DataCenter.DeleteConnection，移除本地配置并关闭报文订阅。
 TEST(IEC104LinkManagerTest, DeleteLinkCallsDataCenterDeleteAndRemovesLocal) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
@@ -190,9 +190,16 @@ TEST(IEC104LinkManagerTest, DeleteLinkCallsDataCenterDeleteAndRemovesLocal) {
   IEC104Proto::LinkInfo info;
   ASSERT_TRUE(mgr.UpsertLink(req, &info).ok());
   ASSERT_TRUE(state.HasConnection("IEC104", "conn-del"));
+  std::shared_ptr<IEC104::FrameCapture> capture;
+  ASSERT_TRUE(mgr.GetFrameCapture("conn-del", capture).ok());
+  auto subscription = capture->Subscribe();
+  ASSERT_TRUE(subscription);
+  capture->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 2>{0x68, 0x00});
 
   ASSERT_TRUE(mgr.DeleteLink("conn-del").ok());
   EXPECT_FALSE(state.HasConnection("IEC104", "conn-del"));
+  EXPECT_FALSE(capture->Subscribe());
+  EXPECT_FALSE(subscription->Read([] { return true; }));
 
   IEC104Proto::LinkInfo got;
   auto st = mgr.GetLink("conn-del", &got);
@@ -468,7 +475,7 @@ TEST(IEC104LinkManagerTest, UpsertLinkUpdateKeepsStoppedWhenPointTableReady) {
   EXPECT_TRUE(got.last_error().empty());
 }
 
-// 验证：RenameLink 成功后保留 conn_id，旧名字失效，新名字可继续操作点表与启停。
+// 验证：RenameLink 保留 conn_id，关闭旧名报文订阅，新名仍可操作点表与启停。
 TEST(IEC104LinkManagerTest, RenameLinkKeepsConnIdAndMovesPointTable) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
@@ -480,6 +487,11 @@ TEST(IEC104LinkManagerTest, RenameLinkKeepsConnIdAndMovesPointTable) {
   auto createReq = MakeServerLinkReq("conn-old", "0.0.0.0", port);
   IEC104Proto::LinkInfo created;
   ASSERT_TRUE(mgr.UpsertLink(createReq, &created).ok());
+
+  std::shared_ptr<IEC104::FrameCapture> oldCapture;
+  ASSERT_TRUE(mgr.GetFrameCapture("conn-old", oldCapture).ok());
+  auto oldSubscription = oldCapture->Subscribe();
+  ASSERT_TRUE(oldSubscription);
 
   IEC104Proto::UpsertPointTableRequest ptReq;
   ptReq.set_conn_name("conn-old");
@@ -509,6 +521,14 @@ TEST(IEC104LinkManagerTest, RenameLinkKeepsConnIdAndMovesPointTable) {
 
   IEC104Proto::LinkInfo renamed;
   ASSERT_TRUE(mgr.RenameLink("conn-old", "conn-new", &renamed).ok());
+  EXPECT_FALSE(oldCapture->Subscribe());
+  std::shared_ptr<IEC104::FrameCapture> newCapture;
+  ASSERT_TRUE(mgr.GetFrameCapture("conn-new", newCapture).ok());
+  auto newSubscription = newCapture->Subscribe();
+  ASSERT_TRUE(newSubscription);
+  newCapture->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 2>{0x68, 0x00});
+  EXPECT_FALSE(oldSubscription->Read([] { return true; }));
+  EXPECT_TRUE(newSubscription->Read([] { return true; }));
   EXPECT_EQ(renamed.conn_id(), created.conn_id());
   EXPECT_EQ(renamed.config().conn_name(), "conn-new");
   ASSERT_TRUE(mgr.GetSimulationPeriodicStatus("conn-new", &periodicStatus).ok());

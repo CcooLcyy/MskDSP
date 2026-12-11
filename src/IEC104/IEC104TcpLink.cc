@@ -91,8 +91,9 @@ grpc::Status parseEndpoint(const IEC104Proto::Endpoint& ep, bool allowAny, tcp::
 }
 }  // namespace
 
-TcpLink::TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming) :
-  config_(normalizeConfig(config)), alarmTiming_(alarmTiming) {}
+TcpLink::TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming,
+                 std::shared_ptr<FrameCapture> frameCapture) :
+  config_(normalizeConfig(config)), alarmTiming_(alarmTiming), frameCapture_(std::move(frameCapture)) {}
 
 TcpLink::~TcpLink() {
   Stop();
@@ -183,7 +184,11 @@ void TcpLink::Stop() {
 
   {
     std::lock_guard<std::mutex> lock(mu_);
-    session_.reset();
+    if (session_) {
+      // io_ 已停止，未完成的会话不会再回调断开状态。
+      session_->recordFrameDisconnect();
+      session_.reset();
+    }
     currentSessionTransferring_ = false;
     alarmTimer_.cancel();
     acceptor_.reset();
@@ -425,7 +430,7 @@ void TcpLink::startAccept() {
                remote.port());
     }
 
-    auto newSession = std::make_shared<TcpSession>(io_, config_, false);
+    auto newSession = std::make_shared<TcpSession>(io_, config_, false, frameCapture_);
     setSession(newSession);
     newSession->Start(std::move(socket));
 
@@ -490,7 +495,7 @@ void TcpLink::startConnect() {
                  remote.address().to_string(),
                  remote.port());
       }
-      auto newSession = std::make_shared<TcpSession>(io_, config_, true);
+      auto newSession = std::make_shared<TcpSession>(io_, config_, true, frameCapture_);
       setSession(newSession);
       newSession->Start(std::move(*sock));
     });

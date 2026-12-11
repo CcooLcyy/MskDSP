@@ -63,7 +63,8 @@ public:
   using ConnectionStateCallback = std::function<void(IEC104Proto::ConnectionState)>;
   using DataTransferCallback = std::function<void(bool)>;
 
-  TcpSession(boost::asio::io_context& io, IEC104Proto::LinkConfig config, bool isClient);
+  TcpSession(boost::asio::io_context& io, IEC104Proto::LinkConfig config, bool isClient,
+             std::shared_ptr<FrameCapture> frameCapture = {});
   ~TcpSession();
 
   void Start(boost::asio::ip::tcp::socket socket);
@@ -95,6 +96,7 @@ public:
   void SetClosedCallback(std::function<void()> cb);
 
 private:
+  friend class TcpLink;
   enum class FrameType { I, S, U };
   enum class UFrameType : uint8_t {
     STARTDT_ACT = 0x07,
@@ -126,6 +128,7 @@ private:
   IEC104Proto::LinkConfig config_;
   bool isClient_;
   Apci apci_;
+  const std::shared_ptr<FrameCapture> frameCapture_;
   uint16_t sendSeq_ = 0;
   uint16_t sendAckedSeq_ = 0;
   uint16_t recvSeqExpected_ = 0;
@@ -190,6 +193,7 @@ private:
   std::unordered_map<uint32_t, std::shared_ptr<boost::asio::steady_timer>> outgoingRemoteControlTimersByIoa_;
   bool pointWithTime_ = false;
 
+  void recordFrameDisconnect() const;
   void handleRead();
   void handleFrame(const std::vector<uint8_t>& apdu);
   void handleIFrame(const std::vector<uint8_t>& apdu);

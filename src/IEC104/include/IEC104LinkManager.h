@@ -20,6 +20,7 @@
 
 #include "IEC104.pb.h"
 #include "IEC104DataCenterClient.h"
+#include "IEC104FrameCapture.h"
 #include "IEC104PointTable.h"
 #include "IEC104ReportPolicy.hpp"
 #include "IEC104SimulationPeriodic.hpp"
@@ -43,6 +44,7 @@ public:
   grpc::Status UpsertLink(const IEC104Proto::UpsertLinkRequest &request, IEC104Proto::LinkInfo *out);
   grpc::Status RenameLink(const std::string &oldConnName, const std::string &newConnName, IEC104Proto::LinkInfo *out);
   grpc::Status GetLink(const std::string &connName, IEC104Proto::LinkInfo *out) const;
+  grpc::Status GetFrameCapture(const std::string &connName, std::shared_ptr<FrameCapture>& out) const;
   grpc::Status ListLinks(IEC104Proto::ListLinksResponse *out) const;
   grpc::Status StartLink(const std::string &connName);
   grpc::Status StopLink(const std::string &connName);
@@ -111,6 +113,7 @@ private:
     // 配置切换后需主动恢复的点；每次激活取最新快照，后续点表更新过滤已删除或非上报点。
     std::unordered_set<std::string> fixedRefreshTags;
 
+    std::shared_ptr<FrameCapture> frameCapture = std::make_shared<FrameCapture>();
     std::unique_ptr<TcpLink> transport;
 
     std::shared_ptr<grpc::ClientContext> dcSubscribeContext;

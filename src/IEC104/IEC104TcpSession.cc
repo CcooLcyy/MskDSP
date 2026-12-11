@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <boost/asio/error.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/read_until.hpp>
 #include <boost/asio/write.hpp>
@@ -14,6 +15,7 @@
 #include <string>
 #include <utility>
 
+#include "IEC104FrameCapture.h"
 #include "Logger.h"
 
 namespace IEC104 {
@@ -128,7 +130,8 @@ std::string bytesToHex(const std::vector<uint8_t> &data) {
 }
 }  // namespace
 
-TcpSession::TcpSession(boost::asio::io_context &io, IEC104Proto::LinkConfig config, bool isClient) :
+TcpSession::TcpSession(boost::asio::io_context &io, IEC104Proto::LinkConfig config, bool isClient,
+                       std::shared_ptr<FrameCapture> frameCapture) :
   io_(io),
   socket_(io),
   buffer_(),
@@ -139,7 +142,8 @@ TcpSession::TcpSession(boost::asio::io_context &io, IEC104Proto::LinkConfig conf
   pointFlushTimer_(io),
   config_(std::move(config)),
   isClient_(isClient),
-  apci_(parseApci(config_.apci())) {
+  apci_(parseApci(config_.apci())),
+  frameCapture_(std::move(frameCapture)) {
   initPointBatchSettings();
 }
 
@@ -213,7 +217,10 @@ void TcpSession::Stop() {
     self->sendUnacked_ = 0;
     self->ackPending_ = false;
     self->recvSinceLastAck_ = 0;
-    self->writeQueue_.clear();
+    // 异步写入完成前，套接字仍引用队首报文的缓冲区。
+    if (!self->writing_) {
+      self->writeQueue_.clear();
+    }
     self->pendingControlAsdu_.clear();
     self->pendingAsdu_.clear();
     self->sentIFrameSoeSequences_.clear();
@@ -224,7 +231,6 @@ void TcpSession::Stop() {
     self->pointPending_.clear();
     self->pointFlushScheduled_ = false;
     self->clearRemoteControlState();
-    self->writing_ = false;
     self->testFramePending_ = false;
     self->setConnectionState(IEC104Proto::CONNECTION_STATE_DISCONNECTED);
     if (onClosed) {
@@ -652,6 +658,12 @@ void TcpSession::handleRead() {
         is.read(reinterpret_cast<char *>(apdu.data()), static_cast<std::streamsize>(length));
 
         LOG_INFO("IEC104 报文接收: conn_name={}, 角色={}, 长度={}, 数据={}", self->config_.conn_name(), self->isClient_ ? "客户端" : "服务端", apdu.size(), bytesToHex(apdu));
+        if (self->frameCapture_ && self->frameCapture_->HasSubscribers()) {
+          // 匹配器跳过同步前缀字节，报文记录只包含完整 APDU。
+          const auto start = std::find(apdu.begin(), apdu.end(), kApduStart);
+          self->frameCapture_->Publish(IEC104Proto::FRAME_EVENT_KIND_RX,
+                                       std::span<const uint8_t>(start, apdu.end()));
+        }
         self->handleFrame(apdu);
         self->handleRead();
       });
@@ -1531,11 +1543,23 @@ void TcpSession::doWrite() {
       socket_, boost::asio::buffer(writeQueue_.front()), [self](const boost::system::error_code &ec, std::size_t) {
         self->writing_ = false;
         if (ec) {
-          LOG_WARNING("IEC104 写入失败: conn_name={}, 错误={}", self->config_.conn_name(), ec.message());
+          const auto detail = ec.message();
+          LOG_WARNING("IEC104 写入失败: conn_name={}, 错误={}", self->config_.conn_name(), detail);
+          if (self->frameCapture_ && ec != boost::asio::error::operation_aborted) {
+            self->frameCapture_->Publish(IEC104Proto::FRAME_EVENT_KIND_WRITE_ERROR, {}, detail);
+          }
+          self->writeQueue_.clear();
           self->Stop();
           return;
         }
+        if (self->frameCapture_) {
+          self->frameCapture_->Publish(IEC104Proto::FRAME_EVENT_KIND_TX, self->writeQueue_.front());
+        }
         self->writeQueue_.pop_front();
+        if (self->closing_) {
+          self->writeQueue_.clear();
+          return;
+        }
         self->doWrite();
       });
 }
@@ -2274,9 +2298,18 @@ void TcpSession::onT3Timeout(const boost::system::error_code &ec) {
   restartT3();
 }
 
+void TcpSession::recordFrameDisconnect() const {
+  if (frameCapture_ && connectionState_ == IEC104Proto::CONNECTION_STATE_CONNECTED) {
+    frameCapture_->Publish(IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED, {}, "TCP 会话已断开");
+  }
+}
+
 void TcpSession::setConnectionState(IEC104Proto::ConnectionState state) {
   if (connectionState_ == state) {
     return;
+  }
+  if (state == IEC104Proto::CONNECTION_STATE_DISCONNECTED) {
+    recordFrameDisconnect();
   }
   connectionState_ = state;
   LOG_INFO("IEC104 TCP 会话连接状态变化: conn_name={}, 状态={}",

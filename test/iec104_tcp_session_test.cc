@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "IEC104LibInfo.h"
+#include "IEC104FrameCapture.h"
 #include "IEC104TcpSession.h"
 #include "ThreadUtil.hpp"
 
@@ -349,6 +350,106 @@ TEST(IEC104TcpSessionTest, ConnectionStateCallbackTracksStartAndStop) {
   ASSERT_EQ(disconnected.wait_for(std::chrono::milliseconds(1000)), std::future_status::ready);
   EXPECT_EQ(disconnected.get(), IEC104Proto::CONNECTION_STATE_DISCONNECTED);
   io->stop();
+}
+
+// 验证会话采集完整收发 APDU，断开后仍能通过原订阅接收重建会话的报文。
+TEST(IEC104TcpSessionTest, CapturesApduAndPersistsSubscriptionAcrossSessions) {
+  auto capture = std::make_shared<IEC104::FrameCapture>();
+  auto subscription = capture->Subscribe();
+  auto anotherCapture = std::make_shared<IEC104::FrameCapture>();
+  auto otherSubscription = anotherCapture->Subscribe();
+  anotherCapture->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 2>{0x68, 0x00});
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto io = std::make_shared<boost::asio::io_context>();
+    auto sockets = MakeConnectedSockets(*io);
+    auto config = MakeConfig("frame-monitor", IEC104Proto::ROLE_SERVER, 2, 2, 1, 5, 8);
+    auto session = std::make_shared<IEC104::TcpSession>(*io, config, false, capture);
+    session->Start(std::move(sockets.session_socket));
+
+    const auto request = BuildUFrame(kUStartDtAct);
+    boost::asio::write(sockets.peer_socket, boost::asio::buffer(request));
+    io->run_for(std::chrono::milliseconds(100));
+    const auto response = ReadApduWithTimeout(sockets.peer_socket, std::chrono::milliseconds(1000), "STARTDT_CON");
+    ASSERT_EQ(response, BuildUFrame(kUStartDtCon));
+    session->Stop();
+    io->run();
+
+    const auto stopWaiting = [] { return true; };
+    auto rx = subscription->Read(stopWaiting);
+    ASSERT_TRUE(rx);
+    EXPECT_EQ(rx->kind(), IEC104Proto::FRAME_EVENT_KIND_RX);
+    EXPECT_EQ(rx->apdu(), std::string(request.begin(), request.end()));
+    EXPECT_GT(rx->timestamp_ms(), 0);
+    auto tx = subscription->Read(stopWaiting);
+    ASSERT_TRUE(tx);
+    EXPECT_EQ(tx->kind(), IEC104Proto::FRAME_EVENT_KIND_TX);
+    EXPECT_EQ(tx->apdu(), std::string(response.begin(), response.end()));
+    auto disconnected = subscription->Read(stopWaiting);
+    ASSERT_TRUE(disconnected);
+    EXPECT_EQ(disconnected->kind(), IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED);
+    EXPECT_FALSE(subscription->Read(stopWaiting));
+  }
+
+  auto otherRx = otherSubscription->Read([] { return true; });
+  ASSERT_TRUE(otherRx);
+  EXPECT_EQ(otherRx->apdu(), (std::string{static_cast<char>(0x68), 0x00}));
+  EXPECT_FALSE(otherSubscription->Read([] { return true; }));
+}
+
+// 验证套接字写入失败产生独立的错误和断开事件，且不会生成发送成功事件。
+TEST(IEC104TcpSessionTest, FrameCaptureReportsWriteFailureSeparatelyFromDisconnect) {
+  boost::asio::io_context io;
+  auto sockets = MakeConnectedSockets(io);
+  auto capture = std::make_shared<IEC104::FrameCapture>();
+  auto subscription = capture->Subscribe();
+  auto config = MakeConfig("failed-write-monitor", IEC104Proto::ROLE_CLIENT, 2, 2, 1, 5, 8);
+  auto session = std::make_shared<IEC104::TcpSession>(io, config, true, capture);
+  sockets.session_socket.shutdown(tcp::socket::shutdown_send);
+  session->Start(std::move(sockets.session_socket));
+  io.run_for(std::chrono::milliseconds(500));
+
+  const auto stopWaiting = [] { return true; };
+  auto failedWrite = subscription->Read(stopWaiting);
+  ASSERT_TRUE(failedWrite);
+  EXPECT_EQ(failedWrite->kind(), IEC104Proto::FRAME_EVENT_KIND_WRITE_ERROR);
+  EXPECT_FALSE(failedWrite->detail().empty());
+  EXPECT_TRUE(failedWrite->apdu().empty());
+  auto disconnected = subscription->Read(stopWaiting);
+  ASSERT_TRUE(disconnected);
+  EXPECT_EQ(disconnected->kind(), IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED);
+  EXPECT_FALSE(subscription->Read(stopWaiting));
+}
+
+// 验证慢订阅只保留有界数量的最近记录，丢帧数按次报告且不会影响已跟上的订阅。
+TEST(IEC104TcpSessionTest, FrameCaptureReportsOnlyOverwrittenFramesForSlowReader) {
+  auto capture = std::make_shared<IEC104::FrameCapture>();
+  auto slow = capture->Subscribe();
+  auto fast = capture->Subscribe();
+  const auto stopWaiting = [] { return true; };
+
+  for (size_t index = 0; index < IEC104::FrameCapture::kQueueCapacity + 3; ++index) {
+    capture->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 1>{static_cast<uint8_t>(index)});
+    auto event = fast->Read(stopWaiting);
+    ASSERT_TRUE(event);
+    EXPECT_EQ(event->kind(), IEC104Proto::FRAME_EVENT_KIND_RX);
+  }
+  auto dropped = slow->Read(stopWaiting);
+  ASSERT_TRUE(dropped);
+  EXPECT_EQ(dropped->kind(), IEC104Proto::FRAME_EVENT_KIND_DROPPED);
+  EXPECT_EQ(dropped->dropped_count(), 3u);
+  auto oldest = slow->Read(stopWaiting);
+  ASSERT_TRUE(oldest);
+  EXPECT_EQ(oldest->kind(), IEC104Proto::FRAME_EVENT_KIND_RX);
+  EXPECT_EQ(oldest->apdu(), std::string(1, '\x03'));
+
+  for (size_t index = 1; index < IEC104::FrameCapture::kQueueCapacity; ++index) {
+    auto event = slow->Read(stopWaiting);
+    ASSERT_TRUE(event);
+    EXPECT_EQ(event->kind(), IEC104Proto::FRAME_EVENT_KIND_RX);
+  }
+  EXPECT_FALSE(slow->Read(stopWaiting));
+  EXPECT_FALSE(fast->Read(stopWaiting));
 }
 
 // 验证 t3 发送 TESTFR_ACT 后，未收到 TESTFR_CON 会在下一次 t3 超时时关闭会话并回调断开状态。

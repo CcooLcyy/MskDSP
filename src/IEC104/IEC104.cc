@@ -39,7 +39,10 @@ IEC104::IEC104() :
   linkManager_(IEC104LibInfo.LIB_NAME, "./conf/config.db") {
   initLibInfo(IEC104LibInfo);
 }
-IEC104::~IEC104() {}
+IEC104::~IEC104() {
+  iec104Service_->StopFrameSubscriptions();
+  shutdownServers();
+}
 void IEC104::start(std::stop_token stopToken) {
   LOG_INFO("IEC104 模块启动");
   iec104Service_->getIEC104(this);
@@ -55,6 +58,7 @@ void IEC104::start(std::stop_token stopToken) {
       linkManager_.RetryPendingServerBinds(stopToken);
     }
   }
+  iec104Service_->StopFrameSubscriptions();
   linkManager_.CancelPendingServerBinds();
   linkManager_.StopSimulationPeriodicReports();
   LOG_INFO("IEC104 模块停止");

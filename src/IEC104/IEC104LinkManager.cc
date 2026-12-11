@@ -122,6 +122,9 @@ bool LinkManager::LinkRuntime::CancelServerBindRetry() {
 }
 
 LinkManager::LinkRuntime::~LinkRuntime() {
+  if (frameCapture) {
+    frameCapture->Close();
+  }
   if (!transport) {
     return;
   }
@@ -1129,6 +1132,7 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
       return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "conn_name 已存在");
     }
 
+    auto newFrameCapture = std::make_shared<FrameCapture>();
     auto linkNode = linksByName_.extract(oldConnName);
     linkNode.key() = newConnName;
     linkNode.mapped().config.set_conn_name(newConnName);
@@ -1137,6 +1141,8 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
     if (!insertResult.inserted) {
       return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "conn_name 已存在");
     }
+    insertResult.position->second.frameCapture->Close();
+    insertResult.position->second.frameCapture = std::move(newFrameCapture);
 
     auto listenNode = reservedServerListenByName_.extract(oldConnName);
     if (!listenNode.empty()) {
@@ -1172,6 +1178,21 @@ grpc::Status LinkManager::GetLink(const std::string &connName, IEC104Proto::Link
     return makeNotFound(connName);
   }
   return fillLinkInfoLocked(it->second, out);
+}
+
+grpc::Status LinkManager::GetFrameCapture(const std::string &connName, std::shared_ptr<FrameCapture>& out) const {
+  const auto status = validateConnName(connName);
+  if (!status.ok()) {
+    return status;
+  }
+
+  std::lock_guard lock(mu_);
+  const auto it = linksByName_.find(connName);
+  if (it == linksByName_.end()) {
+    return makeNotFound(connName);
+  }
+  out = it->second.frameCapture;
+  return grpc::Status::OK;
 }
 
 grpc::Status LinkManager::ListLinks(IEC104Proto::ListLinksResponse *out) const {
@@ -1385,7 +1406,7 @@ grpc::Status LinkManager::startLink(const std::string &connName, StartMode mode,
   // 若日后要调整该不变式，必须保持同样的锁外回收方式，否则会重新引入持锁析构/悬垂引用。
   detachTransportCallbacks(link.transport.get());
   staleTransport = std::move(link.transport);
-  link.transport = std::make_unique<TcpLink>(link.config);
+  link.transport = std::make_unique<TcpLink>(link.config, LinkAlarmTiming{}, link.frameCapture);
   link.transport->SetAlarmCallbacks([name = connName](mskdsp::alarm::Kind kind) {
     const auto detail = kind == mskdsp::alarm::Kind::Iec104Interrupted
                             ? "IEC104 链路意外中断后 5 秒内未恢复 STARTDT"

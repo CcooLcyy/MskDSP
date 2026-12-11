@@ -1,5 +1,8 @@
 #pragma once
 
+#include <mutex>
+#include <unordered_set>
+
 #include <grpcpp/server_context.h>
 #include <grpcpp/support/status.h>
 
@@ -11,6 +14,9 @@ namespace IEC104 {
 class IEC104GrpcServiceImpl : public IEC104Proto::IEC104Service::Service {
 public:
   void getIEC104(IEC104 *iec104);
+  void StopFrameSubscriptions();
+  grpc::Status SubscribeFrames(grpc::ServerContext *context, const IEC104Proto::SubscribeFramesRequest *request,
+                               grpc::ServerWriter<IEC104Proto::FrameEvent> *writer) override;
   grpc::Status UpsertLink(grpc::ServerContext *context, const IEC104Proto::UpsertLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status RenameLink(grpc::ServerContext *context, const IEC104Proto::RenameLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status GetLink(grpc::ServerContext *context, const IEC104Proto::GetLinkRequest *request, IEC104Proto::LinkInfo *response) override;
@@ -32,5 +38,8 @@ public:
 
 private:
   IEC104 *iec104_{nullptr};
+  std::mutex frameSubscriptionMutex_;
+  std::unordered_set<grpc::ServerContext*> frameSubscriptions_;
+  bool frameSubscriptionsStopped_ = false;
 };
 }  // namespace IEC104

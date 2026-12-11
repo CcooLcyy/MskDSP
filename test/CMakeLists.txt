@@ -1424,6 +1424,7 @@ add_executable(iec104LinkManager_test
   iec104_link_manager_test.cc
   iec104_link_manager_helper_test.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104DataCenterClient.cc
+  ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104FrameCapture.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104LinkManager.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104LinkManagerSimulationPeriodic.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104LinkManagerDataCenter.cc
@@ -1454,6 +1455,7 @@ mskdsp_add_isolated_test(iec104LinkManager_test)
 add_executable(iec104Persistence_test
   iec104_persistence_test.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104DataCenterClient.cc
+  ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104FrameCapture.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104LinkManager.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104LinkManagerSimulationPeriodic.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104LinkManagerDataCenter.cc
@@ -1585,6 +1587,7 @@ mskdsp_add_isolated_test(configPusherApplyModbusRtu_test)
 
 add_executable(iec104TcpSession_test
   iec104_tcp_session_test.cc
+  ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104FrameCapture.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104TcpSession.cc
 )
 
@@ -1604,6 +1607,7 @@ mskdsp_add_isolated_test(iec104TcpSession_test)
 
 add_executable(iec104TcpLink_test
   iec104_tcp_link_test.cc
+  ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104FrameCapture.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104TcpLink.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104TcpSession.cc
 )

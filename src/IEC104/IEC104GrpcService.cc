@@ -1,5 +1,9 @@
 #include "IEC104GrpcService.h"
 
+#include <memory>
+
+#include <grpcpp/support/sync_stream.h>
+
 #include "Logger.h"
 #include "IEC104.h"
 
@@ -30,6 +34,81 @@ const char* stationRoleToString(IEC104Proto::StationRole role) {
 
 void IEC104GrpcServiceImpl::getIEC104(IEC104 *iec104) {
   iec104_ = iec104;
+}
+
+grpc::Status IEC104GrpcServiceImpl::SubscribeFrames(
+    grpc::ServerContext *context, const IEC104Proto::SubscribeFramesRequest *request,
+    grpc::ServerWriter<IEC104Proto::FrameEvent> *writer) {
+  if (!iec104_) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
+  }
+  if (!context || !request || !writer) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "报文订阅请求或响应为空");
+  }
+
+  const auto& connName = request->conn_name();
+  std::shared_ptr<FrameCapture> capture;
+  auto status = iec104_->linkManager().GetFrameCapture(connName, capture);
+  if (!status.ok()) {
+    return status;
+  }
+  constexpr std::size_t kMaxSubscriptions = 4;
+  {
+    std::lock_guard lock(frameSubscriptionMutex_);
+    if (frameSubscriptionsStopped_) {
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "IEC104 模块正在停止");
+    }
+    if (frameSubscriptions_.size() >= kMaxSubscriptions) {
+      LOG_WARNING("IEC104 报文订阅已达并发上限: conn_name={}, 上限={}", connName, kMaxSubscriptions);
+      return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "IEC104 报文订阅已达并发上限");
+    }
+    frameSubscriptions_.insert(context);
+  }
+  auto unregister = [this](grpc::ServerContext* streamContext) {
+    std::lock_guard lock(frameSubscriptionMutex_);
+    frameSubscriptions_.erase(streamContext);
+  };
+  const std::unique_ptr<grpc::ServerContext, decltype(unregister)> registration(context, unregister);
+
+  auto subscription = capture->Subscribe();
+  if (!subscription) {
+    return grpc::Status(grpc::StatusCode::NOT_FOUND, "报文订阅对应的连接已删除或改名");
+  }
+
+  LOG_INFO("IEC104 报文订阅已建立: conn_name={}", connName);
+  IEC104Proto::FrameEvent ready;
+  ready.set_conn_name(connName);
+  ready.set_timestamp_ms(FrameCapture::TimestampMs());
+  ready.set_kind(IEC104Proto::FRAME_EVENT_KIND_READY);
+  const auto cancelled = [context] { return context->IsCancelled(); };
+
+  if (writer->Write(ready)) {
+    while (!cancelled()) {
+      auto event = subscription->Read(cancelled);
+      if (!event) {
+        break;
+      }
+      event->set_conn_name(connName);
+      if (!writer->Write(*event)) {
+        break;
+      }
+    }
+  }
+  LOG_INFO("IEC104 报文订阅已结束: conn_name={}", connName);
+  return cancelled() ? grpc::Status(grpc::StatusCode::CANCELLED, "IEC104 报文订阅已取消") : grpc::Status::OK;
+}
+
+void IEC104GrpcServiceImpl::StopFrameSubscriptions() {
+  std::lock_guard lock(frameSubscriptionMutex_);
+  if (frameSubscriptionsStopped_) {
+    return;
+  }
+  frameSubscriptionsStopped_ = true;
+  LOG_INFO("IEC104 正在结束报文订阅: 订阅数={}", frameSubscriptions_.size());
+  for (auto* context : frameSubscriptions_) {
+    // 取消流控阻塞中的写请求，空闲流在下次队列检查时退出。
+    context->TryCancel();
+  }
 }
 
 grpc::Status IEC104GrpcServiceImpl::UpsertLink(
