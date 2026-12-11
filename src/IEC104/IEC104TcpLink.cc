@@ -360,9 +360,8 @@ void TcpLink::run(std::stop_token st) {
     return;
   }
 
-  if (config_.role() == IEC104Proto::ROLE_CLIENT || config_.require_peer_online()) {
-    armAlarm(mskdsp::alarm::Kind::Iec104ConnectTimeout, alarmTiming_.firstStartDt);
-  }
+  LOG_DEBUG("IEC104 开始等待首次 STARTDT: conn_name={}", config_.conn_name());
+  armAlarm(mskdsp::alarm::Kind::Iec104ConnectTimeout, alarmTiming_.firstStartDt);
 
   if (config_.role() == IEC104Proto::ROLE_SERVER) {
     if (!acceptor_) {

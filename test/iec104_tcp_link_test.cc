@@ -158,7 +158,7 @@ struct AlarmEvents {
 TEST(IEC104TcpLinkTest, InterruptedAlarmWaitsForNewStartDt) {
   const auto config = MakeServerConfig("");
   AlarmEvents alarms;
-  IEC104::TcpLink link(config, {100ms, 100ms});
+  IEC104::TcpLink link(config, {100ms, 1s});
   alarms.Attach(link);
   ASSERT_TRUE(link.Start().ok());
 
@@ -181,7 +181,7 @@ TEST(IEC104TcpLinkTest, InterruptedAlarmWaitsForNewStartDt) {
 TEST(IEC104TcpLinkTest, ReplacementStartDtPreventsStaleSessionInterruption) {
   const auto config = MakeServerConfig("");
   AlarmEvents alarms;
-  IEC104::TcpLink link(config, {500ms, 100ms});
+  IEC104::TcpLink link(config, {500ms, 1s});
   alarms.Attach(link);
   ASSERT_TRUE(link.Start().ok());
 
@@ -200,31 +200,49 @@ TEST(IEC104TcpLinkTest, ReplacementStartDtPreventsStaleSessionInterruption) {
   EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104Interrupted});
 }
 
-// 验证普通服务端可持续等主站，要求主站在线时单纯建立 TCP 连接不能避免首次 STARTDT 超时。
-TEST(IEC104TcpLinkTest, ServerFirstStartDtTimeoutRequiresOnlinePeerSetting) {
-  for (const bool requirePeerOnline : {false, true}) {
-    SCOPED_TRACE(requirePeerOnline);
-    auto config = MakeServerConfig("");
-    config.set_require_peer_online(requirePeerOnline);
-    AlarmEvents alarms;
-    IEC104::TcpLink link(config, {100ms, 100ms});
-    alarms.Attach(link);
-    ASSERT_TRUE(link.Start().ok());
+// 验证服务端没有主站接入时也报告建链超时，主站随后完成 STARTDT 时通知恢复。
+TEST(IEC104TcpLinkTest, ServerReportsFirstStartDtTimeoutWithoutMasterConnection) {
+  const auto config = MakeServerConfig("");
+  AlarmEvents alarms;
+  IEC104::TcpLink link(config, {100ms, 100ms});
+  alarms.Attach(link);
+  ASSERT_TRUE(link.Start().ok());
 
-    auto client = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
-    if (requirePeerOnline) {
-      ASSERT_TRUE(alarms.WaitForRaised(1));
-      EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104ConnectTimeout});
-    } else {
-      EXPECT_FALSE(alarms.WaitForRaised(1, 250ms));
-    }
-    SendStartDtAct(client.socket);
-    ASSERT_TRUE(ReadStartDtCon(client.socket));
-    EXPECT_TRUE(alarms.WaitForStartDt(1));
-  }
+  ASSERT_TRUE(alarms.WaitForRaised(1));
+  EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104ConnectTimeout});
+  auto client = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  SendStartDtAct(client.socket);
+  ASSERT_TRUE(ReadStartDtCon(client.socket));
+  EXPECT_TRUE(alarms.WaitForStartDt(1));
 }
 
-// 验证客户端默认检查首次 STARTDT 超时，无需启用服务端的在线配置。
+// 验证主站只建立 TCP 连接时服务端仍报告建链超时，完成 STARTDT 时才通知恢复。
+TEST(IEC104TcpLinkTest, ServerReportsFirstStartDtTimeoutAfterMasterConnects) {
+  const auto config = MakeServerConfig("");
+  AlarmEvents alarms;
+  std::promise<void> connected;
+  auto connectionReady = connected.get_future();
+  IEC104::TcpLink link(config, {100ms, 1s});
+  alarms.Attach(link);
+  link.SetConnectionStateCallback([&](IEC104Proto::ConnectionState state) {
+    if (state == IEC104Proto::CONNECTION_STATE_CONNECTED) {
+      connected.set_value();
+    }
+  });
+  ASSERT_TRUE(link.Start().ok());
+
+  auto client = ConnectLoopback(static_cast<uint16_t>(config.local().port()));
+  ASSERT_EQ(connectionReady.wait_for(2s), std::future_status::ready);
+  EXPECT_TRUE(alarms.Raised().empty());
+  ASSERT_TRUE(alarms.WaitForRaised(1));
+  EXPECT_EQ(alarms.Raised(), std::vector{Kind::Iec104ConnectTimeout});
+  EXPECT_FALSE(alarms.WaitForStartDt(1, 0ms));
+  SendStartDtAct(client.socket);
+  ASSERT_TRUE(ReadStartDtCon(client.socket));
+  EXPECT_TRUE(alarms.WaitForStartDt(1));
+}
+
+// 验证客户端建立 TCP 连接后未完成首次 STARTDT 时报告建链超时。
 TEST(IEC104TcpLinkTest, ClientReportsFirstStartDtTimeoutByDefault) {
   asio::io_context io;
   tcp::acceptor acceptor(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
@@ -243,8 +261,7 @@ TEST(IEC104TcpLinkTest, ClientReportsFirstStartDtTimeoutByDefault) {
 
 // 验证 STOPDT 后断开不会告警，主动停止链路也会取消等待中的告警定时器。
 TEST(IEC104TcpLinkTest, StopDtPausesInterruptionMonitoringAndLinkStopCancelsTimer) {
-  auto config = MakeServerConfig("");
-  config.set_require_peer_online(true);
+  const auto config = MakeServerConfig("");
   AlarmEvents alarms;
   std::promise<void> connectedAfterRestart;
   IEC104::TcpLink link(config, {100ms, 1s});
