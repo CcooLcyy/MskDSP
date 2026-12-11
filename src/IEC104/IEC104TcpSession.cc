@@ -49,6 +49,7 @@ constexpr uint8_t kQosSelectMask = 0x80;
 constexpr char kHexDigits[] = "0123456789ABCDEF";
 
 constexpr uint32_t kMaxAsduBytes = 249;
+constexpr uint32_t kMaxVsqObjects = 0x7F;
 constexpr uint32_t kAsduHeaderSize = 6;
 constexpr uint32_t kMeasuredValueSq1BaseSize = 3;
 constexpr uint32_t kSinglePointSq0ObjectSize = 4;
@@ -81,14 +82,14 @@ size_t maxSq0Objects(uint32_t maxAsduBytes, uint32_t objectSize) {
   if (maxAsduBytes <= kAsduHeaderSize) {
     return 0;
   }
-  return (maxAsduBytes - kAsduHeaderSize) / objectSize;
+  return std::min(kMaxVsqObjects, (maxAsduBytes - kAsduHeaderSize) / objectSize);
 }
 
 size_t maxSq1Objects(uint32_t maxAsduBytes, uint32_t objectSize) {
   if (maxAsduBytes <= kAsduHeaderSize + kMeasuredValueSq1BaseSize) {
     return 0;
   }
-  return (maxAsduBytes - kAsduHeaderSize - kMeasuredValueSq1BaseSize) / objectSize;
+  return std::min(kMaxVsqObjects, (maxAsduBytes - kAsduHeaderSize - kMeasuredValueSq1BaseSize) / objectSize);
 }
 
 inline uint16_t parseSeq(const std::vector<uint8_t> &apdu, size_t offset) {
@@ -183,7 +184,8 @@ void TcpSession::Start(boost::asio::ip::tcp::socket socket) {
   setConnectionState(IEC104Proto::CONNECTION_STATE_CONNECTED);
 
   LOG_INFO("IEC104 会话启动: conn_name={}, 角色={}, k={}, w={}, t0={}, t1={}, t2={}, t3={}", config_.conn_name(), isClient_ ? "客户端" : "服务端", apci_.k, apci_.w, apci_.t0, apci_.t1, apci_.t2, apci_.t3);
-  LOG_INFO("IEC104 点值上送参数: conn_name={}, 窗口毫秒={}, 最大ASDU字节={}, 标准上限={}, 去重={}, 带时标={}", config_.conn_name(), pointBatchWindow_.count(), pointMaxAsduBytes_, config_.point_use_standard_limit(), pointDedupe_, pointWithTime_);
+  LOG_INFO("IEC104 点值上送参数: conn_name={}, 窗口毫秒={}, 最大ASDU字节={}, 标准上限={}, 去重={}, 带时标={}, 每帧点数上限={}",
+           config_.conn_name(), pointBatchWindow_.count(), pointMaxAsduBytes_, config_.point_use_standard_limit(), pointDedupe_, pointWithTime_, kMaxVsqObjects);
   startT0();
   restartT3();
   handleRead();

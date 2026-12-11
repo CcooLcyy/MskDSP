@@ -657,6 +657,92 @@ TEST(IEC104TcpSessionTest, InterrogationSnapshotWithMixedPointTypes) {
   io->stop();
 }
 
+// 验证总召连续无时标遥信按 VSQ 和 ASDU 字节数拆帧，保留每个 IOA 的值和品质。
+TEST(IEC104TcpSessionTest, InterrogationSplitsSinglePointsAtVsqAndAsduLimits) {
+  struct Scenario {
+    uint32_t pointCount;
+    uint32_t maxAsduBytes;
+    std::vector<size_t> framePointCounts;
+  };
+  const Scenario scenarios[] = {
+      {127, 249, {127}},
+      {128, 249, {127, 1}},
+      {168, 249, {127, 41}},
+      {168, 100, {91, 77}},
+  };
+
+  for (const auto &scenario : scenarios) {
+    SCOPED_TRACE(::testing::Message() << "总召点数=" << scenario.pointCount
+                                      << "，ASDU 字节上限=" << scenario.maxAsduBytes);
+    auto io = std::make_shared<boost::asio::io_context>();
+    auto sockets = MakeConnectedSockets(*io);
+    auto config = MakeConfig("interrogation-vsq-limit", IEC104Proto::ROLE_SERVER, 5, 5, 1, 5, 8);
+    config.set_point_with_time(false);
+    config.set_point_use_standard_limit(scenario.maxAsduBytes == 249);
+    config.set_point_max_asdu_bytes(scenario.maxAsduBytes);
+    auto session = std::make_shared<IEC104::TcpSession>(*io, config, false);
+    session->SetInterrogationSnapshotProvider([pointCount = scenario.pointCount] {
+      std::vector<IEC104::PointValue> points;
+      points.reserve(pointCount);
+      for (uint32_t ioa = 1; ioa <= pointCount; ++ioa) {
+        IEC104::PointValue point{};
+        point.ioa = ioa;
+        point.type = IEC104Proto::POINT_TYPE_SINGLE;
+        point.boolValue = ioa % 2 != 0;
+        point.quality = point.boolValue ? 0x80 : 0x20;
+        points.push_back(point);
+      }
+      return points;
+    });
+    session->Start(std::move(sockets.session_socket));
+    std::jthread sessionThread = ModuleManager::StartModuleThread(IEC104LibInfo.LIB_NAME, [&]() { io->run(); });
+    struct SessionCleanup {
+      std::shared_ptr<IEC104::TcpSession> session;
+      std::shared_ptr<boost::asio::io_context> io;
+      ~SessionCleanup() {
+        session->Stop();
+        io->stop();
+      }
+    } cleanup{session, io};
+
+    constexpr std::chrono::milliseconds timeout{2000};
+    boost::asio::write(sockets.peer_socket, boost::asio::buffer(BuildUFrame(kUStartDtAct)));
+    const auto startCon = ReadApduWithTimeout(sockets.peer_socket, timeout, "启动数据传输确认");
+    ASSERT_EQ(startCon.size(), 6u);
+    ASSERT_EQ(startCon[2], kUStartDtCon);
+
+    const auto request = BuildIFrame(0, 0, BuildInterrogationAsdu(kCotActivation, kQoiStation));
+    boost::asio::write(sockets.peer_socket, boost::asio::buffer(request));
+    const auto actCon = ReadApduWithTimeout(sockets.peer_socket, timeout, "总召确认");
+    ASSERT_EQ(actCon.size(), 16u);
+    ASSERT_EQ(actCon[6], kTypeIdInterrogationCmd);
+    ASSERT_EQ(actCon[8], kCotActivationCon);
+
+    uint32_t nextIoa = 1;
+    for (const size_t count : scenario.framePointCounts) {
+      const auto apdu = ReadApduWithTimeout(sockets.peer_socket, timeout, "总召遥信");
+      ASSERT_EQ(apdu.size(), 15u + count);
+      EXPECT_LE(apdu.size() - 6u, scenario.maxAsduBytes);
+      EXPECT_EQ(apdu[6], kTypeIdSinglePoint);
+      EXPECT_EQ(apdu[7], 0x80u | count);
+      EXPECT_EQ(apdu[8], kCotInterrogatedByStation);
+      const uint32_t firstIoa = static_cast<uint32_t>(apdu[12]) |
+                                (static_cast<uint32_t>(apdu[13]) << 8) |
+                                (static_cast<uint32_t>(apdu[14]) << 16);
+      EXPECT_EQ(firstIoa, nextIoa);
+      for (size_t i = 0; i < count; ++i, ++nextIoa) {
+        EXPECT_EQ(apdu[15 + i], nextIoa % 2 != 0 ? 0x81 : 0x20) << "IOA=" << nextIoa;
+      }
+    }
+    EXPECT_EQ(nextIoa, scenario.pointCount + 1);
+
+    const auto actTerm = ReadApduWithTimeout(sockets.peer_socket, timeout, "总召结束");
+    ASSERT_EQ(actTerm.size(), 16u);
+    EXPECT_EQ(actTerm[6], kTypeIdInterrogationCmd);
+    EXPECT_EQ(actTerm[8], kCotActivationTermination);
+  }
+}
+
 // 验证：延迟的 S 帧确认会由 t2 超时触发。
 TEST(IEC104TcpSessionTest, DelayedAckUsesT2Timer) {
   auto io = std::make_shared<boost::asio::io_context>();
