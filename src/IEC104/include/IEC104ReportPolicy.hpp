@@ -80,17 +80,9 @@ inline bool ShouldReportTelemetry(double value,
                                last, wireQuality);
 }
 
-// 遥信 SOE 变位判定：只有状态或品质发生变化（或该点尚无历史基线）时才形成新事件。
-// 时标不参与判定：上游每次刷新时标不构成变位，否则同值重复发布会被放大成 SOE 风暴。
-inline bool ShouldReportSoe(bool value,
-                            DataCenterProto::Quality quality,
-                            const std::optional<LastReportedSinglePoint> &last,
-                            std::optional<uint8_t> wireQuality = std::nullopt) {
-  if (!last.has_value()) {
-    return true;
-  }
-  return value != last->value ||
-      ReportQualityChanged(quality, wireQuality, last->quality, last->wireQuality);
+// 无基线时只记录首次状态，有基线后仅分合变化产生事件。
+inline bool ShouldReportSoe(bool value, const std::optional<LastReportedSinglePoint> &last) {
+  return last.has_value() && value != last->value;
 }
 
 }  // namespace IEC104::detail

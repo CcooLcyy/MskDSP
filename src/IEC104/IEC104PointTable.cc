@@ -35,6 +35,9 @@ void applyEngineeringConfig(const IEC104Proto::Point& source,
   }
   target->fixedValueEnabled = source.fixed_value_enabled();
   target->fixedValue = source.fixed_value();
+  target->soeEnabled = source.type() == IEC104Proto::POINT_TYPE_SINGLE &&
+                       target->businessType == IEC104Proto::POINT_BUSINESS_TYPE_TELEINDICATION &&
+                       (!source.has_soe_enabled() || source.soe_enabled());
   if (target->fixedValueEnabled) {
     LOG_INFO("IEC104 点表启用逐点固定报文值: tag={}, ioa={}, 固定值={}，倍率偏移保留但不参与发送换算",
              source.tag(), source.ioa(), target->fixedValue);
@@ -298,6 +301,10 @@ void PointTable::ToProto(const std::string& connName, IEC104Proto::PointTable* o
     dst->set_fixed_value(p.fixedValue);
     dst->set_remote_control_type(p.remoteControlType);
     dst->set_command_execution_mode(p.commandExecutionMode);
+    if (p.type == IEC104Proto::POINT_TYPE_SINGLE &&
+        p.businessType == IEC104Proto::POINT_BUSINESS_TYPE_TELEINDICATION) {
+      dst->set_soe_enabled(p.soeEnabled);
+    }
   }
 }
 

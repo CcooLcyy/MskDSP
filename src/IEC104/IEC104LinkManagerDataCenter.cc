@@ -225,7 +225,8 @@ CommandResult rejectCommand(std::string reason) {
 
 bool LinkManager::storeAndSendSoe(const std::string& connName,
                                   const PointValue& pv,
-                                  TcpLink* transport) {
+                                  TcpLink* transport,
+                                  uint64_t replayGeneration) {
   if (transport == nullptr) {
     LOG_ERROR("IEC104 SOE 上送失败: conn_name={}, ioa={}, 原因=传输对象为空", connName, pv.ioa);
     return false;
@@ -253,7 +254,8 @@ bool LinkManager::storeAndSendSoe(const std::string& connName,
                                   persistedValue.boolValue,
                                   persistedValue.tsMs,
                                   persistedValue.quality,
-                                  &result);
+                                  &result,
+                                  replayGeneration);
   if (!status.ok()) {
     LOG_ERROR("IEC104 SOE 落盘失败，不执行上送: conn_name={}, ioa={}, ts_ms={}, 原因={}",
               connName,
@@ -267,13 +269,14 @@ bool LinkManager::storeAndSendSoe(const std::string& connName,
   event.eventSequence = result.record.eventSequence;
   event.value = persistedValue;
   transport->SendSoe(event);
-  LOG_DEBUG("IEC104 SOE 已落盘并提交发送: conn_name={}, event_seq={}, ioa={}, 状态={}, ts_ms={}, 品质={}",
+  LOG_DEBUG("IEC104 SOE 已落盘并提交发送: conn_name={}, event_seq={}, ioa={}, 状态={}, ts_ms={}, 品质={}, 补传批次={}",
             connName,
             event.eventSequence,
             persistedValue.ioa,
             persistedValue.boolValue ? "合" : "分",
             persistedValue.tsMs,
-            persistedValue.quality);
+            persistedValue.quality,
+            replayGeneration);
   return true;
 }
 
@@ -310,6 +313,7 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
 
   auto* transport = link->transport.get();
   auto connId = link->connId;
+  const auto replayGeneration = link->config.soe_replay_enabled() ? link->soeReplayGeneration : 0;
 
   LOG_INFO("IEC104 启动 DataCenter 订阅: conn_name={}, conn_id={}, tags={}", connName, connId, tags.size());
 
@@ -318,7 +322,7 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
 
   link->dcSubscribeThread = ModuleManager::StartModuleThread(
       IEC104LibInfo.LIB_NAME,
-      [this, connName, ctx, connId, tags, metaByTag, transport](std::stop_token st) {
+      [this, connName, ctx, connId, tags, metaByTag, transport, replayGeneration](std::stop_token st) {
     std::stop_callback cb(st, [&ctx]() { ctx->TryCancel(); });
 
     auto reader = dataCenter_.Subscribe(ctx.get(), connId, tags, false);
@@ -330,30 +334,14 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
     std::unordered_map<std::string, detail::LastReportedTelemetry> lastSentByTag;
     lastSentByTag.reserve(metaByTag.size());
     DataCenterProto::PointUpdate update;
-    while (reader->Read(&update)) {
+    while (!st.stop_requested() && reader->Read(&update)) {
       auto it = metaByTag.find(update.dst_tag());
       if (it == metaByTag.end()) {
         continue;
       }
       if (const auto fixed = detail::MakeFixedPointValue(it->second, currentTimestampMs())) {
-        if (fixed->type == IEC104Proto::POINT_TYPE_SINGLE) {
-          // 固定遥信只比较有效的对外状态，真实源变位或品质变化不能形成虚假 SOE。
-          std::lock_guard<std::mutex> lock(mu_);
-          auto linkIt = linksByName_.find(connName);
-          if (linkIt == linksByName_.end() || linkIt->second.transport.get() != transport) {
-            continue;
-          }
-          auto baseline = linkIt->second.lastReportedSingleByTag.find(update.dst_tag());
-          std::optional<detail::LastReportedSinglePoint> last;
-          if (baseline != linkIt->second.lastReportedSingleByTag.end()) {
-            last = baseline->second;
-          }
-          if (detail::ShouldReportSoe(fixed->boolValue, DataCenterProto::QUALITY_GOOD, last, fixed->quality) &&
-              storeAndSendSoe(connName, *fixed, transport)) {
-            linkIt->second.lastReportedSingleByTag[update.dst_tag()] =
-                detail::LastReportedSinglePoint{fixed->boolValue, DataCenterProto::QUALITY_GOOD, fixed->quality};
-          }
-        } else {
+        // 固定遥信由快照上送，源状态改变时对外固定值没有变位。
+        if (fixed->type == IEC104Proto::POINT_TYPE_FLOAT) {
           transport->SendPointValue(*fixed, kCotSpontaneous);
         }
         LOG_DEBUG("IEC104 实时更新使用逐点固定报文值: conn_name={}, tag={}, ioa={}",
@@ -406,25 +394,22 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
             .tsMs = update.ts_ms(),
             .wireQuality = wireQuality,
         };
-      } else if (it->second.type == IEC104Proto::POINT_TYPE_SINGLE) {
+      } else if (it->second.soeEnabled) {
         bool value = false;
         if (!pointValueToBool(update.value(), &value)) {
           LOG_DEBUG("IEC104 单点点值类型不匹配: conn_name={}, tag={}", connName, update.dst_tag());
           continue;
         }
-        // 遥信 SOE 只在变位（状态或品质变化）时形成事件：上游按轮询周期重复发布同一个值
-        // 不构成变位，否则会持续上送同值并击穿 SOE 容量、刷满主站与日志。
         auto lastSoe = lastReportedSinglePoint(connName, update.dst_tag());
         const auto wireQuality = detail::ExplicitWireQuality(update, detail::kSinglePointQualityMask);
-        if (!detail::ShouldReportSoe(value, update.quality(), lastSoe, wireQuality)) {
-          LOG_DEBUG("IEC104 遥信未变位过滤上送: conn_name={}, tag={}, ioa={}, 状态={}, 品质={}, 基线状态={}, 基线品质={}",
-                    connName,
-                    update.dst_tag(),
-                    it->second.ioa,
-                    value ? "合" : "分",
-                    static_cast<int>(update.quality()),
-                    lastSoe->value ? "合" : "分",
-                    static_cast<int>(lastSoe->quality));
+        if (!detail::ShouldReportSoe(value, lastSoe)) {
+          if (!lastSoe || lastSoe->quality != update.quality() || lastSoe->wireQuality != wireQuality) {
+            rememberReportedSinglePoint(connName, update.dst_tag(), value, update.quality(), wireQuality, transport);
+          }
+          if (!lastSoe) {
+            LOG_DEBUG("IEC104 建立遥信变位基线: conn_name={}, tag={}, ioa={}, 状态={}",
+                      connName, update.dst_tag(), it->second.ioa, value ? "合" : "分");
+          }
           continue;
         }
         PointValue pv;
@@ -433,19 +418,18 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
         pv.boolValue = value;
         pv.quality = detail::WireQuality(update.quality(), wireQuality);
         pv.tsMs = update.ts_ms();
-        if (!storeAndSendSoe(connName, pv, transport)) {
-          // 落盘失败时不更新变位基线，下一次更新仍按变位重试上送。
+        if (!storeAndSendSoe(connName, pv, transport, replayGeneration)) {
+          // 落盘失败时不推进基线，下一次相同的变位仍可重试。
           continue;
         }
-        rememberReportedSinglePoint(connName, update.dst_tag(), value, update.quality(), wireQuality);
-        LOG_DEBUG("IEC104 遥信变位形成 SOE: conn_name={}, tag={}, ioa={}, 状态={}, 品质={}, 报文品质=0x{:02X}, 首次={}",
+        rememberReportedSinglePoint(connName, update.dst_tag(), value, update.quality(), wireQuality, transport);
+        LOG_DEBUG("IEC104 遥信变位形成 SOE: conn_name={}, tag={}, ioa={}, 状态={}, 品质={}, 报文品质=0x{:02X}",
                   connName,
                   update.dst_tag(),
                   it->second.ioa,
                   value ? "合" : "分",
                   static_cast<int>(update.quality()),
-                  static_cast<int>(pv.quality),
-                  lastSoe.has_value() ? "否" : "是");
+                  static_cast<int>(pv.quality));
       }
     }
 
@@ -489,10 +473,11 @@ void LinkManager::rememberReportedSinglePoint(const std::string& connName,
                                               const std::string& tag,
                                               bool value,
                                               DataCenterProto::Quality quality,
-                                              std::optional<uint8_t> wireQuality) {
+                                              std::optional<uint8_t> wireQuality,
+                                              const TcpLink* transport) {
   std::lock_guard<std::mutex> lock(mu_);
   auto it = linksByName_.find(connName);
-  if (it == linksByName_.end()) {
+  if (it == linksByName_.end() || (transport != nullptr && it->second.transport.get() != transport)) {
     return;
   }
   it->second.lastReportedSingleByTag[tag] = detail::LastReportedSinglePoint{

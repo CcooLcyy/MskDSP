@@ -73,6 +73,8 @@ IEC104 协议模块，提供 IEC 60870-5-104 的 TCP Server/Client 能力，并�
 - 遥控/设点复用同一张点表：`POINT_TYPE_SINGLE` 作为遥控布尔业务值，`POINT_TYPE_FLOAT` 作为短浮点设点；遥控通过 `remote_control_type` 区分 `C_SC_NA_1` 单点与 `C_DC_NA_1` 双点，通过 `command_execution_mode` 区分直接执行与选择执行。设点按 `scale/offset` 做工程量换算。
 - 旧点表未填写遥控字段时兼容为 `REMOTE_CONTROL_TYPE_SINGLE` 与 `COMMAND_EXECUTION_MODE_SELECT_EXECUTE`；两个字段仅对 `POINT_BUSINESS_TYPE_REMOTE_CONTROL` 生效。
 
+- `soe_enabled` 控制从站单点遥信产生 SOE。旧点表缺省时兼容开启。上位机新建遥信默认关闭，可逐点或对选中遥信批量设置。总召包含关闭了 SOE 的遥信。
+
 ConfigPusher 点表示例（含 scale/offset/deadband，字段可省略，默认 scale=1、offset=0、deadband=0）：
 ```jsonc
 {
@@ -92,6 +94,7 @@ ConfigPusher 点表示例（含 scale/offset/deadband，字段可省略，默认
 - `point_dedupe`：自发点值合包去重（按 IOA 保留最新值），默认开启。
 - `point_with_time`：点值上送是否带时标；false 默认不带（`M_SP_NA_1`/`M_ME_NC_1`），true 使用带时标（`M_SP_TB_1`/`M_ME_TF_1`）。
 - `point_with_time` 同时影响自发上送与总召应答。
+- `soe_replay_enabled` 控制从站重连补传，默认关闭。仅补传本次开启期间产生且仍未确认的 SOE。
 - 合包策略：按 IOA 顺序组织报文；连续 IOA 使用 SQ=1 压缩，不连续则 SQ=0 带 IOA。
 
 ### 遥控/设点（命令触发）
@@ -207,9 +210,9 @@ ctest --test-dir build -R iec104TcpSession_test --output-on-failure
 ## SOE 本地缓存与补传
 
 - “每个通道”按每条 IEC104 连接（`conn_name`）计算，每条连接独立保留最近 8000 条单点遥信事件。
-- 只有**变位事件**进入 SOE：单点遥信的状态与品质均未变化时不上送、不落盘、不占用容量；首次（无基线）、状态变位、品质变化可形成事件，判定不使用点值时标。人工模拟值通过“应用并发送”按不带时标普通点值上送，不生成 SOE；总召快照仍按总召语义发送。
+- 开启 SOE 的单点遥信首条更新建立基线，后续分合变位进入 SOE。品质变化可通过总召读取。人工模拟值通过“应用并发送”按不带时标的普通点值上送。
 - 遥信事件先写入 SQLite，再通过带 CP56Time2a 时标的 `M_SP_TB_1` 自发上送；SOE 不进入普通点值合包和 IOA 去重队列。
-- I 帧和 S 帧携带的 `N(R)` 作为累计确认依据。已确认事件保留在历史中但不再补传，未确认事件在新会话激活后按本地事件序号升序补传。
+- I 帧和 S 帧携带的 `N(R)` 作为累计确认依据。已确认事件保留在历史中。关闭补传时产生的历史不参与后续补传。新会话激活后，当前补传批次内的未确认事件按本地事件序号升序补传。
 - 缓存满后覆盖本连接最旧记录；覆盖未确认事件时输出告警。事件内容、连接内序号和确认状态在设备重启后保留。
 - IEC104 无法在连接中断时判断最后的未确认 I 帧是否已被主站业务处理，因此未确认事件可能重复到达，交付语义为至少一次。
 

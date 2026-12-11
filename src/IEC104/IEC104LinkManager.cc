@@ -7,6 +7,7 @@
 #include <boost/system/error_code.hpp>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -575,6 +576,10 @@ void LinkManager::loadPersistedConfig(std::string_view trigger) {
 
     LinkRuntime runtime;
     runtime.config = normalized;
+    runtime.soeReplayGeneration = persisted.soe_replay_generation();
+    if (isSlaveStation(normalized) && normalized.soe_replay_enabled() && runtime.soeReplayGeneration == 0) {
+      runtime.soeReplayGeneration = 1;
+    }
     runtime.connId = connInfo.conn_id();
     runtime.state = persisted.pending_delete() ? IEC104Proto::LINK_STATE_PENDING_DELETE : IEC104Proto::LINK_STATE_STOPPED;
     runtime.lastError.clear();
@@ -711,6 +716,31 @@ grpc::Status LinkManager::saveLinksLocked() {
   return status;
 }
 
+grpc::Status LinkManager::saveLinkConfigLocked(LinkRuntime &link, const IEC104Proto::LinkConfig &config) {
+  const bool wasReplayEnabled = isSlaveStation(link.config) && link.config.soe_replay_enabled();
+  const bool replayEnabled = isSlaveStation(config) && config.soe_replay_enabled();
+  const auto previousConfig = link.config;
+  const auto previousGeneration = link.soeReplayGeneration;
+  if (replayEnabled && !wasReplayEnabled) {
+    if (previousGeneration >= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "SOE 补传批次已耗尽");
+    }
+    ++link.soeReplayGeneration;
+  }
+  link.config = config;
+  const auto status = saveLinksLocked();
+  if (!status.ok()) {
+    link.config = previousConfig;
+    link.soeReplayGeneration = previousGeneration;
+    return status;
+  }
+  if (wasReplayEnabled != replayEnabled) {
+    LOG_INFO("IEC104 更新 SOE 重连补传: conn_name={}, 开启={}, 批次={}",
+             config.conn_name(), replayEnabled, link.soeReplayGeneration);
+  }
+  return grpc::Status::OK;
+}
+
 grpc::Status LinkManager::savePointTablesLocked() {
   if (!persistenceEnabled()) {
     return grpc::Status::OK;
@@ -730,6 +760,7 @@ IEC104Proto::LinksConfig LinkManager::dumpLinksConfigLocked() const {
     *item->mutable_config() = link.config;
     item->set_conn_id(link.connId);
     item->set_pending_delete(link.state == IEC104Proto::LINK_STATE_PENDING_DELETE);
+    item->set_soe_replay_generation(link.soeReplayGeneration);
   }
   return config;
 }
@@ -795,6 +826,11 @@ grpc::Status LinkManager::UpsertLink(const IEC104Proto::UpsertLinkRequest &reque
       }
 
       const bool wasServer = (it->second.config.role() == IEC104Proto::ROLE_SERVER);
+      status = saveLinkConfigLocked(it->second, config);
+      if (!status.ok()) {
+        LOG_ERROR("IEC104 更新链路配置落盘失败: conn_name={}, 原因={}", connName, status.error_message());
+        return status;
+      }
       if (isServer) {
         reservedServerListenByName_[connName] = desiredListen;
         LOG_INFO("IEC104 服务端监听端点配置已保存，实际可用性检查延后到启动阶段: conn_name={}, 监听={}", connName, listenEndpointToString(desiredListen));
@@ -802,15 +838,9 @@ grpc::Status LinkManager::UpsertLink(const IEC104Proto::UpsertLinkRequest &reque
         reservedServerListenByName_.erase(connName);
       }
 
-      it->second.config = config;
       it->second.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
       it->second.CancelServerBindRetry();
       it->second.lastError.clear();
-      status = saveLinksLocked();
-      if (!status.ok()) {
-        LOG_ERROR("IEC104 更新链路配置落盘失败: conn_name={}, 原因={}", connName, status.error_message());
-        return status;
-      }
       status = fillLinkInfoLocked(it->second, out);
       if (!status.ok()) {
         return status;
@@ -894,7 +924,11 @@ grpc::Status LinkManager::UpsertLink(const IEC104Proto::UpsertLinkRequest &reque
         return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路处于待删除状态");
       }
 
-      it->second.config = config;
+      status = saveLinkConfigLocked(it->second, config);
+      if (!status.ok()) {
+        LOG_ERROR("IEC104 更新链路配置落盘失败: conn_name={}, 原因={}", connName, status.error_message());
+        return status;
+      }
       it->second.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
       it->second.CancelServerBindRetry();
       it->second.lastError.clear();
@@ -903,23 +937,19 @@ grpc::Status LinkManager::UpsertLink(const IEC104Proto::UpsertLinkRequest &reque
       } else {
         reservedServerListenByName_.erase(connName);
       }
-      status = saveLinksLocked();
-      if (!status.ok()) {
-        LOG_ERROR("IEC104 更新链路配置落盘失败: conn_name={}, 原因={}", connName, status.error_message());
-        return status;
-      }
       status = fillLinkInfoLocked(it->second, out);
       if (!status.ok()) {
         return status;
       }
     } else {
-      it->second.config = config;
       it->second.connId = connInfo.conn_id();
       it->second.state = IEC104Proto::LINK_STATE_STOPPED;
       it->second.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
       it->second.lastError.clear();
-      status = saveLinksLocked();
+      status = saveLinkConfigLocked(it->second, config);
       if (!status.ok()) {
+        linksByName_.erase(it);
+        reservedServerListenByName_.erase(connName);
         LOG_ERROR("IEC104 创建链路配置落盘失败: conn_name={}, 原因={}", connName, status.error_message());
         return status;
       }
@@ -1172,30 +1202,32 @@ void LinkManager::configureTransportCallbacksLocked(const std::string &connName,
   if (isSlaveStation(link->config)) {
     link->transport->SetInterrogationSnapshotProvider([this, connName]() { return buildInterrogationSnapshot(connName); });
     link->transport->SetActivationSnapshotProvider([this, connName]() { return buildActivationSnapshot(connName); });
-    if (soeStore_) {
-      link->transport->SetSoeReplayProvider([this, connName]() {
+    if (soeStore_ && link->config.soe_replay_enabled() && link->soeReplayGeneration != 0) {
+      link->transport->SetSoeReplayProvider([this, connName, generation = link->soeReplayGeneration,
+                                             transport = link->transport.get()]() {
         std::vector<SoeRecord> records;
-        auto status = soeStore_->LoadUnacknowledged(connName, &records);
+        auto status = soeStore_->LoadReplayable(connName, generation, &records);
         if (!status.ok()) {
-          LOG_ERROR("IEC104 加载未确认 SOE 失败: conn_name={}, 原因={}", connName, status.error_message());
+          LOG_ERROR("IEC104 加载待补传 SOE 失败: conn_name={}, 批次={}, 原因={}",
+                    connName, generation, status.error_message());
           return std::vector<SoeEvent>{};
         }
 
         std::vector<SoeEvent> events;
         events.reserve(records.size());
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = linksByName_.find(connName);
+        if (it == linksByName_.end() || it->second.transport.get() != transport ||
+            !it->second.config.soe_replay_enabled() ||
+            it->second.soeReplayGeneration != generation) {
+          return events;
+        }
         for (const auto &record : records) {
-          {
-            std::lock_guard<std::mutex> lock(mu_);
-            const auto it = linksByName_.find(connName);
-            if (it == linksByName_.end()) {
-              return std::vector<SoeEvent>{};
-            }
-            const auto point = it->second.pointTable.FindByIoa(record.ioa);
-            if (point && point->fixedValueEnabled) {
-              LOG_DEBUG("IEC104 固定遥信暂停真实历史 SOE 回放，保留原未确认记录: conn_name={}, ioa={}, event_seq={}",
-                        connName, record.ioa, record.eventSequence);
-              continue;
-            }
+          const auto point = it->second.pointTable.FindByIoa(record.ioa);
+          if (!point || !point->soeEnabled || point->fixedValueEnabled) {
+            LOG_DEBUG("IEC104 当前点位不参与 SOE 补传，保留历史: conn_name={}, ioa={}, event_seq={}",
+                      connName, record.ioa, record.eventSequence);
+            continue;
           }
           SoeEvent event;
           event.eventSequence = record.eventSequence;
@@ -1208,6 +1240,8 @@ void LinkManager::configureTransportCallbacksLocked(const std::string &connName,
         }
         return events;
       });
+    }
+    if (soeStore_) {
       link->transport->SetSoeAcknowledgedCallback([this, connName](const std::vector<uint64_t> &sequences) {
         size_t updatedCount = 0;
         auto status = soeStore_->MarkAcknowledged(connName, sequences, &updatedCount);
@@ -1340,7 +1374,7 @@ grpc::Status LinkManager::startLink(const std::string &connName, StartMode mode,
   detachCommandSubscribeLocked(&link, &staleCommandSubscribe);
 
   link.lastReportedByTag.clear();
-  // 清空遥信变位基线：本次启动后每个点重新按“首次”上送一次。
+  // 本次启动后，首条点值重新建立变位基线。
   link.lastReportedSingleByTag.clear();
   link.connectionState = link.config.role() == IEC104Proto::ROLE_CLIENT
                              ? IEC104Proto::CONNECTION_STATE_CONNECTING

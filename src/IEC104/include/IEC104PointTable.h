@@ -30,6 +30,7 @@ public:
         IEC104Proto::REMOTE_CONTROL_TYPE_SINGLE;
     IEC104Proto::CommandExecutionMode commandExecutionMode =
         IEC104Proto::COMMAND_EXECUTION_MODE_SELECT_EXECUTE;
+    bool soeEnabled = false;
   };
 
   grpc::Status Upsert(const google::protobuf::RepeatedPtrField<IEC104Proto::Point>& points, bool replace);

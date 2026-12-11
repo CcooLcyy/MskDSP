@@ -65,9 +65,14 @@ public:
                       bool state,
                       int64_t tsMs,
                       uint8_t quality,
-                      SoeAppendResult* result = nullptr);
+                      SoeAppendResult* result = nullptr,
+                      uint64_t replayGeneration = 0);
 
   grpc::Status LoadUnacknowledged(std::string_view connName, std::vector<SoeRecord>* records) const;
+  // 按事件序号读取指定非零补传批次的未确认事件，批次为零时返回空结果。
+  grpc::Status LoadReplayable(std::string_view connName,
+                              uint64_t replayGeneration,
+                              std::vector<SoeRecord>* records) const;
   grpc::Status LoadRecent(std::string_view connName, std::vector<SoeRecord>* records) const;
   // 按筛选条件分页读取历史事件；结果按事件序号从新到旧排列。
   grpc::Status Query(std::string_view connName,

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -164,6 +165,60 @@ grpc::Status validateConnectionName(std::string_view connName) {
   return grpc::Status::OK;
 }
 
+grpc::Status validateReplayGeneration(uint64_t replayGeneration) {
+  if (replayGeneration > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "SOE 补传批次超出数据库整数范围");
+  }
+  return grpc::Status::OK;
+}
+
+grpc::Status hasReplayGenerationColumn(sqlite3* db, bool* hasColumn) {
+  Statement statement(db, "SELECT 1 FROM pragma_table_info('iec104_soe_events') WHERE name='replay_generation'");
+  if (!statement.status().ok()) {
+    return statement.status();
+  }
+
+  const int rc = sqlite3_step(statement.get());
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+    return internalError(db, "读取 SOE 事件表结构失败");
+  }
+  *hasColumn = rc == SQLITE_ROW;
+  return grpc::Status::OK;
+}
+
+grpc::Status ensureReplayGenerationColumn(SqliteDb* db) {
+  bool hasColumn = false;
+  auto status = hasReplayGenerationColumn(db->get(), &hasColumn);
+  if (!status.ok() || hasColumn) {
+    return status;
+  }
+
+  Transaction transaction(db);
+  status = transaction.Begin();
+  if (!status.ok()) {
+    return status;
+  }
+
+  // 等待写锁期间，其他连接可能已完成迁移。
+  status = hasReplayGenerationColumn(db->get(), &hasColumn);
+  if (!status.ok()) {
+    return status;
+  }
+  if (!hasColumn) {
+    status = db->Exec("ALTER TABLE iec104_soe_events ADD COLUMN replay_generation "
+                      "INTEGER NOT NULL DEFAULT 0 CHECK(replay_generation >= 0)");
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  status = transaction.Commit();
+  if (status.ok() && !hasColumn) {
+    LOG_INFO("IEC104 SOE 事件表已迁移，存量事件的补传批次设为 0");
+  }
+  return status;
+}
+
 grpc::Status ensureSchema(SqliteDb* db) {
   auto status = db->Exec(R"sql(
 CREATE TABLE IF NOT EXISTS iec104_soe_connections (
@@ -184,11 +239,17 @@ CREATE TABLE IF NOT EXISTS iec104_soe_events (
   ts_ms INTEGER NOT NULL,
   quality INTEGER NOT NULL CHECK(quality >= 0 AND quality <= 255),
   acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0, 1)),
+  replay_generation INTEGER NOT NULL DEFAULT 0 CHECK(replay_generation >= 0),
   PRIMARY KEY(conn_name, event_sequence),
   FOREIGN KEY(conn_name) REFERENCES iec104_soe_connections(conn_name)
     ON UPDATE CASCADE ON DELETE CASCADE
 )
 )sql");
+  if (!status.ok()) {
+    return status;
+  }
+
+  status = ensureReplayGenerationColumn(db);
   if (!status.ok()) {
     return status;
   }
@@ -306,22 +367,64 @@ grpc::Status deleteOldestRecords(sqlite3* db, std::string_view connName, size_t 
   return stepDone(db, statement.get(), "覆盖最旧 SOE 事件失败");
 }
 
-grpc::Status loadRecords(sqlite3* db,
+SoeRecord readRecord(sqlite3_stmt* statement, std::string_view connName) {
+  return SoeRecord{static_cast<uint64_t>(sqlite3_column_int64(statement, 0)),
+                   std::string(connName),
+                   static_cast<uint32_t>(sqlite3_column_int64(statement, 1)),
+                   sqlite3_column_int(statement, 2) != 0,
+                   sqlite3_column_int64(statement, 3),
+                   static_cast<uint8_t>(sqlite3_column_int(statement, 4)),
+                   sqlite3_column_int(statement, 5) != 0};
+}
+
+grpc::Status loadRecords(const std::filesystem::path& databasePath,
                          std::string_view connName,
                          bool onlyUnacknowledged,
-                         std::vector<SoeRecord>* records) {
+                         std::vector<SoeRecord>* records,
+                         std::optional<uint64_t> replayGeneration = std::nullopt) {
+  if (records == nullptr) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "SOE 查询结果不能为空");
+  }
+  auto status = validateConnectionName(connName);
+  if (!status.ok()) {
+    return status;
+  }
+  if (replayGeneration) {
+    if (*replayGeneration == 0) {
+      records->clear();
+      return grpc::Status::OK;
+    }
+    status = validateReplayGeneration(*replayGeneration);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  SqliteDb db;
+  status = openStore(databasePath, &db);
+  if (!status.ok()) {
+    LOG_ERROR("IEC104 SOE 存储打开失败: conn_name={}, 错误={}", connName, status.error_message());
+    return status;
+  }
+
   std::string sql = "SELECT event_sequence, ioa, bool_value, ts_ms, quality, acknowledged "
                     "FROM iec104_soe_events WHERE conn_name=?";
   if (onlyUnacknowledged) {
     sql += " AND acknowledged=0";
   }
+  if (replayGeneration) {
+    sql += " AND replay_generation=?";
+  }
   sql += " ORDER BY event_sequence";
 
-  Statement statement(db, sql);
+  Statement statement(db.get(), sql);
   if (!statement.status().ok()) {
     return statement.status();
   }
-  auto status = bindText(db, statement.get(), 1, connName);
+  status = bindText(db.get(), statement.get(), 1, connName);
+  if (status.ok() && replayGeneration) {
+    status = bindInt64(db.get(), statement.get(), 2, static_cast<int64_t>(*replayGeneration));
+  }
   if (!status.ok()) {
     return status;
   }
@@ -329,16 +432,10 @@ grpc::Status loadRecords(sqlite3* db,
   std::vector<SoeRecord> loaded;
   int rc = SQLITE_ROW;
   while ((rc = sqlite3_step(statement.get())) == SQLITE_ROW) {
-    loaded.push_back(SoeRecord{static_cast<uint64_t>(sqlite3_column_int64(statement.get(), 0)),
-                               std::string(connName),
-                               static_cast<uint32_t>(sqlite3_column_int64(statement.get(), 1)),
-                               sqlite3_column_int(statement.get(), 2) != 0,
-                               sqlite3_column_int64(statement.get(), 3),
-                               static_cast<uint8_t>(sqlite3_column_int(statement.get(), 4)),
-                               sqlite3_column_int(statement.get(), 5) != 0});
+    loaded.push_back(readRecord(statement.get(), connName));
   }
   if (rc != SQLITE_DONE) {
-    return internalError(db, onlyUnacknowledged ? "查询未确认 SOE 事件失败" : "查询 SOE 历史事件失败");
+    return internalError(db.get(), onlyUnacknowledged ? "查询未确认 SOE 事件失败" : "查询 SOE 历史事件失败");
   }
 
   *records = std::move(loaded);
@@ -416,16 +513,6 @@ grpc::Status bindQueryFilters(sqlite3* db,
   return status;
 }
 
-SoeRecord readRecord(sqlite3_stmt* statement, std::string_view connName) {
-  return SoeRecord{static_cast<uint64_t>(sqlite3_column_int64(statement, 0)),
-                   std::string(connName),
-                   static_cast<uint32_t>(sqlite3_column_int64(statement, 1)),
-                   sqlite3_column_int(statement, 2) != 0,
-                   sqlite3_column_int64(statement, 3),
-                   static_cast<uint8_t>(sqlite3_column_int(statement, 4)),
-                   sqlite3_column_int(statement, 5) != 0};
-}
-
 }  // 匿名命名空间结束
 
 IEC104SoeStore::IEC104SoeStore(std::filesystem::path databasePath) :
@@ -436,13 +523,18 @@ grpc::Status IEC104SoeStore::Append(std::string_view connName,
                                     bool state,
                                     int64_t tsMs,
                                     uint8_t quality,
-                                    SoeAppendResult* result) {
+                                    SoeAppendResult* result,
+                                    uint64_t replayGeneration) {
   auto status = validateConnectionName(connName);
   if (!status.ok()) {
     return status;
   }
   if (ioa > 0xFFFFFFu) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "SOE 信息对象地址超出 24 位范围");
+  }
+  status = validateReplayGeneration(replayGeneration);
+  if (!status.ok()) {
+    return status;
   }
 
   SqliteDb db;
@@ -499,8 +591,8 @@ grpc::Status IEC104SoeStore::Append(std::string_view connName,
 
   Statement insertEvent(db.get(),
                         "INSERT INTO iec104_soe_events("
-                        "conn_name, event_sequence, ioa, bool_value, ts_ms, quality, acknowledged) "
-                        "VALUES(?, ?, ?, ?, ?, ?, 0)");
+                        "conn_name, event_sequence, ioa, bool_value, ts_ms, quality, acknowledged, replay_generation) "
+                        "VALUES(?, ?, ?, ?, ?, ?, 0, ?)");
   if (!insertEvent.status().ok()) {
     return insertEvent.status();
   }
@@ -519,6 +611,9 @@ grpc::Status IEC104SoeStore::Append(std::string_view connName,
   }
   if (status.ok()) {
     status = bindInt64(db.get(), insertEvent.get(), 6, quality);
+  }
+  if (status.ok()) {
+    status = bindInt64(db.get(), insertEvent.get(), 7, static_cast<int64_t>(replayGeneration));
   }
   if (status.ok()) {
     status = stepDone(db.get(), insertEvent.get(), "写入 SOE 事件失败");
@@ -587,41 +682,23 @@ grpc::Status IEC104SoeStore::Append(std::string_view connName,
 
 grpc::Status IEC104SoeStore::LoadUnacknowledged(std::string_view connName,
                                                 std::vector<SoeRecord>* records) const {
-  if (records == nullptr) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "SOE 查询结果不能为空");
-  }
-  auto status = validateConnectionName(connName);
-  if (!status.ok()) {
-    return status;
-  }
+  return loadRecords(databasePath_, connName, true, records);
+}
 
-  SqliteDb db;
-  status = openStore(databasePath_, &db);
-  if (!status.ok()) {
-    LOG_ERROR("IEC104 SOE 存储打开失败: conn_name={}, 错误={}", connName, status.error_message());
-    return status;
+grpc::Status IEC104SoeStore::LoadReplayable(std::string_view connName,
+                                           uint64_t replayGeneration,
+                                           std::vector<SoeRecord>* records) const {
+  auto status = loadRecords(databasePath_, connName, true, records, replayGeneration);
+  if (status.ok()) {
+    LOG_DEBUG("IEC104 SOE 补传查询完成: conn_name={}, 补传批次={}, 返回条数={}",
+              connName, replayGeneration, records->size());
   }
-
-  return loadRecords(db.get(), connName, true, records);
+  return status;
 }
 
 grpc::Status IEC104SoeStore::LoadRecent(std::string_view connName,
                                         std::vector<SoeRecord>* records) const {
-  if (records == nullptr) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "SOE 查询结果不能为空");
-  }
-  auto status = validateConnectionName(connName);
-  if (!status.ok()) {
-    return status;
-  }
-
-  SqliteDb db;
-  status = openStore(databasePath_, &db);
-  if (!status.ok()) {
-    LOG_ERROR("IEC104 SOE 存储打开失败: conn_name={}, 错误={}", connName, status.error_message());
-    return status;
-  }
-  return loadRecords(db.get(), connName, false, records);
+  return loadRecords(databasePath_, connName, false, records);
 }
 
 grpc::Status IEC104SoeStore::Query(std::string_view connName,

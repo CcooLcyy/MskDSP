@@ -520,7 +520,7 @@ TEST(IEC104FixedValueTest, BuildsWireValueAndSingleSoeBaseline) {
   value = IEC104::detail::MakeFixedPointValue(point, 1234);
   ASSERT_TRUE(value.has_value());
   EXPECT_FALSE(value->boolValue);
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(value->boolValue, DataCenterProto::QUALITY_GOOD,
+  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(value->boolValue,
       IEC104::detail::LastReportedSinglePoint{false, DataCenterProto::QUALITY_GOOD}));
   point.fixedValueEnabled = false;
   EXPECT_FALSE(IEC104::detail::MakeFixedPointValue(point, 1234).has_value());
@@ -858,25 +858,25 @@ TEST(IEC104ReportPolicyTest, TelemetryWireQualityChangeBypassesDeadband) {
       100.0, 1.0, DataCenterProto::QUALITY_GOOD, 1000, last, 0));
 }
 
-// 验证：遥信无历史基线时（例如链路启动后的第一条更新）必须形成 SOE 事件。
-TEST(IEC104ReportPolicyTest, SinglePointFirstUpdateReports) {
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(false, DataCenterProto::QUALITY_GOOD, std::nullopt));
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(true, DataCenterProto::QUALITY_GOOD, std::nullopt));
+// 验证：IEC104 链路启动后，遥信首条更新仅建立分合基线。
+TEST(IEC104ReportPolicyTest, SinglePointFirstUpdateDoesNotReport) {
+  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(false, std::nullopt));
+  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(true, std::nullopt));
 }
 
-// 验证：遥信状态与品质均未变化时不再重复形成 SOE 事件（仅时标变化不构成变位）。
-TEST(IEC104ReportPolicyTest, SinglePointUnchangedStateAndQualityIsFiltered) {
+// 验证：分合状态不变时，两种历史品质的遥信均不产生 SOE。
+TEST(IEC104ReportPolicyTest, SinglePointUnchangedStateIsFiltered) {
   const IEC104::detail::LastReportedSinglePoint lastOff{
       .value = false,
       .quality = DataCenterProto::QUALITY_GOOD,
   };
   const IEC104::detail::LastReportedSinglePoint lastOn{
       .value = true,
-      .quality = DataCenterProto::QUALITY_GOOD,
+      .quality = DataCenterProto::QUALITY_BAD,
   };
 
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(false, DataCenterProto::QUALITY_GOOD, lastOff));
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(true, DataCenterProto::QUALITY_GOOD, lastOn));
+  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(false, lastOff));
+  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(true, lastOn));
 }
 
 // 验证：遥信状态变位（分↔合）时必须形成 SOE 事件。
@@ -890,19 +890,8 @@ TEST(IEC104ReportPolicyTest, SinglePointStateChangeReports) {
       .quality = DataCenterProto::QUALITY_GOOD,
   };
 
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(true, DataCenterProto::QUALITY_GOOD, lastOff));
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(false, DataCenterProto::QUALITY_GOOD, lastOn));
-}
-
-// 验证：遥信状态未变但品质变化（例如 GOOD→BAD/UNCERTAIN）时必须形成 SOE 事件。
-TEST(IEC104ReportPolicyTest, SinglePointQualityChangeReports) {
-  const IEC104::detail::LastReportedSinglePoint last{
-      .value = true,
-      .quality = DataCenterProto::QUALITY_GOOD,
-  };
-
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(true, DataCenterProto::QUALITY_BAD, last));
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(true, DataCenterProto::QUALITY_UNCERTAIN, last));
+  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(true, lastOff));
+  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(false, lastOn));
 }
 
 // 验证：validateLinkConfig 对缺失/非法字段返回错误。
@@ -1610,7 +1599,7 @@ TEST(IEC104LinkManagerHelperTest, ApplySimulationKeepsSoeHistoryAndUpdatesSingle
     ASSERT_TRUE(mgr.ClearSimulationValues("sim-apply").ok());
     const auto baseline = mgr.lastReportedSinglePoint("sim-apply", "single-tag");
     ASSERT_TRUE(baseline.has_value());
-    EXPECT_TRUE(IEC104::detail::ShouldReportSoe(false, DataCenterProto::QUALITY_GOOD, baseline));
+    EXPECT_TRUE(IEC104::detail::ShouldReportSoe(false, baseline));
   }
 }
 

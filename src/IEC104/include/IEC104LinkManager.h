@@ -94,6 +94,7 @@ private:
     bool CancelServerBindRetry();
 
     IEC104Proto::LinkConfig config;
+    uint64_t soeReplayGeneration = 0;
     uint32_t connId = 0;
     IEC104Proto::LinkState state = IEC104Proto::LINK_STATE_STOPPED;
     IEC104Proto::ConnectionState connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
@@ -103,8 +104,7 @@ private:
     PointTable pointTable;
     bool pointTableConfigured = false;
     std::unordered_map<std::string, mskdsp::numeric::Decimal20> lastReportedByTag;
-    // 遥信 SOE 变位判定基线：按 tag 记录上一次已成功上送的 (状态, 品质)。
-    // 链路启动、点表更新与配置重载时清空，清空后每个点会重新上送一次（首次规则）。
+    // 遥信 SOE 变位基线。启动链路功能、更新点表与重载配置后，首次点值只建立基线。
     std::unordered_map<std::string, detail::LastReportedSinglePoint> lastReportedSingleByTag;
     std::unordered_map<std::string, IEC104Proto::SimulationPoint> simulationValues;
     detail::SimulationPeriodicSchedule simulationPeriodic;
@@ -162,6 +162,7 @@ private:
                          std::optional<std::chrono::steady_clock::time_point> retrySince = std::nullopt);
   void loadPersistedConfig(std::string_view trigger);
   grpc::Status saveLinksLocked();
+  grpc::Status saveLinkConfigLocked(LinkRuntime &link, const IEC104Proto::LinkConfig &config);
   grpc::Status savePointTablesLocked();
   IEC104Proto::LinksConfig dumpLinksConfigLocked() const;
   IEC104Proto::PointTablesConfig dumpPointTablesConfigLocked() const;
@@ -179,7 +180,8 @@ private:
   void detachCommandSubscribeLocked(LinkRuntime *link, SubscribeShutdown *out);
 
   grpc::Status handleClientPointValue(const std::string &connName, const PointValue &pv);
-  bool storeAndSendSoe(const std::string &connName, const PointValue &pv, TcpLink *transport);
+  bool storeAndSendSoe(const std::string &connName, const PointValue &pv, TcpLink *transport,
+                       uint64_t replayGeneration);
   CommandResult handleCommandValue(const std::string &connName, const CommandValue &cv);
   static grpc::Status setSystemClock(int64_t tsMs);
   grpc::Status handleTimeSyncCommand(const std::string &connName, int64_t tsMs);
@@ -187,13 +189,14 @@ private:
                                                    const std::vector<std::string>& requestedTags = {});
   std::vector<PointValue> buildActivationSnapshot(const std::string &connName);
   bool isSimulationValueActive(const std::string &connName, const std::string &tag) const;
-  // 读取某条链路某 tag 的遥信变位基线；未记录时返回空，表示该点尚无历史基线（首次上送）。
+  // 读取某条链路某 tag 的遥信变位基线，未记录时返回空。
   std::optional<detail::LastReportedSinglePoint> lastReportedSinglePoint(const std::string &connName,
                                                                         const std::string &tag) const;
-  // 记录某条链路某 tag 本次已成功上送的遥信状态，作为下一次变位判定的基线。
+  // 记录用于下一次变位判定的状态和品质。
   void rememberReportedSinglePoint(const std::string &connName, const std::string &tag, bool value,
                                    DataCenterProto::Quality quality,
-                                   std::optional<uint8_t> wireQuality = std::nullopt);
+                                    std::optional<uint8_t> wireQuality = std::nullopt,
+                                    const TcpLink *transport = nullptr);
   grpc::Status fillSimulationSnapshotLocked(const LinkRuntime &link, IEC104Proto::SimulationSnapshot *out) const;
   grpc::Status sendSimulationValuesLocked(const std::string &connName, LinkRuntime &link, bool activeOnly);
   bool simulationPeriodicReadyLocked(const LinkRuntime &link) const;
