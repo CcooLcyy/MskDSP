@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <thread>
 
 #include "Logger.h"
@@ -160,8 +161,9 @@ void PlatformAgent::Run(std::stop_token stop) {
           thread.join();
       }
     };
+    constexpr std::size_t maxConcurrentTunnels = 64;
     std::vector<Task> tasks;
-    tasks.reserve(16);
+    tasks.reserve(maxConcurrentTunnels);
     remote::PlatformMessage message;
     while (control->active.load() && control->stream->Read(&message)) {
       if (!control->welcomed.load()) {
@@ -178,7 +180,8 @@ void PlatformAgent::Run(std::stop_token stop) {
         std::erase_if(tasks, [](Task &task) { return task.connection->completed.load(); });
         const auto request = message.open_tunnel();
         LOG_INFO("平台接入收到隧道通知，隧道={}，服务={}", request.tunnel_id(), request.service());
-        if (request.tunnel_id().empty() || request.attach_token().empty() || tasks.size() >= 16) {
+        if (request.tunnel_id().empty() || request.attach_token().empty() || tasks.size() >= maxConcurrentTunnels) {
+          LOG_WARNING("平台接入拒绝隧道请求，设备={}，隧道={}，服务={}，当前占用={}，并发上限={}", config_.deviceId, request.tunnel_id(), request.service(), tasks.size(), maxConcurrentTunnels);
           remote::DeviceMessage failure;
           failure.mutable_tunnel_failure()->set_tunnel_id(request.tunnel_id());
           failure.mutable_tunnel_failure()->set_message("隧道参数无效或连接数量已达上限");
