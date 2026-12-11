@@ -136,7 +136,6 @@ PAYLOAD_TAR=""
 PAYLOAD_TMP_DIR=""
 INSTALL_STAGING_DIR=""
 INSTALL_SWITCH_STARTED=0
-NEED_UPDATE=0
 CLEANUP_REPO=0
 IMAGE_REPO=""
 # 宿主机独立更新器识别此标记；仅受管理模式保留回退镜像。
@@ -416,7 +415,6 @@ load_image_if_needed() {
     echo "镜像配置相同，跳过加载: ${IMAGE_TAG}"
     LOCAL_IMAGE_ID="${existing_id}"
     cleanup_payload
-    NEED_UPDATE=0
     return 0
   fi
 
@@ -435,7 +433,6 @@ load_image_if_needed() {
     docker rmi "${existing_id}" >/dev/null 2>&1 || true
   fi
 
-  NEED_UPDATE=1
   cleanup_payload
 }
 
@@ -456,11 +453,6 @@ cleanup_repo_tags() {
 }
 
 stage_module_dir() {
-  local module_dir="${HOST_DIR}/module"
-  if [[ "${NEED_UPDATE}" -eq 0 && -n "$(ls -A "${module_dir}" 2>/dev/null || true)" ]]; then
-    return 0
-  fi
-
   local staged_module="${INSTALL_STAGING_DIR}/module"
   local init_name="mskdsp-init-$$"
   mkdir "${staged_module}"
@@ -470,6 +462,8 @@ stage_module_dir() {
     die "从镜像暂存模块失败，未替换既有业务容器"
   fi
   docker rm "${init_name}" >/dev/null
+  [[ -n "$(ls -A -- "${staged_module}")" ]] \
+    || die "镜像中的模块目录为空，未替换既有业务容器"
 }
 
 stage_default_conf() {
@@ -492,16 +486,34 @@ stage_default_conf() {
   fi
 }
 
-apply_runtime_files() {
+switch_module_dir() {
   local module_dir="${HOST_DIR}/module"
-  local conf_dir="${HOST_DIR}/conf"
-  if [[ -d "${INSTALL_STAGING_DIR}/module" ]]; then
-    mkdir -p "${module_dir}"
-    find "${module_dir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-    cp -a "${INSTALL_STAGING_DIR}/module/." "${module_dir}/"
-    echo "已从镜像同步模块目录: ${module_dir}"
+  if [[ -e "${module_dir}" || -L "${module_dir}" ]]; then
+    mv -T -- "${module_dir}" "${INSTALL_STAGING_DIR}/previous-module" \
+      || die "暂存既有模块目录失败: ${module_dir}"
   fi
+  mv -T -- "${INSTALL_STAGING_DIR}/module" "${module_dir}" \
+    || die "切换模块目录失败: ${module_dir}"
+  echo "已从镜像同步模块目录: ${module_dir}"
+}
 
+restore_previous_module_dir() {
+  local previous_module="${INSTALL_STAGING_DIR}/previous-module"
+  # 候选目录仍在暂存位置，说明切换尚未完成。
+  if [[ ! -d "${INSTALL_STAGING_DIR}/module" || ( ! -e "${previous_module}" && ! -L "${previous_module}" ) ]]; then
+    return 0
+  fi
+  local module_dir="${HOST_DIR}/module"
+  if [[ -e "${module_dir}" || -L "${module_dir}" ]] || ! mv -T -- "${previous_module}" "${module_dir}"; then
+    echo "错误: 恢复既有模块目录失败，旧模块保留在: ${previous_module}" >&2
+    return 1
+  fi
+  echo "已恢复既有模块目录: ${module_dir}"
+}
+
+apply_runtime_files() {
+  local conf_dir="${HOST_DIR}/conf"
+  switch_module_dir
   mkdir -p "${conf_dir}"
   local conf_entries
   conf_entries="$(ls -A "${conf_dir}")"
@@ -527,7 +539,7 @@ apply_runtime_files() {
 cleanup_install() {
   local code="$1"
   cleanup_payload
-  if [[ -n "${INSTALL_STAGING_DIR}" ]]; then
+  if [[ -n "${INSTALL_STAGING_DIR}" ]] && restore_previous_module_dir; then
     rm -rf -- "${INSTALL_STAGING_DIR}" || echo "警告: 清理安装暂存目录失败: ${INSTALL_STAGING_DIR}" >&2
   fi
   if [[ "${MSKDSP_MANAGED_UPDATE:-0}" == "1" && "${code}" -ne 0 ]]; then
@@ -559,6 +571,8 @@ prepare_host_network() {
 
 start_container() {
   trap 'cleanup_install "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   require_cmd docker
   require_cmd python3
 

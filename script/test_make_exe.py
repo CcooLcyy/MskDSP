@@ -111,9 +111,13 @@ elif args[:1] == ["cp"]:
     target = Path(args[-1])
     if target.is_dir() or args[-1].endswith("/"):
         target.mkdir(parents=True, exist_ok=True)
-        (target / "default.json").write_text("{}", encoding="utf-8")
-        if target.name == "conf":
-            (target / "module_manager.jsonc").write_text("{}", encoding="utf-8")
+        if target.name == "module":
+            (target / "libIEC104.so.0.0.2").write_bytes(b"target IEC104")
+            (target / "libDataCenter.so.0.0.2").write_bytes(b"target DataCenter")
+        else:
+            (target / "default.json").write_text("{}", encoding="utf-8")
+            if target.name == "conf":
+                (target / "module_manager.jsonc").write_text("{}", encoding="utf-8")
     else:
         target.write_text("{}", encoding="utf-8")
 elif args[:1] == ["run"]:
@@ -332,10 +336,59 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
 
     # 候选文件提取失败必须发生在停止旧容器前。
     def test_staging_failure_preserves_old_container(self):
-        result = self.run_installer(container_status="running", stage_fail=True, managed_update=True)
-        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
-        self.assertEqual(self.calls("stop"), [])
+        identity = image_archive(self.payload)
+        files = {
+            self.root / "runtime/module/libIEC104.so.0.0.1": b"old IEC104",
+            self.root / "runtime/conf/config.db": b"existing business data",
+        }
+        for path, content in files.items():
+            path.parent.mkdir(parents=True)
+            path.write_bytes(content)
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                result = self.run_installer(current_id=identity["config_id"] if cached else "",
+                                            container_status="running", stage_fail=True, managed_update=True)
+                self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+                self.assertEqual(len(self.calls("load")), 0 if cached else 1)
+                self.assertEqual([Path(args[-1]).name for args in self.calls("cp")], ["module"])
+                self.assertEqual(self.calls("stop"), [])
+                self.assertNotIn(["rm", "a" * 64], self.calls("rm"))
+                self.assertEqual(self.calls("run"), [])
+                for path, content in files.items():
+                    self.assertEqual(path.read_bytes(), content)
+
+    # 新模块目录切换失败时恢复旧模块及原有配置，受管理更新继续走切换失败的处理流程。
+    def test_module_switch_failure_restores_old_module_dir(self) -> None:
+        runtime = self.root / "runtime"
+        module = runtime / "module"
+        module.mkdir(parents=True)
+        (module / "libIEC104.so.0.0.1").write_bytes(b"old IEC104")
+        conf = runtime / "conf"
+        conf.mkdir()
+        (conf / "module_manager.jsonc").write_bytes(b'{"old":true}')
+        mock_mv = self.bin / "mv"
+        mock_mv.write_text('''#!/usr/bin/env bash
+if [[ "$#" -ge 2 && "${@: -2:1}" == */.install-stage.*/module && "${@: -1}" == */runtime/module ]]; then
+    echo "模拟暂存模块重命名失败" >&2
+    exit 1
+fi
+command -p mv "$@"
+''', encoding="utf-8", newline="\n")
+        mock_mv.chmod(0o755)
+
+        identity = image_archive(self.payload)
+        result = self.run_installer(current_id=identity["config_id"], container_status="running",
+                                    managed_update=True)
+        self.assertIn("模拟暂存模块重命名失败", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(result.returncode, 78)
+        self.assertIn(["rm", "a" * 64], self.calls("rm"))
         self.assertEqual(self.calls("run"), [])
+        self.assertEqual({path.name: path.read_bytes() for path in module.iterdir()}, {
+            "libIEC104.so.0.0.1": b"old IEC104",
+        })
+        self.assertEqual((conf / "module_manager.jsonc").read_bytes(), b'{"old":true}')
+        self.assertEqual(list(runtime.glob(".install-stage.*")), [])
 
     # 已发起停止后，后续容器启动失败必须按常规失败处理。
     def test_managed_failure_after_stop_is_not_preparation_failure(self):
@@ -565,15 +618,33 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
     def test_image_update_preserves_platform_access(self) -> None:
         self.assert_platform_access_preserved(update=True)
 
-    # 经典归档的 config 身份相同，应安全跳过镜像加载。
+    # 经典归档的 config 身份相同时跳过加载，仍用缓存镜像的整套模块替换现场目录。
     def test_classic_same_config_skips_load(self) -> None:
+        runtime = self.root / "runtime"
+        module = runtime / "module"
+        module.mkdir(parents=True)
+        (module / "libIEC104.so.0.0.1").write_bytes(b"old IEC104")
+        (module / "libIEC104.so.0.0.2").write_bytes(b"different IEC104 build")
+        (module / "libCIOnly.so").write_bytes(b"CI-only module")
+        conf = runtime / "conf"
+        conf.mkdir()
+        config_db = b"SQLite format 3\x00existing business data"
+        (conf / "config.db").write_bytes(config_db)
+        (conf / "module_manager.jsonc").write_bytes(b'{"old":true}')
         identity = image_archive(self.payload)
-        result = self.run_installer(current_id=identity["config_id"])
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_installer(current_id=identity["config_id"], container_status="running")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls("load"), [])
         self.assertFalse(any(args[:2] == ["image", "save"] for args in self.calls("image")))
-        self.assertEqual(self.calls("run")[0][-1], identity["config_id"])
+        self.assertEqual([args[-1] for args in self.calls("run")], [identity["config_id"]])
         self.assertTrue(all(args[-1] == identity["config_id"] for args in self.calls("create")))
+        self.assertEqual(json.loads(self.state_path.read_text())["container_status"], "running")
+        self.assertEqual({path.name: path.read_bytes() for path in module.iterdir()}, {
+            "libIEC104.so.0.0.2": b"target IEC104",
+            "libDataCenter.so.0.0.2": b"target DataCenter",
+        })
+        self.assertEqual((conf / "config.db").read_bytes(), config_db)
+        self.assertEqual((conf / "module_manager.jsonc").read_bytes(), b"{}")
 
     # OCI manifest 与 config 已绑定时，containerd 身份应安全跳过加载。
     def test_oci_same_manifest_skips_load(self) -> None:
