@@ -21,6 +21,12 @@
 namespace ModbusRTU {
 
 struct MqttBusTestAccess {
+  // 只在测试等待超时后使用，避免丢失通知时异步任务在析构阶段继续阻塞。
+  static void WakeIdleBusAfterTimeout(MqttBus &bus) {
+    std::lock_guard lock(bus.mu_);
+    if (!bus.inFlight_) bus.wakeNextLocked();
+  }
+
   // 仅测试侧观察真实排队状态，生产线程不需要为观测额外唤醒。
   static bool WaitForWaiters(MqttBus &bus, size_t reads, size_t writes) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);

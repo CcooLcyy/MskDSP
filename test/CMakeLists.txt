@@ -1543,6 +1543,8 @@ target_link_libraries(modbusRtuLinkManager_test PRIVATE
 )
 
 mskdsp_add_isolated_test(modbusRtuLinkManager_test)
+# 异步事务丢失通知时，阻塞的线程可能在测试退出阶段等待，限制整个测试进程的运行时间。
+set_tests_properties(modbusRtuLinkManager_test PROPERTIES TIMEOUT 120)
 
 add_executable(modbusTcpBus_test
   modbus_tcp_bus_test.cc

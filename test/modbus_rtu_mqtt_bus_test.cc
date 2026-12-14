@@ -81,6 +81,73 @@ TEST_F(ModbusRtuMqttBusTest, StopsQueuedReadsWithoutWaitingForAnotherLink) {
   EXPECT_EQ(frames[1][0], 3);
 }
 
+// 逐笔确认读写入队，撤销中段及队首读后，后来的读写不能越过原队列或使下一笔丢失唤醒。
+TEST_F(ModbusRtuMqttBusTest, MixedQueuePreservesOrderAcrossMiddleAndHeadCancellation) {
+  const auto read = [this](uint8_t id, std::stop_token token = {}) {
+    return std::async(std::launch::async, [this, id, token] {
+      uint16_t value = 0;
+      return bus.ReadHoldingRegister(BusTarget{id, "排队读", token}, 0, &value);
+    });
+  };
+  const auto write = [this](uint8_t id) {
+    return std::async(std::launch::async, [this, id] { return bus.WriteSingleRegister(id, 0, 42); });
+  };
+  const auto reached = [this](bool ready) {
+    if (!ready) {
+      mqtt.ReleaseAll();
+      MqttBusTestAccess::WakeIdleBusAfterTimeout(bus);
+    }
+    return ready;
+  };
+  const auto queued = [&](size_t reads, size_t writes) {
+    return reached(MqttBusTestAccess::WaitForWaiters(bus, reads, writes));
+  };
+
+  std::stop_source headStop, middleStop;
+  auto active = read(1);
+  ASSERT_TRUE(reached(mqtt.WaitForCalls(1)));
+  auto head = read(2, headStop.get_token());
+  ASSERT_TRUE(queued(1, 0));
+  auto firstWrite = write(3);
+  ASSERT_TRUE(queued(1, 1));
+  auto firstRead = read(4);
+  ASSERT_TRUE(queued(2, 1));
+  auto middle = read(5, middleStop.get_token());
+  ASSERT_TRUE(queued(3, 1));
+  auto secondWrite = write(6);
+  ASSERT_TRUE(queued(3, 2));
+  auto secondRead = read(7);
+  ASSERT_TRUE(queued(4, 2));
+
+  middleStop.request_stop();
+  ASSERT_TRUE(reached(middle.wait_for(2s) == std::future_status::ready));
+  EXPECT_EQ(middle.get().error_code(), grpc::StatusCode::CANCELLED);
+  ASSERT_TRUE(queued(3, 2));
+  headStop.request_stop();
+  ASSERT_TRUE(reached(head.wait_for(2s) == std::future_status::ready));
+  EXPECT_EQ(head.get().error_code(), grpc::StatusCode::CANCELLED);
+  ASSERT_TRUE(queued(2, 2));
+  EXPECT_EQ(mqtt.Frames().size(), 1u);
+
+  mqtt.Release();
+  ASSERT_TRUE(reached(mqtt.WaitForCalls(2)));
+  ASSERT_TRUE(queued(2, 1));
+  auto lateWrite = write(8);
+  ASSERT_TRUE(queued(2, 2));
+  auto lateRead = read(9);
+  ASSERT_TRUE(queued(3, 2));
+  mqtt.ReleaseAll();
+  for (auto *request : {&active, &firstWrite, &firstRead, &secondWrite, &secondRead, &lateWrite, &lateRead}) {
+    ASSERT_TRUE(reached(request->wait_for(2s) == std::future_status::ready));
+    EXPECT_TRUE(request->get().ok());
+  }
+  std::vector<uint8_t> order;
+  for (const auto &frame : mqtt.Frames()) order.push_back(frame.front());
+  EXPECT_EQ(order, (std::vector<uint8_t>{1, 3, 4, 6, 7, 8, 9}));
+  EXPECT_EQ(mqtt.PeakInFlight(), 1u);
+  EXPECT_TRUE(queued(0, 0));
+}
+
 // 读已提交时停止不能释放串口，三种写命令均须等到读应答后逐笔完成。
 TEST_F(ModbusRtuMqttBusTest, InFlightReadAndAcceptedWritesRemainSerialized) {
   std::stop_source stop;

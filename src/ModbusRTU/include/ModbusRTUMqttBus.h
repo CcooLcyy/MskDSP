@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -83,7 +84,8 @@ private:
   MqttClient* client_ = nullptr;
   // 短时持锁维护占用状态，等待 MQTT 应答期间允许其他轮询读响应停止信号。
   std::mutex mu_;
-  std::condition_variable_any available_;
+  // 读写共用一个先进先出队列，每个节点只唤醒自己的等待者。
+  std::list<std::condition_variable_any> waiters_;
   std::condition_variable drained_;
   std::size_t waitingReads_ = 0;
   std::size_t waitingWrites_ = 0;

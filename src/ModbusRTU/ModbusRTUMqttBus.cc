@@ -55,21 +55,37 @@ public:
 
   grpc::Status acquire(const BusTarget *read = nullptr) {
     std::unique_lock lock(bus_.mu_);
-    if (bus_.inFlight_) {
+    // 已经通知的队首还未拿回锁时，新请求也必须排队。
+    if (bus_.inFlight_ || !bus_.waiters_.empty()) {
+      auto &queue = bus_.waiters_;
+      const auto ticket = queue.emplace(queue.end());
       auto &waiting = read ? bus_.waitingReads_ : bus_.waitingWrites_;
       ++waiting;
-      const auto available = [this] { return !bus_.inFlight_; };
-      if (read) {
-        bus_.available_.wait(lock, read->stopToken, available);
-      } else {
-        bus_.available_.wait(lock, available);
+      const auto available = [&] { return !bus_.inFlight_ && ticket == queue.begin(); };
+      // stop_token 只通知本节点，避免停止一条连接时唤醒整条总线并打乱顺序。
+      try {
+        if (read) {
+          ticket->wait(lock, read->stopToken, available);
+        } else {
+          ticket->wait(lock, available);
+        }
+      } catch (...) {
+        --waiting;
+        queue.erase(ticket);
+        if (!bus_.inFlight_) bus_.wakeNextLocked();
+        throw;
       }
       --waiting;
+      queue.erase(ticket);
     }
     // 停止和总线释放可能同时发生；若本次不再占用，仍需唤醒下一笔。
     if (read && read->stopToken.stop_requested()) {
       if (!bus_.inFlight_) bus_.wakeNextLocked();
+      const auto reads = bus_.waitingReads_;
+      const auto writes = bus_.waitingWrites_;
       lock.unlock();
+      LOG_DEBUG("ModbusRTU MQTT 取消轮询后保留原队列: serial_port={}, 排队读={}, 排队写={}",
+                bus_.config_.serial_port(), reads, writes);
       return bus_.cancelledRead(*read);
     }
     auto status = bus_.ensureOpenLocked();
@@ -95,8 +111,8 @@ private:
 };
 
 void MqttBus::wakeNextLocked() {
-  if (waitingReads_ || waitingWrites_) {
-    available_.notify_one();
+  if (!waiters_.empty()) {
+    waiters_.front().notify_one();
   } else {
     drained_.notify_all();
   }
@@ -119,7 +135,7 @@ grpc::Status MqttBus::Open() {
 
 void MqttBus::Close() {
   std::unique_lock lock(mu_);
-  drained_.wait(lock, [this] { return !inFlight_ && !waitingReads_ && !waitingWrites_; });
+  drained_.wait(lock, [this] { return !inFlight_ && waiters_.empty(); });
   if (!opened_) {
     return;
   }
