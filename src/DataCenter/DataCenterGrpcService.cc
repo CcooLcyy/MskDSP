@@ -27,6 +27,8 @@
 #include "DataCenterCore.h"
 #include "DataCenterQuality.hpp"
 #include "DataCenterStateStore.h"
+#include "DataCenterVisiblePoints.hpp"
+#include "DisplayTransport.hpp"
 #include "Logger.h"
 
 namespace DataCenter {
@@ -391,6 +393,7 @@ struct DataCenterGrpcServiceImpl::Impl {
 
   std::mutex mu;
   DataCenterCore core;
+  VisiblePointViews visibleViews;
   DataCenterStateStore stateStore;
   // 完整状态保存失败后保留标记，避免将仅存在于内存的变更当作已持久化。
   bool stateNeedsPersistence{false};
@@ -1293,7 +1296,7 @@ grpc::Status DataCenterGrpcServiceImpl::BatchPublish(grpc::ServerContext*, const
 }
 
 grpc::Status DataCenterGrpcServiceImpl::GetSourceLatest(
-    grpc::ServerContext*,
+    grpc::ServerContext* context,
     const DataCenterProto::GetSourceLatestRequest* request,
     DataCenterProto::GetSourceLatestResponse* response) {
   if (request == nullptr || response == nullptr) {
@@ -1301,8 +1304,11 @@ grpc::Status DataCenterGrpcServiceImpl::GetSourceLatest(
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
 
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  auto status = impl_->core.GetSourceLatest(*request, response);
+  grpc::Status status;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    status = impl_->core.GetSourceLatest(*request, response);
+  }
   if (!status.ok()) {
     LOG_ERROR("DataCenter 获取源端最新值失败: conn_id={}, tags={}, 原因={}",
               request->conn_id(), request->tags_size(), status.error_message());
@@ -1310,16 +1316,41 @@ grpc::Status DataCenterGrpcServiceImpl::GetSourceLatest(
   }
   LOG_DEBUG("DataCenter 已获取源端最新值: conn_id={}, tags={}, updates={}",
             request->conn_id(), request->tags_size(), response->updates_size());
+  mskdsp::display::PrepareResponse(context, *response, "DataCenter.GetSourceLatest");
   return grpc::Status::OK;
 }
 
-grpc::Status DataCenterGrpcServiceImpl::GetLatest(grpc::ServerContext*, const DataCenterProto::GetLatestRequest* request, DataCenterProto::GetLatestResponse* response) {
+grpc::Status DataCenterGrpcServiceImpl::GetLatest(grpc::ServerContext* context, const DataCenterProto::GetLatestRequest* request, DataCenterProto::GetLatestResponse* response) {
   if (request == nullptr || response == nullptr) {
     LOG_ERROR("DataCenter GetLatest 请求为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  return impl_->core.GetLatest(*request, response);
+  grpc::Status status;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    status = impl_->core.GetLatest(*request, response);
+  }
+  if (status.ok()) mskdsp::display::PrepareResponse(context, *response, "DataCenter.GetLatest");
+  return status;
+}
+
+grpc::Status DataCenterGrpcServiceImpl::ReadVisiblePoints(
+    grpc::ServerContext* context, const DataCenterProto::ReadVisiblePointsRequest* request,
+    DataCenterProto::ReadVisiblePointsResponse* response) {
+  if (!request || !response) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "可见点读取请求或响应为空"};
+  }
+  const auto status = impl_->visibleViews.Read(*request, response, impl_->core, impl_->mu);
+  if (!status.ok()) {
+    LOG_WARNING("DataCenter 可见点读取失败: 连接={}, 目的端={}, 标签数={}, 原因={}",
+                request->conn_id(), request->destination(), request->tags_size(), status.error_message());
+    return status;
+  }
+  LOG_DEBUG("DataCenter 可见点读取完成: 连接={}, 目的端={}, 首次={}, 变更数={}, 时间数={}, 要求重置={}",
+            request->conn_id(), request->destination(), request->cursor().empty(),
+            response->changes_size(), response->times_size(), response->reset_required());
+  mskdsp::display::PrepareResponse(context, *response, "DataCenter.ReadVisiblePoints");
+  return grpc::Status::OK;
 }
 
 grpc::Status DataCenterGrpcServiceImpl::GetThroughputSnapshot(

@@ -7,6 +7,7 @@
 #include "DLT645.grpc.pb.h"
 #include "DLT645.h"
 #include "DLT645.pb.h"
+#include "LinkChanges.hpp"
 
 namespace DLT645 {
 class DLT645GrpcServiceImpl : public DLT645Proto::DLT645Service::Service {
@@ -30,6 +31,8 @@ public:
   grpc::Status ListLinks(grpc::ServerContext* context,
                          const DLT645Proto::Empty* request,
                          DLT645Proto::ListLinksResponse* response) override;
+  grpc::Status ListLinkChanges(grpc::ServerContext* context, const DLT645Proto::ListLinkChangesRequest* request,
+                               DLT645Proto::ListLinkChangesResponse* response) override;
   grpc::Status DeleteLink(grpc::ServerContext* context,
                           const DLT645Proto::DeleteLinkRequest* request,
                           DLT645Proto::Empty* response) override;
@@ -50,6 +53,8 @@ public:
                              DLT645Proto::PointTable* response) override;
 
 private:
+  grpc::Status readLinks(DLT645Proto::ListLinksResponse* response);
+  mskdsp::display::LinkSnapshots<DLT645Proto::LinkInfo> linkSnapshots_;
   DLT645* module_{nullptr};
 };
 }  // namespace DLT645

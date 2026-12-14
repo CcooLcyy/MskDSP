@@ -23,6 +23,7 @@
 
 #include "DataCenterGrpcService.h"
 #include "DataCenterStateStore.h"
+#include "DataCenterVisiblePoints.hpp"
 #include "Logger.h"
 
 namespace {
@@ -305,6 +306,30 @@ protected:
     DataCenterProto::Empty resp;
     auto status = stub_->UpsertRoutes(&ctx, req, &resp);
     ASSERT_TRUE(status.ok()) << status.error_message();
+  }
+
+  void PublishVisible(uint32_t connId, const char* tag, int64_t value, int64_t timestamp,
+                      std::optional<uint32_t> flags = std::nullopt) {
+    DataCenterProto::PublishRequest request;
+    request.set_conn_id(connId);
+    request.set_tag(tag);
+    request.mutable_value()->set_int_value(value);
+    request.set_ts_ms(timestamp);
+    if (flags) request.set_quality_flags(*flags);
+    else request.set_quality(DataCenterProto::QUALITY_GOOD);
+    grpc::ClientContext context;
+    DataCenterProto::Empty response;
+    ASSERT_TRUE(stub_->Publish(&context, request, &response).ok());
+  }
+
+  DataCenterProto::ReadVisiblePointsResponse ReadVisible(
+      const DataCenterProto::ReadVisiblePointsRequest& request,
+      grpc::StatusCode expected = grpc::StatusCode::OK) {
+    grpc::ClientContext context;
+    DataCenterProto::ReadVisiblePointsResponse response;
+    const auto status = stub_->ReadVisiblePoints(&context, request, &response);
+    EXPECT_EQ(status.error_code(), expected) << status.error_message();
+    return response;
   }
 
   std::unique_ptr<ScopedTempDir> tmpDir_;
@@ -1201,6 +1226,266 @@ TEST_F(DataCenterGrpcServiceTest, GetSourceLatestReturnsUnroutedPointAndRejectsM
     auto status = stub_->GetSourceLatest(&ctx, req, &resp);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
   }
+}
+
+// 验证：源端按视图顺序读取，序号单独变化不传，时间、品质和值分开更新，丢包重试不会漏更。
+TEST_F(DataCenterGrpcServiceTest, VisibleSourceReturnsOnlyChangedFieldsAndRejectsStaleCursor) {
+  const auto id = GetOrCreateConnection("ModbusRTU", "源连接").conn_id();
+  PublishVisible(id, "A", 1, 100);
+  PublishVisible(id, "B", 2, 100);
+  PublishVisible(id, "隐藏点", 9, 100);
+  DataCenterProto::ReadVisiblePointsRequest request;
+  request.set_conn_id(id);
+  for (auto tag : {"B", "C", "A"}) request.add_tags(tag);
+  const auto first = ReadVisible(request);
+  ASSERT_FALSE(first.cursor().empty());
+  ASSERT_EQ(first.changes_size(), 2);
+  EXPECT_EQ(first.changes(0).index(), 0u);
+  EXPECT_EQ(first.changes(0).value().int_value(), 2);
+  EXPECT_GT(first.changes(0).sequence(), first.changes(1).sequence());
+  EXPECT_EQ(first.changes(1).index(), 2u);
+  EXPECT_FALSE(first.changes(1).has_quality_flags());
+  request.clear_tags();
+  request.set_cursor(first.cursor());
+  PublishVisible(id, "A", 1, 100);
+  PublishVisible(id, "隐藏点", 10, 200);
+  const auto unchanged = ReadVisible(request);
+  EXPECT_EQ(unchanged.cursor(), first.cursor());
+  EXPECT_TRUE(unchanged.changes().empty());
+  EXPECT_TRUE(unchanged.times().empty());
+
+  PublishVisible(id, "B", 2, 200);
+  const auto timeOnly = ReadVisible(request);
+  EXPECT_TRUE(timeOnly.changes().empty());
+  ASSERT_EQ(timeOnly.times_size(), 1);
+  EXPECT_EQ(timeOnly.times(0).index(), 0u);
+  EXPECT_EQ(timeOnly.times(0).ts_ms(), 200);
+  ASSERT_FALSE(timeOnly.cursor().empty());
+  EXPECT_NE(timeOnly.cursor(), first.cursor());
+  EXPECT_TRUE(ReadVisible(request).reset_required());
+
+  request.set_cursor(timeOnly.cursor());
+  PublishVisible(id, "C", 3, 200);
+  PublishVisible(id, "A", 1, 100, 0u);
+  const auto added = ReadVisible(request);
+  ASSERT_EQ(added.changes_size(), 2);
+  EXPECT_EQ(added.changes(0).index(), 1u);
+  EXPECT_EQ(added.changes(1).index(), 2u);
+  EXPECT_TRUE(added.changes(1).has_quality_flags());
+  EXPECT_EQ(added.changes(1).quality_flags(), 0u);
+  EXPECT_TRUE(added.times().empty());
+  EXPECT_NE(added.cursor(), timeOnly.cursor());
+  request.set_cursor(added.cursor());
+  PublishVisible(id, "A", 1, 100, DataCenterProto::QUALITY_FLAG_INVALID);
+  PublishVisible(id, "B", 4, 300);
+  const auto changed = ReadVisible(request);
+  ASSERT_EQ(changed.changes_size(), 2);
+  EXPECT_EQ(changed.changes(0).value().int_value(), 4);
+  EXPECT_EQ(changed.changes(0).ts_ms(), 300);
+  EXPECT_EQ(changed.changes(1).quality(), DataCenterProto::QUALITY_BAD);
+  EXPECT_TRUE(changed.times().empty());
+}
+
+// 验证：新客户端声明压缩能力后，大响应经真实 gRPC 通道解码出的内容与普通读取一致。
+TEST_F(DataCenterGrpcServiceTest, VisibleLargeReadPreservesBytesWithGzipOptIn) {
+  const auto id = GetOrCreateConnection("ModbusRTU", "大点值").conn_id();
+  DataCenterProto::PublishRequest publish;
+  publish.set_conn_id(id);
+  publish.set_tag("大报文");
+  publish.mutable_value()->set_bytes_value(std::string(16384, 'x'));
+  grpc::ClientContext writer;
+  DataCenterProto::Empty empty;
+  ASSERT_TRUE(stub_->Publish(&writer, publish, &empty).ok());
+
+  DataCenterProto::ReadVisiblePointsRequest request;
+  request.set_conn_id(id);
+  request.add_tags("大报文");
+  const auto plain = ReadVisible(request);
+  ASSERT_EQ(plain.changes_size(), 1);
+  grpc::ClientContext reader;
+  reader.AddMetadata("x-msk-accept-gzip", "1");
+  DataCenterProto::ReadVisiblePointsResponse result;
+  ASSERT_TRUE(stub_->ReadVisiblePoints(&reader, request, &result).ok());
+  ASSERT_EQ(result.changes_size(), 1);
+  EXPECT_EQ(result.changes(0).SerializeAsString(), plain.changes(0).SerializeAsString());
+}
+
+// 验证：两个请求同时推进同一游标，只有一个取得变化；另一客户端不受影响。
+TEST_F(DataCenterGrpcServiceTest, VisibleConcurrentRetriesDoNotConsumeAnotherClientsUpdates) {
+  const auto id = GetOrCreateConnection("ModbusRTU", "并发读取").conn_id();
+  DataCenterProto::ReadVisiblePointsRequest request;
+  request.set_conn_id(id);
+  request.add_tags("A");
+  const auto first = ReadVisible(request);
+  const auto other = ReadVisible(request);
+  ASSERT_FALSE(first.cursor().empty());
+  ASSERT_FALSE(other.cursor().empty());
+  ASSERT_NE(first.cursor(), other.cursor());
+  PublishVisible(id, "A", 42, 100);
+  request.clear_tags();
+  request.set_cursor(first.cursor());
+  std::promise<void> start;
+  auto gate = start.get_future().share();
+  auto read = [&] {
+    gate.wait();
+    return ReadVisible(request);
+  };
+  auto left = std::async(std::launch::async, read);
+  auto right = std::async(std::launch::async, read);
+  start.set_value();
+  const auto a = left.get();
+  const auto b = right.get();
+  ASSERT_NE(a.reset_required(), b.reset_required());
+  const auto& applied = a.reset_required() ? b : a;
+  ASSERT_EQ(applied.changes_size(), 1);
+  EXPECT_EQ(applied.changes(0).value().int_value(), 42);
+  EXPECT_NE(applied.cursor(), first.cursor());
+  request.set_cursor(other.cursor());
+  EXPECT_EQ(ReadVisible(request).changes_size(), 1);
+}
+
+// 验证：目的端按改写后的标签读取，删除来源后明确清空，删除视图连接后游标失效。
+TEST_F(DataCenterGrpcServiceTest, VisibleDestinationReportsRemovalAndResetsAfterDeletion) {
+  const auto src = GetOrCreateConnection("ModbusRTU", "源连接");
+  const auto dst = GetOrCreateConnection("IEC104", "目的连接");
+  UpsertRoutes({{src.conn_id(), "A", dst.conn_id(), "B"}});
+  PublishVisible(src.conn_id(), "A", 42, 123);
+  DataCenterProto::ReadVisiblePointsRequest request;
+  request.set_destination(true);
+  request.set_conn_id(dst.conn_id());
+  request.add_tags("B");
+  const auto first = ReadVisible(request);
+  ASSERT_EQ(first.changes_size(), 1);
+  EXPECT_EQ(first.changes(0).value().int_value(), 42);
+  EXPECT_EQ(first.changes(0).sequence(), 0u);
+  request.clear_tags();
+  request.set_cursor(first.cursor());
+  const auto erase = [&](const DataCenterProto::ConnectionInfo& connection) {
+    grpc::ClientContext context;
+    DataCenterProto::DeleteConnectionRequest deletion;
+    deletion.mutable_key()->set_module_name(connection.module_name());
+    deletion.mutable_key()->set_conn_name(connection.conn_name());
+    DataCenterProto::Empty response;
+    ASSERT_TRUE(stub_->DeleteConnection(&context, deletion, &response).ok());
+  };
+  erase(src);
+  const auto removed = ReadVisible(request);
+  ASSERT_EQ(removed.changes_size(), 1);
+  EXPECT_TRUE(removed.changes(0).removed());
+  EXPECT_FALSE(removed.changes(0).has_value());
+  request.set_cursor(removed.cursor());
+  EXPECT_TRUE(ReadVisible(request).changes().empty());
+  erase(dst);
+  EXPECT_TRUE(ReadVisible(request).reset_required());
+  request.clear_cursor();
+  request.add_tags("B");
+  ReadVisible(request, grpc::StatusCode::NOT_FOUND);
+}
+
+// 验证：禁止空视图、重复或过多标签以及混用首屏与增量参数，游标绑定方向与连接。
+TEST_F(DataCenterGrpcServiceTest, VisibleRequestsValidateShapeAndScope) {
+  DataCenterProto::ReadVisiblePointsRequest request;
+  const auto id = GetOrCreateConnection("ModbusRTU", "源连接").conn_id();
+  request.add_tags("A");
+  ReadVisible(request, grpc::StatusCode::INVALID_ARGUMENT);
+  request.set_conn_id(id);
+  request.clear_tags();
+  ReadVisible(request, grpc::StatusCode::INVALID_ARGUMENT);
+  request.add_tags("");
+  ReadVisible(request, grpc::StatusCode::INVALID_ARGUMENT);
+  request.clear_tags();
+  for (int i = 0; i < 512; ++i) request.add_tags(std::to_string(i));
+  const auto first = ReadVisible(request);
+  ASSERT_FALSE(first.cursor().empty());
+  EXPECT_TRUE(first.changes().empty());
+  request.add_tags("512");
+  ReadVisible(request, grpc::StatusCode::INVALID_ARGUMENT);
+  request.clear_tags();
+  request.add_tags("A");
+  request.add_tags("A");
+  ReadVisible(request, grpc::StatusCode::INVALID_ARGUMENT);
+  request.clear_tags();
+  request.add_tags("A");
+  request.set_cursor(first.cursor());
+  ReadVisible(request, grpc::StatusCode::INVALID_ARGUMENT);
+  request.clear_tags();
+  request.set_destination(true);
+  EXPECT_TRUE(ReadVisible(request).reset_required());
+  request.set_destination(false);
+  request.set_conn_id(id + 1);
+  EXPECT_TRUE(ReadVisible(request).reset_required());
+  request.set_conn_id(id);
+  request.set_cursor("无效游标");
+  EXPECT_TRUE(ReadVisible(request).reset_required());
+}
+
+// 验证：用可控时间检查闲置过期、容量淘汰和服务重建，超大结果可读但不占游标。
+TEST(DataCenterVisiblePointsTest, BoundsRetainedViewsAndRequiresFreshSnapshots) {
+  DataCenter::DataCenterCore core;
+  std::mutex mutex;
+  DataCenterProto::GetOrCreateConnectionRequest create;
+  create.mutable_key()->set_module_name("ModbusRTU");
+  create.mutable_key()->set_conn_name("测试");
+  DataCenterProto::ConnectionInfo info;
+  ASSERT_TRUE(core.GetOrCreateConnection(create, &info).ok());
+  DataCenterProto::ReadVisiblePointsRequest request;
+  request.set_conn_id(info.conn_id());
+  request.add_tags("A");
+  DataCenter::VisiblePointViews views;
+  DataCenterProto::ReadVisiblePointsResponse response;
+  auto now = std::chrono::steady_clock::now();
+  auto read = [&] {
+    response.Clear();
+    ASSERT_TRUE(views.Read(request, &response, core, mutex, now).ok());
+  };
+  read();
+  const auto oldest = response.cursor();
+  for (int i = 0; i < 256; ++i) read();
+  const auto newest = response.cursor();
+  request.clear_tags();
+  request.set_cursor(oldest);
+  read();
+  EXPECT_TRUE(response.reset_required());
+  request.set_cursor(newest);
+  DataCenter::VisiblePointViews restarted;
+  response.Clear();
+  ASSERT_TRUE(restarted.Read(request, &response, core, mutex, now).ok());
+  EXPECT_TRUE(response.reset_required());
+  now += std::chrono::seconds(59);
+  read();
+  EXPECT_FALSE(response.reset_required());
+  now += std::chrono::seconds(60);
+  read();
+  EXPECT_TRUE(response.reset_required());
+
+  request.clear_cursor();
+  request.add_tags("A");
+  DataCenterProto::PublishRequest publish;
+  publish.set_conn_id(info.conn_id());
+  publish.set_tag("A");
+  publish.mutable_value()->set_bytes_value(std::string(1024 * 1024, 'a'));
+  std::vector<DataCenterProto::PointUpdate> updates;
+  ASSERT_TRUE(core.Publish(publish, &updates).ok());
+  read();
+  EXPECT_EQ(response.changes_size(), 1);
+  EXPECT_TRUE(response.cursor().empty());
+
+  // 不达到视图数上限时，合计字节超过预算也要淘汰最旧的游标。
+  publish.mutable_value()->set_bytes_value(std::string(512 * 1024, 'b'));
+  ASSERT_TRUE(core.Publish(publish, &updates).ok());
+  read();
+  const auto firstLarge = response.cursor();
+  ASSERT_FALSE(firstLarge.empty());
+  for (int i = 0; i < 32; ++i) read();
+  const auto lastLarge = response.cursor();
+  request.clear_tags();
+  request.set_cursor(firstLarge);
+  read();
+  EXPECT_TRUE(response.reset_required());
+  request.set_cursor(lastLarge);
+  read();
+  EXPECT_FALSE(response.reset_required());
+  EXPECT_TRUE(response.changes().empty());
 }
 
 // 验证：DataCenter gRPC 吞吐量快照反映按路由生成的目的端点更新数。

@@ -367,6 +367,34 @@ grpc::Status DataCenterCore::StoreAcceptedCommand(
   return grpc::Status::OK;
 }
 
+grpc::Status DataCenterCore::CopyVisiblePoints(uint32_t connId, bool destination,
+                                               const std::vector<std::string> &tags,
+                                               std::vector<DataCenterProto::VisiblePointChange> &points) const {
+  if (!connections_.contains(connId)) {
+    return {grpc::StatusCode::NOT_FOUND, "可见点所属连接未注册"};
+  }
+  points.clear();
+  points.resize(tags.size());
+  const auto copy = [&](const auto &cache) {
+    for (size_t index = 0; index < tags.size(); ++index) {
+      const auto it = cache.find(EndpointKey{connId, tags[index]});
+      if (it == cache.end()) continue;
+      const auto &source = it->second;
+      auto &point = points[index];
+      point.set_index(static_cast<uint32_t>(index));
+      *point.mutable_value() = source.value();
+      point.set_ts_ms(source.ts_ms());
+      detail::CopyQuality(source, source.quality(), &point);
+      if constexpr (requires { source.sequence(); }) {
+        point.set_sequence(source.sequence());
+      }
+    }
+  };
+  if (destination) copy(latestByDst_);
+  else copy(latestBySrc_);
+  return grpc::Status::OK;
+}
+
 grpc::Status DataCenterCore::GetLatest(const DataCenterProto::GetLatestRequest &request, DataCenterProto::GetLatestResponse *out) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");

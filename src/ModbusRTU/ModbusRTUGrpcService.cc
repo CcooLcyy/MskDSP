@@ -2,6 +2,7 @@
 
 #include <grpcpp/support/status.h>
 
+#include "DisplayTransport.hpp"
 #include "Logger.h"
 #include "ModbusRTU.h"
 
@@ -108,7 +109,27 @@ grpc::Status ModbusRTUGrpcServiceImpl::GetLink(
 }
 
 grpc::Status ModbusRTUGrpcServiceImpl::ListLinks(
-    grpc::ServerContext*, const ModbusRTUProto::Empty*, ModbusRTUProto::ListLinksResponse* response) {
+    grpc::ServerContext* context, const ModbusRTUProto::Empty*, ModbusRTUProto::ListLinksResponse* response) {
+  auto status = readLinks(response);
+  if (status.ok() && context) mskdsp::display::PrepareResponse(context, *response, "ModbusRTU.ListLinks");
+  return status;
+}
+
+grpc::Status ModbusRTUGrpcServiceImpl::ListLinkChanges(
+    grpc::ServerContext* context, const ModbusRTUProto::ListLinkChangesRequest* request,
+    ModbusRTUProto::ListLinkChangesResponse* response) {
+  if (!request || !response) return {grpc::StatusCode::INVALID_ARGUMENT, "连接增量请求或响应为空"};
+  ModbusRTUProto::ListLinksResponse all;
+  auto status = readLinks(&all);
+  if (!status.ok()) return status;
+  linkSnapshots_.Build(request->cursor(), all.links(), *response);
+  LOG_DEBUG("ModbusRTU 连接列表同步完成: 全量={}, 返回连接数={}, 删除数={}",
+            response->full(), response->links_size(), response->removed_conn_ids_size());
+  if (context) mskdsp::display::PrepareResponse(context, *response, "ModbusRTU.ListLinkChanges");
+  return grpc::Status::OK;
+}
+
+grpc::Status ModbusRTUGrpcServiceImpl::readLinks(ModbusRTUProto::ListLinksResponse* response) {
   if (module_ == nullptr) {
     LOG_ERROR("ModbusRTU 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -203,7 +224,7 @@ grpc::Status ModbusRTUGrpcServiceImpl::UpsertPointTable(
 }
 
 grpc::Status ModbusRTUGrpcServiceImpl::GetPointTable(
-    grpc::ServerContext*, const ModbusRTUProto::GetPointTableRequest* request, ModbusRTUProto::PointTable* response) {
+    grpc::ServerContext* context, const ModbusRTUProto::GetPointTableRequest* request, ModbusRTUProto::PointTable* response) {
   if (module_ == nullptr) {
     LOG_ERROR("ModbusRTU 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -215,6 +236,9 @@ grpc::Status ModbusRTUGrpcServiceImpl::GetPointTable(
   auto status = module_->linkManager().GetPointTable(request->conn_name(), response);
   if (!status.ok()) {
     LOG_ERROR("ModbusRTU 查询点表失败: conn_name={}, 原因={}", request->conn_name(), status.error_message());
+  } else if (context) {
+    mskdsp::display::PrepareResponse(context, *response, "ModbusRTU.GetPointTable",
+                                    mskdsp::display::kModbusTableLimit);
   }
   return status;
 }

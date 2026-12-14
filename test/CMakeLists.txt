@@ -370,6 +370,7 @@ mskdsp_add_isolated_test(dataCenterStateStore_test)
 
 add_executable(dataCenterGrpcService_test
   data_center_grpc_service_test.cc
+  protocol_display_sync_test.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterGrpcService.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCore.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCoreConnection.cc

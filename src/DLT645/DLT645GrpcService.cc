@@ -4,6 +4,7 @@
 
 #include <google/protobuf/message.h>
 
+#include "DisplayTransport.hpp"
 #include "Logger.h"
 #include "ProtoLogUtil.hpp"
 
@@ -112,9 +113,28 @@ grpc::Status DLT645GrpcServiceImpl::GetLink(grpc::ServerContext*,
   return status;
 }
 
-grpc::Status DLT645GrpcServiceImpl::ListLinks(grpc::ServerContext*,
-                                              const DLT645Proto::Empty*,
-                                              DLT645Proto::ListLinksResponse* response) {
+grpc::Status DLT645GrpcServiceImpl::ListLinks(
+    grpc::ServerContext* context, const DLT645Proto::Empty*, DLT645Proto::ListLinksResponse* response) {
+  auto status = readLinks(response);
+  if (status.ok() && context) mskdsp::display::PrepareResponse(context, *response, "DLT645.ListLinks");
+  return status;
+}
+
+grpc::Status DLT645GrpcServiceImpl::ListLinkChanges(
+    grpc::ServerContext* context, const DLT645Proto::ListLinkChangesRequest* request,
+    DLT645Proto::ListLinkChangesResponse* response) {
+  if (!request || !response) return {grpc::StatusCode::INVALID_ARGUMENT, "连接增量请求或响应为空"};
+  DLT645Proto::ListLinksResponse all;
+  auto status = readLinks(&all);
+  if (!status.ok()) return status;
+  linkSnapshots_.Build(request->cursor(), all.links(), *response);
+  LOG_DEBUG("DLT645 连接列表同步完成: 全量={}, 返回连接数={}, 删除数={}",
+            response->full(), response->links_size(), response->removed_conn_ids_size());
+  if (context) mskdsp::display::PrepareResponse(context, *response, "DLT645.ListLinkChanges");
+  return grpc::Status::OK;
+}
+
+grpc::Status DLT645GrpcServiceImpl::readLinks(DLT645Proto::ListLinksResponse* response) {
   if (module_ == nullptr) {
     LOG_ERROR("DLT645 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -236,7 +256,7 @@ grpc::Status DLT645GrpcServiceImpl::AppendPointTable(grpc::ServerContext*,
   return status;
 }
 
-grpc::Status DLT645GrpcServiceImpl::GetPointTable(grpc::ServerContext*,
+grpc::Status DLT645GrpcServiceImpl::GetPointTable(grpc::ServerContext* context,
                                                   const DLT645Proto::GetPointTableRequest* request,
                                                   DLT645Proto::PointTable* response) {
   if (module_ == nullptr) {
@@ -250,6 +270,8 @@ grpc::Status DLT645GrpcServiceImpl::GetPointTable(grpc::ServerContext*,
   auto status = module_->linkManager().GetPointTable(request->conn_name(), response);
   if (!status.ok()) {
     LOG_ERROR("DLT645 查询点表失败: conn_name={}, 原因={}", request->conn_name(), status.error_message());
+  } else if (context) {
+    mskdsp::display::PrepareResponse(context, *response, "DLT645.GetPointTable");
   }
   return status;
 }

@@ -4,6 +4,7 @@
 
 #include <grpcpp/support/sync_stream.h>
 
+#include "DisplayTransport.hpp"
 #include "Logger.h"
 #include "IEC104.h"
 
@@ -181,7 +182,28 @@ grpc::Status IEC104GrpcServiceImpl::GetLink(
   return status;
 }
 
-grpc::Status IEC104GrpcServiceImpl::ListLinks(grpc::ServerContext *, const IEC104Proto::Empty *, IEC104Proto::ListLinksResponse *response) {
+grpc::Status IEC104GrpcServiceImpl::ListLinks(
+    grpc::ServerContext *context, const IEC104Proto::Empty *, IEC104Proto::ListLinksResponse *response) {
+  auto status = readLinks(response);
+  if (status.ok() && context) mskdsp::display::PrepareResponse(context, *response, "IEC104.ListLinks");
+  return status;
+}
+
+grpc::Status IEC104GrpcServiceImpl::ListLinkChanges(
+    grpc::ServerContext *context, const IEC104Proto::ListLinkChangesRequest *request,
+    IEC104Proto::ListLinkChangesResponse *response) {
+  if (!request || !response) return {grpc::StatusCode::INVALID_ARGUMENT, "连接增量请求或响应为空"};
+  IEC104Proto::ListLinksResponse all;
+  auto status = readLinks(&all);
+  if (!status.ok()) return status;
+  linkSnapshots_.Build(request->cursor(), all.links(), *response);
+  LOG_DEBUG("IEC104 连接列表同步完成: 全量={}, 返回连接数={}, 删除数={}",
+            response->full(), response->links_size(), response->removed_conn_ids_size());
+  if (context) mskdsp::display::PrepareResponse(context, *response, "IEC104.ListLinkChanges");
+  return grpc::Status::OK;
+}
+
+grpc::Status IEC104GrpcServiceImpl::readLinks(IEC104Proto::ListLinksResponse *response) {
   if (iec104_ == nullptr) {
     LOG_ERROR("IEC104 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -273,7 +295,7 @@ grpc::Status IEC104GrpcServiceImpl::UpsertPointTable(
 }
 
 grpc::Status IEC104GrpcServiceImpl::GetPointTable(
-    grpc::ServerContext *, const IEC104Proto::GetPointTableRequest *request, IEC104Proto::PointTable *response) {
+    grpc::ServerContext *context, const IEC104Proto::GetPointTableRequest *request, IEC104Proto::PointTable *response) {
   if (iec104_ == nullptr) {
     LOG_ERROR("IEC104 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -285,6 +307,8 @@ grpc::Status IEC104GrpcServiceImpl::GetPointTable(
   auto status = iec104_->linkManager().GetPointTable(request->conn_name(), response);
   if (!status.ok()) {
     LOG_ERROR("IEC104 查询点表失败: conn_name={}, 原因={}", request->conn_name(), status.error_message());
+  } else if (context) {
+    mskdsp::display::PrepareResponse(context, *response, "IEC104.GetPointTable");
   }
   return status;
 }

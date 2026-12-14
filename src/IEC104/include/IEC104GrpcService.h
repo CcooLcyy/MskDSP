@@ -9,6 +9,7 @@
 #include "IEC104.grpc.pb.h"
 #include "IEC104.h"
 #include "IEC104.pb.h"
+#include "LinkChanges.hpp"
 
 namespace IEC104 {
 class IEC104GrpcServiceImpl : public IEC104Proto::IEC104Service::Service {
@@ -21,6 +22,8 @@ public:
   grpc::Status RenameLink(grpc::ServerContext *context, const IEC104Proto::RenameLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status GetLink(grpc::ServerContext *context, const IEC104Proto::GetLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status ListLinks(grpc::ServerContext *context, const IEC104Proto::Empty *, IEC104Proto::ListLinksResponse *response) override;
+  grpc::Status ListLinkChanges(grpc::ServerContext *context, const IEC104Proto::ListLinkChangesRequest *request,
+                               IEC104Proto::ListLinkChangesResponse *response) override;
   grpc::Status DeleteLink(grpc::ServerContext *context, const IEC104Proto::DeleteLinkRequest *request, IEC104Proto::Empty *) override;
   grpc::Status StartLink(grpc::ServerContext *context, const IEC104Proto::StartLinkRequest *request, IEC104Proto::Empty *) override;
   grpc::Status StopLink(grpc::ServerContext *context, const IEC104Proto::StopLinkRequest *request, IEC104Proto::Empty *) override;
@@ -37,6 +40,8 @@ public:
   grpc::Status GetSimulationPeriodicStatus(grpc::ServerContext *context, const IEC104Proto::SimulationRequest *request, IEC104Proto::SimulationPeriodicStatus *response) override;
 
 private:
+  grpc::Status readLinks(IEC104Proto::ListLinksResponse *response);
+  mskdsp::display::LinkSnapshots<IEC104Proto::LinkInfo> linkSnapshots_;
   IEC104 *iec104_{nullptr};
   std::mutex frameSubscriptionMutex_;
   std::unordered_set<grpc::ServerContext*> frameSubscriptions_;

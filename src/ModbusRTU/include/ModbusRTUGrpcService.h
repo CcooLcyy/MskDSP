@@ -5,6 +5,7 @@
 #include <grpcpp/support/status.h>
 
 #include "DataCenter.grpc.pb.h"
+#include "LinkChanges.hpp"
 #include "ModbusRTU.grpc.pb.h"
 #include "ModbusRTU.h"
 #include "ModbusRTU.pb.h"
@@ -23,6 +24,8 @@ public:
   grpc::Status RenameLink(grpc::ServerContext* context, const ModbusRTUProto::RenameLinkRequest* request, ModbusRTUProto::LinkInfo* response) override;
   grpc::Status GetLink(grpc::ServerContext* context, const ModbusRTUProto::GetLinkRequest* request, ModbusRTUProto::LinkInfo* response) override;
   grpc::Status ListLinks(grpc::ServerContext* context, const ModbusRTUProto::Empty*, ModbusRTUProto::ListLinksResponse* response) override;
+  grpc::Status ListLinkChanges(grpc::ServerContext* context, const ModbusRTUProto::ListLinkChangesRequest* request,
+                               ModbusRTUProto::ListLinkChangesResponse* response) override;
   grpc::Status DeleteLink(grpc::ServerContext* context, const ModbusRTUProto::DeleteLinkRequest* request, ModbusRTUProto::Empty*) override;
   grpc::Status StartLink(grpc::ServerContext* context, const ModbusRTUProto::StartLinkRequest* request, ModbusRTUProto::Empty*) override;
   grpc::Status StopLink(grpc::ServerContext* context, const ModbusRTUProto::StopLinkRequest* request, ModbusRTUProto::Empty*) override;
@@ -30,6 +33,8 @@ public:
   grpc::Status GetPointTable(grpc::ServerContext* context, const ModbusRTUProto::GetPointTableRequest* request, ModbusRTUProto::PointTable* response) override;
 
 private:
+  grpc::Status readLinks(ModbusRTUProto::ListLinksResponse* response);
+  mskdsp::display::LinkSnapshots<ModbusRTUProto::LinkInfo> linkSnapshots_;
   ModbusRTU* module_{nullptr};
 };
 

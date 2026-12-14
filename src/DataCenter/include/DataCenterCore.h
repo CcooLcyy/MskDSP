@@ -46,6 +46,9 @@ public:
 
   grpc::Status GetLatest(const DataCenterProto::GetLatestRequest &request, DataCenterProto::GetLatestResponse *out) const;
   grpc::Status GetSourceLatest(const DataCenterProto::GetSourceLatestRequest &request, DataCenterProto::GetSourceLatestResponse *out) const;
+  // 按视图下标复制当前缓存，无缓存的下标保留空位。由调用方保护核心锁。
+  grpc::Status CopyVisiblePoints(uint32_t connId, bool destination, const std::vector<std::string> &tags,
+                                 std::vector<DataCenterProto::VisiblePointChange> &points) const;
   DataCenterProto::ThroughputSnapshot GetThroughputSnapshot() const;
 
 private:
