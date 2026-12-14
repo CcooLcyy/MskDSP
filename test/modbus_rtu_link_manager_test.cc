@@ -83,6 +83,7 @@ public:
 namespace {
 using ModbusRTU::LinkManager;
 using ModbusRTU::ModbusRTULinkManagerTestPeer;
+using ModbusRTU::SerialEvent;
 
 using ::testing::_;
 using ::testing::HasSubstr;
@@ -397,14 +398,15 @@ bool WaitForSubscriptionCreateCount(const FakeDataCenterState& state,
 
 class ModbusRtuSerialBusRecoveryPtyTest : public ::testing::TestWithParam<grpc::StatusCode> {};
 
-// 验证：超时后的有效迟到响应、站号错误后的迟到帧尾均不会混入下一笔读取。
+// 验证：无回包不报接收，错站和迟到字节仍报接收，且不会混入下一笔读取。
 TEST_P(ModbusRtuSerialBusRecoveryPtyTest, DiscardsLateBytesBeforeReadingDifferentAddress) {
   ScopedPseudoTty pty;
   ASSERT_TRUE(pty.ok()) << pty.error();
 
   auto serial = MakeLinkReq("late-response", pty.slavePath().c_str(), 9600, 1).config().serial();
   serial.set_read_timeout_ms(500);
-  ModbusRTU::SerialBus bus(serial);
+  std::vector<SerialEvent> events;
+  ModbusRTU::SerialBus bus(serial, [&](SerialEvent event) { events.push_back(event); });
   ASSERT_TRUE(bus.Open().ok());
 
   uint16_t firstValue = 0;
@@ -429,6 +431,12 @@ TEST_P(ModbusRtuSerialBusRecoveryPtyTest, DiscardsLateBytesBeforeReadingDifferen
     lateResponse.erase(lateResponse.begin(), headerEnd);
   }
   ASSERT_EQ(firstRead.get().error_code(), GetParam());
+  if (wrongStation) {
+    EXPECT_THAT(events, ::testing::ElementsAre(SerialEvent::Opened, SerialEvent::Tx, SerialEvent::Rx));
+  } else {
+    EXPECT_THAT(events, ::testing::ElementsAre(SerialEvent::Opened, SerialEvent::Tx));
+  }
+  events.clear();
 
   uint16_t nextValue = 0;
   std::promise<void> nextReadStarted;
@@ -455,10 +463,50 @@ TEST_P(ModbusRtuSerialBusRecoveryPtyTest, DiscardsLateBytesBeforeReadingDifferen
   const auto status = nextRead.get();
   ASSERT_TRUE(status.ok()) << status.error_message();
   EXPECT_EQ(nextValue, 99u);
+  // 恢复期可能分多次读完迟到数据，随后才发送请求并分段读取响应头和正文。
+  ASSERT_GE(events.size(), 4u);
+  EXPECT_EQ(events.front(), SerialEvent::Rx);
+  EXPECT_EQ(std::count(events.begin(), events.end(), SerialEvent::Tx), 1);
+  EXPECT_EQ(events[events.size() - 2], SerialEvent::Rx);
+  EXPECT_EQ(events.back(), SerialEvent::Rx);
 }
 
 INSTANTIATE_TEST_SUITE_P(TimeoutAndWrongStation, ModbusRtuSerialBusRecoveryPtyTest,
                          ::testing::Values(grpc::StatusCode::DEADLINE_EXCEEDED, grpc::StatusCode::UNAVAILABLE));
+
+// 验证：重复打开、连续超时后的自动重开不重复通知，主动关闭和析构均只释放一次。
+TEST(ModbusRtuSerialBusPtyTest, ReportsActivityOncePerBusLifetime) {
+  ScopedPseudoTty pty;
+  ASSERT_TRUE(pty.ok()) << pty.error();
+  auto serial = MakeLinkReq("activity", pty.slavePath().c_str(), 9600, 1).config().serial();
+  serial.set_read_timeout_ms(30);
+  std::vector<SerialEvent> events;
+  auto record = [&](SerialEvent event) { events.push_back(event); };
+  {
+    ModbusRTU::SerialBus bus(serial, record);
+    ASSERT_TRUE(bus.Open().ok());
+    ASSERT_TRUE(bus.Open().ok());
+    EXPECT_THAT(events, ::testing::ElementsAre(SerialEvent::Opened));
+    // 连续三次超时触发内部重置，第四笔事务自动重开串口。
+    for (int i = 0; i < 4; ++i) {
+      events.clear();
+      uint16_t value = 0;
+      ASSERT_EQ(bus.ReadHoldingRegister({1, "activity"}, 10, &value).error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+      EXPECT_THAT(events, ::testing::ElementsAre(SerialEvent::Tx));
+    }
+    events.clear();
+    bus.Close();
+    EXPECT_THAT(events, ::testing::ElementsAre(SerialEvent::Closed));
+    bus.Close();
+  }
+  EXPECT_THAT(events, ::testing::ElementsAre(SerialEvent::Closed));
+  events.clear();
+  {
+    ModbusRTU::SerialBus bus(serial, record);
+    ASSERT_TRUE(bus.Open().ok());
+  }
+  EXPECT_THAT(events, ::testing::ElementsAre(SerialEvent::Opened, SerialEvent::Closed));
+}
 
 // 验证：同一串口的下一笔事务须在正常响应后的最小帧间静默时间结束后发送。
 TEST(ModbusRtuSerialBusPtyTest, WaitsForInterFrameSilenceOnSharedBus) {

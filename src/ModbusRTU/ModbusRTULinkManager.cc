@@ -1136,7 +1136,7 @@ std::shared_ptr<Bus> LinkManager::acquireSerialBusLocked(const SerialKey& key, c
     it->second.refCount += 1;
     return it->second.bus;
   }
-  auto bus = std::make_shared<SerialBus>(serial);
+  auto bus = std::make_shared<SerialBus>(serial, panel_.Observe(serial.device()));
   BusEntry entry;
   entry.bus = bus;
   entry.refCount = 1;

@@ -25,6 +25,7 @@
 #include "ModbusRTUMqttClient.h"
 #include "ModbusRTUMqttBus.h"
 #include "ModbusRTUMqttStore.h"
+#include "ModbusRTUPanel.h"
 #include "ModbusRTUPointTable.h"
 #include "ModbusRTUPointTableStore.h"
 #include "ModbusRTUSerialBus.h"
@@ -256,6 +257,7 @@ private:
   std::mutex lifecycleMu_;
   // 整表快照的生成到落盘需要串行化，避免链路修改的旧快照覆盖 CAS 保存结果。
   std::mutex pointTableMutationMu_;
+  PanelIndicators panel_;
   std::unordered_map<std::string, LinkRuntime> linksByName_;
   std::unordered_map<SerialKey, BusEntry, SerialKeyHash> buses_;
   std::unordered_map<MqttKey, BusEntry, MqttKeyHash> mqttBuses_;

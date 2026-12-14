@@ -1509,6 +1509,7 @@ mskdsp_add_isolated_test(iec104SoeStore_test)
 add_executable(modbusRtuLinkManager_test
   modbus_rtu_data_center_client_test.cc
   modbus_rtu_link_manager_test.cc
+  modbus_rtu_panel_test.cc
   modbus_template_bindings_test.cc
   modbus_rtu_serial_bus_test.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUDataCenterClient.cc
@@ -1517,6 +1518,8 @@ add_executable(modbusRtuLinkManager_test
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUMqttBus.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUMqttClient.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUMqttStore.cc
+  ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUPanel.cc
+  ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUPanelHardware.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUPointTable.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUPointTableStore.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUSerialBus.cc

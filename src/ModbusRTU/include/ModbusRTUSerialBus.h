@@ -13,13 +13,15 @@
 #include <grpcpp/support/status.h>
 
 #include "ModbusRTUBus.h"
+#include "ModbusRTUPanel.h"
 #include "ModbusRTU.pb.h"
 
 namespace ModbusRTU {
 
 class SerialBus : public Bus {
 public:
-  explicit SerialBus(ModbusRTUProto::SerialConfig config);
+  explicit SerialBus(ModbusRTUProto::SerialConfig config, SerialActivity activity = {});
+  ~SerialBus() override;
 
   grpc::Status Open() override;
   void Close() override;
@@ -81,6 +83,8 @@ private:
   boost::asio::io_context io_;
   boost::asio::serial_port port_;
   std::mutex mu_;
+  SerialActivity activity_;
+  bool activityOpen_ = false;
   bool opened_ = false;
   size_t consecutiveTimeouts_ = 0;
   Clock::time_point recoveryUntil_ = Clock::time_point::min();

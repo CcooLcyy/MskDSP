@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <format>
 #include <sys/ioctl.h>
+#include <utility>
 #include <vector>
 
 #include <boost/asio/read.hpp>
@@ -46,9 +47,14 @@ std::string bytesToHex(const std::vector<uint8_t> &data) {
 }
 }  // namespace
 
-SerialBus::SerialBus(ModbusRTUProto::SerialConfig config) :
+SerialBus::SerialBus(ModbusRTUProto::SerialConfig config, SerialActivity activity) :
   config_(std::move(config)),
-  port_(io_) {}
+  port_(io_),
+  activity_(std::move(activity)) {}
+
+SerialBus::~SerialBus() {
+  Close();
+}
 
 const ModbusRTUProto::SerialConfig& SerialBus::config() const {
   return config_;
@@ -61,6 +67,11 @@ grpc::Status SerialBus::Open() {
 
 void SerialBus::Close() {
   std::lock_guard<std::mutex> lock(mu_);
+  // 连续超时可能已重置串口，仍需在总线真正关闭时释放灯位。
+  if (activityOpen_) {
+    activity_(SerialEvent::Closed);
+    activityOpen_ = false;
+  }
   if (!opened_) {
     return;
   }
@@ -88,6 +99,9 @@ grpc::Status SerialBus::exchangeLocked(const std::vector<uint8_t>& frame, ReadRe
   if (ec) {
     status = grpc::Status(grpc::StatusCode::UNAVAILABLE, std::format("串口写入失败: {}", ec.message()));
   } else {
+    if (activity_) {
+      activity_(SerialEvent::Tx);
+    }
     LOG_INFO("ModbusRTU 报文发送: 设备={}, 长度={}, 数据={}", config_.device(), frame.size(), bytesToHex(frame));
     status = readResponse();
   }
@@ -412,6 +426,10 @@ grpc::Status SerialBus::ensureOpenLocked() {
   }
 
   opened_ = true;
+  if (activity_ && !activityOpen_) {
+    activity_(SerialEvent::Opened);
+    activityOpen_ = true;
+  }
   LOG_INFO("ModbusRTU 串口已打开: device={}, baud={}, data_bits={}, parity={}, stop_bits={}",
            config_.device(),
            config_.baud_rate(),
@@ -523,6 +541,10 @@ SerialBus::TimedRead SerialBus::readUntilLocked(uint8_t* data, size_t capacity, 
 
   io_.restart();
   io_.run();
+  // 恢复期丢弃的字节和校验失败的报文同样代表串口接收活动。
+  if (result.bytes && activity_) {
+    activity_(SerialEvent::Rx);
+  }
   return result;
 }
 
