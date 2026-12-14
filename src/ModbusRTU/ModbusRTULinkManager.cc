@@ -215,6 +215,10 @@ grpc::Status makeNotFound(const std::string& connName) {
   return grpc::Status(grpc::StatusCode::NOT_FOUND, std::format("未找到链路: {}", connName));
 }
 
+grpc::Status makeStopping(const std::string& connName) {
+  return {grpc::StatusCode::FAILED_PRECONDITION, std::format("链路正在停止或删除，请等待操作完成: {}", connName)};
+}
+
 bool renamePersistedLinkConfig(ModbusRTUProto::LinksConfig* config,
                                const std::string& oldConnName,
                                const std::string& newConnName) {
@@ -341,6 +345,7 @@ LinkManager::LinkManager(std::string moduleName,
   pointTableStore_(std::move(configDbPath)) {}
 
 LinkManager::~LinkManager() {
+  RequestStop();
   std::vector<std::string> connNames;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -350,15 +355,55 @@ LinkManager::~LinkManager() {
     }
   }
   for (const auto &connName : connNames) {
-    const auto status = stopLink(connName, false);
+    std::unique_lock mutationLock(pointTableMutationMu_);
+    const auto status = stopLink(connName, false, mutationLock);
     if (!status.ok() && status.error_code() != grpc::StatusCode::NOT_FOUND) {
       LOG_WARNING("ModbusRTU 管理器析构时停止链路失败: conn_name={}, 原因={}", connName, status.error_message());
     }
   }
 }
 
+void LinkManager::RequestStop() {
+  struct Signals {
+    std::stop_source poll;
+    std::stop_source read;
+    std::stop_source write;
+  };
+  std::vector<Signals> pending;
+  {
+    std::lock_guard lock(mu_);
+    if (moduleStopping_) return;
+    moduleStopping_ = true;
+    pending.reserve(linksByName_.size());
+    for (auto& [_, link] : linksByName_) {
+      // 单独停止中的连接已经移交给对应调用排空，不能再操作其线程对象。
+      if (!link.bus) continue;
+      if (link.dcCommandQueue) link.dcCommandQueue->Close(true);
+      link.commandGate->Close();
+      pending.push_back({link.pollThread.get_stop_source(), link.dcCommandReadThread.get_stop_source(),
+                         link.dcCommandWriteThread.get_stop_source()});
+    }
+  }
+
+  // 先让所有排队读退出，再触发订阅的取消回调。回调可能进入 gRPC，不能持有 mu_。
+  for (auto& signals : pending) signals.poll.request_stop();
+  for (auto& signals : pending) {
+    signals.write.request_stop();
+    signals.read.request_stop();
+  }
+  LOG_INFO("ModbusRTU 模块退出已通知全部运行连接停止轮询和命令处理: 连接数={}", pending.size());
+}
+
 void LinkManager::LoadPersistedConfig() {
   std::unique_lock mutationLock(pointTableMutationMu_);
+  {
+    std::lock_guard lock(mu_);
+    if (moduleStopping_) return;
+    if (!stoppingByName_.empty() || !buses_.empty() || !mqttBuses_.empty()) {
+      LOG_WARNING("ModbusRTU 仍有运行中或正在停止的连接，跳过持久化配置重载");
+      return;
+    }
+  }
   LOG_INFO("ModbusRTU 开始加载本地持久化配置");
 
   {
@@ -421,6 +466,10 @@ void LinkManager::LoadPersistedConfig() {
   std::unordered_set<std::string> pointTablesLeftByDataCenterFailure;
 
   for (const auto& persistedLink : linksConfig.links()) {
+    {
+      std::lock_guard lock(mu_);
+      if (moduleStopping_) return;
+    }
     if (!persistedLink.has_config()) {
       LOG_WARNING("ModbusRTU 跳过空链路持久化记录");
       needResaveLinks = true;
@@ -1086,6 +1135,10 @@ void LinkManager::autoStartEligibleLinks(std::string_view trigger) {
   }
   std::sort(connNames.begin(), connNames.end());
   for (const auto& connName : connNames) {
+    {
+      std::lock_guard lock(mu_);
+      if (moduleStopping_) return;
+    }
     (void)maybeAutoStartLink(connName, trigger);
   }
 }
@@ -1160,9 +1213,12 @@ std::shared_ptr<Bus> LinkManager::releaseSerialBusLocked(const SerialKey& key) {
   return nullptr;
 }
 
-std::shared_ptr<Bus> LinkManager::acquireMqttBusLocked(const MqttKey& key, const ModbusRTUProto::LinkConfig& config) {
+std::shared_ptr<Bus> LinkManager::acquireMqttBusLocked(const MqttKey& key, const ModbusRTUProto::LinkConfig& config,
+                                                       bool& reused) {
   auto it = mqttBuses_.find(key);
-  if (it != mqttBuses_.end()) {
+  // 首次打开和失败回收均在变更锁内完成，后续连接只能看到已打开的总线。
+  reused = it != mqttBuses_.end();
+  if (reused) {
     it->second.refCount += 1;
     return it->second.bus;
   }
@@ -1696,6 +1752,7 @@ grpc::Status LinkManager::UpsertLink(const ModbusRTUProto::UpsertLinkRequest& re
   }
 
   const auto connName = normalized.conn_name();
+  if (stoppingByName_.contains(connName)) return makeStopping(connName);
   const auto isSerial = normalized.transport_type() == ModbusRTUProto::TRANSPORT_SERIAL;
   const auto serialKey = isSerial ? makeSerialKey(normalized.serial()) : SerialKey{};
   const auto mqttKey = !isSerial ? makeMqttKey(normalized) : MqttKey{};
@@ -1893,6 +1950,8 @@ grpc::Status LinkManager::RenameLink(const std::string& oldConnName,
     return status;
   }
 
+  if (stoppingByName_.contains(oldConnName)) return makeStopping(oldConnName);
+  if (stoppingByName_.contains(newConnName)) return makeStopping(newConnName);
   uint32_t expectedConnId = 0;
   bool reservedRenameName = false;
   ModbusRTUProto::LinksConfig linksConfig;
@@ -2076,7 +2135,7 @@ grpc::Status LinkManager::ListLinks(ModbusRTUProto::ListLinksResponse* out) cons
 
 grpc::Status LinkManager::StartLink(const std::string& connName) {
   std::lock_guard mutationLock(pointTableMutationMu_);
-  std::lock_guard lifecycleLock(lifecycleMu_);
+  if (stoppingByName_.contains(connName)) return makeStopping(connName);
   auto status = validateConnName(connName);
   if (!status.ok()) {
     return status;
@@ -2092,6 +2151,7 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
 
   {
     std::lock_guard<std::mutex> lock(mu_);
+    if (moduleStopping_) return {grpc::StatusCode::FAILED_PRECONDITION, "模块正在退出，不能启动连接轮询"};
     auto it = linksByName_.find(connName);
     if (it == linksByName_.end()) {
       return makeNotFound(connName);
@@ -2128,15 +2188,20 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "MQTT 连接参数未配置");
   }
 
+  bool reusedMqtt = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (isSerial) {
       bus = acquireSerialBusLocked(serialKey, config.serial());
     } else {
-      bus = acquireMqttBusLocked(mqttKey, config);
+      bus = acquireMqttBusLocked(mqttKey, config, reusedMqtt);
     }
   }
-  status = bus->Open();
+  if (reusedMqtt) {
+    LOG_INFO("ModbusRTU 复用已打开的 MQTT 串口总线: conn_name={}, serial_port={}", connName, mqttKey.serialPort);
+  } else {
+    status = bus->Open();
+  }
   if (!status.ok()) {
     const auto errorMessage = status.error_message();
     const auto endpoint = isSerial ? config.serial().device() : config.serial_port();
@@ -2158,11 +2223,12 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = linksByName_.find(connName);
-    if (it == linksByName_.end()) {
+    if (moduleStopping_ || it == linksByName_.end()) {
       auto released = isSerial ? releaseSerialBusLocked(serialKey) : releaseMqttBusLocked(mqttKey);
       if (released) {
         released->Close();
       }
+      if (moduleStopping_) return {grpc::StatusCode::FAILED_PRECONDITION, "模块正在退出，不能启动连接轮询"};
       return makeNotFound(connName);
     }
     auto& link = it->second;
@@ -2219,16 +2285,25 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
 }
 
 grpc::Status LinkManager::StopLink(const std::string& connName) {
-  std::lock_guard mutationLock(pointTableMutationMu_);
-  auto status = stopLink(connName, true);
+  std::unique_lock mutationLock(pointTableMutationMu_);
+  auto status = stopLink(connName, true, mutationLock);
   if (status.ok()) {
     mskdsp::alarm::Close(kAlarmModule, connName, Kind::RtuAcquisition, EndReason::Stopped);
   }
   return status;
 }
 
-grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamplesNotTopical) {
-  std::lock_guard lifecycleLock(lifecycleMu_);
+void LinkManager::CommandGate::Close() {
+  {
+    std::lock_guard lock(mu);
+    accepting = false;
+  }
+  cv.notify_all();
+}
+
+grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamplesNotTopical,
+                                    std::unique_lock<std::mutex>& mutationLock) {
+  if (stoppingByName_.contains(connName)) return makeStopping(connName);
   uint64_t generation = 0;
   auto status = validateConnName(connName);
   if (!status.ok()) {
@@ -2242,7 +2317,6 @@ grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamples
   MqttKey mqttKey;
   std::shared_ptr<Bus> bus;
   std::shared_ptr<grpc::ClientContext> commandContext;
-  std::shared_ptr<LatestCommandQueue> commandQueue;
   std::shared_ptr<CommandGate> commandGate;
   bool pendingDelete = false;
   uint32_t connId = 0;
@@ -2255,11 +2329,15 @@ grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamples
     if (it == linksByName_.end()) {
       return makeNotFound(connName);
     }
+    stoppingByName_.insert(connName);
     pendingDelete = (it->second.state == ModbusRTUProto::LINK_STATE_PENDING_DELETE);
     commandReadThread = std::move(it->second.dcCommandReadThread);
     commandWriteThread = std::move(it->second.dcCommandWriteThread);
     commandContext = std::move(it->second.dcCommandContext);
-    commandQueue = std::move(it->second.dcCommandQueue);
+    if (it->second.dcCommandQueue) {
+      it->second.dcCommandQueue->Close(true);
+      it->second.dcCommandQueue.reset();
+    }
     pollThread = std::move(it->second.pollThread);
     connId = it->second.connId;
     samples = it->second.pollSamples;
@@ -2268,26 +2346,23 @@ grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamples
     mqttKey = it->second.mqttKey;
     bus = it->second.bus;
     commandGate = it->second.commandGate;
-    {
-      std::lock_guard<std::mutex> gateLock(commandGate->mu);
-      commandGate->accepting = false;
-    }
+    commandGate->Close();
     it->second.bus.reset();
     generation = ++it->second.communicationGeneration;
     it->second.communicationState = ModbusRTUProto::COMMUNICATION_STATE_UNSPECIFIED;
   }
 
-  LOG_INFO("ModbusRTU 开始停止轮询并清理链路: conn_name={}", connName);
+  // 锁外只操作本次取走的线程和资源。保留名称和总线引用，允许其他连接同时增删或复用总线。
+  mutationLock.unlock();
+  const auto drainStart = std::chrono::steady_clock::now();
   pollThread.request_stop();
+  LOG_INFO("ModbusRTU 开始停止轮询并清理链路: conn_name={}", connName);
   if (commandReadThread.joinable()) {
     LOG_INFO("ModbusRTU 停止 DataCenter 命令订阅: conn_name={}", connName);
     commandReadThread.request_stop();
   }
   if (commandContext) {
     commandContext->TryCancel();
-  }
-  if (commandQueue) {
-    commandQueue->Close(true);
   }
   if (commandWriteThread.joinable()) {
     commandWriteThread.request_stop();
@@ -2311,26 +2386,35 @@ grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamples
     commandGate->cv.wait(gateLock, [&commandGate]() { return commandGate->active == 0; });
   }
 
-  if (bus) {
-    std::shared_ptr<Bus> released;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (config.transport_type() == ModbusRTUProto::TRANSPORT_SERIAL) {
-        released = releaseSerialBusLocked(serialKey);
-      } else {
-        released = releaseMqttBusLocked(mqttKey);
-      }
+  const auto drainEnd = std::chrono::steady_clock::now();
+  mutationLock.lock();
+  const auto relocked = std::chrono::steady_clock::now();
+  // 从这里到停止完成（删除时还包括清理和落盘）始终持有变更锁。
+  const bool reserved = stoppingByName_.erase(connName) != 0;
+  std::shared_ptr<Bus> released;
+  {
+    std::lock_guard lock(mu_);
+    auto it = linksByName_.find(connName);
+    if (!reserved || it == linksByName_.end() || it->second.connId != connId ||
+        it->second.communicationGeneration != generation) {
+      LOG_ERROR("ModbusRTU 停止时连接身份已变化，拒绝清理其他连接: conn_name={}, conn_id={}, 代次={}",
+                connName, connId, generation);
+      return {grpc::StatusCode::ABORTED, "停止时连接身份已变化"};
     }
-    if (released) {
-      released->Close();
+    if (bus) {
+      released = config.transport_type() == ModbusRTUProto::TRANSPORT_SERIAL
+          ? releaseSerialBusLocked(serialKey) : releaseMqttBusLocked(mqttKey);
     }
   }
-
+  if (released) released->Close();
   if (!pendingDelete) {
     std::lock_guard lock(mu_);
     linksByName_.at(connName).state = ModbusRTUProto::LINK_STATE_STOPPED;
   }
   setCommunicationState(connName, generation, CommunicationState::Stopped);
+  LOG_INFO("ModbusRTU 轮询和命令已结束: conn_name={}, 锁外等待={}ms, 等待变更锁={}ms",
+           connName, std::chrono::duration_cast<std::chrono::milliseconds>(drainEnd - drainStart).count(),
+           std::chrono::duration_cast<std::chrono::milliseconds>(relocked - drainEnd).count());
 
   if (config.transport_type() == ModbusRTUProto::TRANSPORT_SERIAL) {
     LOG_INFO("ModbusRTU 已停止轮询: conn_name={}", connName);
@@ -2341,13 +2425,13 @@ grpc::Status LinkManager::stopLink(const std::string& connName, bool markSamples
 }
 
 grpc::Status LinkManager::DeleteLink(const std::string& connName) {
-  std::lock_guard mutationLock(pointTableMutationMu_);
+  std::unique_lock mutationLock(pointTableMutationMu_);
   auto status = validateConnName(connName);
   if (!status.ok()) {
     return status;
   }
 
-  status = stopLink(connName, false);
+  status = stopLink(connName, false, mutationLock);
   if (!status.ok() && status.error_code() != grpc::StatusCode::NOT_FOUND) {
     return status;
   }
@@ -2398,6 +2482,7 @@ grpc::Status LinkManager::DeleteLink(const std::string& connName) {
 
 grpc::Status LinkManager::UpsertPointTable(const ModbusRTUProto::UpsertPointTableRequest& request) {
   std::lock_guard mutationLock(pointTableMutationMu_);
+  if (stoppingByName_.contains(request.conn_name())) return makeStopping(request.conn_name());
   auto status = validateConnName(request.conn_name());
   if (!status.ok()) return status;
   if (request.has_template_bindings_json()) {
@@ -2551,7 +2636,7 @@ void LinkManager::pollLoop(std::string connName,
                            std::shared_ptr<Bus> bus, PollSamples& samples,
                            std::stop_token stopToken) {
   setCommunicationState(connName, communicationGeneration, CommunicationState::Unknown);
-  const BusTarget target{static_cast<uint8_t>(config.device_id()), connName};
+  const BusTarget target{static_cast<uint8_t>(config.device_id()), connName, stopToken};
   const auto interval = std::chrono::milliseconds(config.poll_interval_ms());
   std::mutex intervalMutex;
   std::condition_variable_any intervalCv;
@@ -2824,6 +2909,8 @@ void LinkManager::pollLoop(std::string connName,
           status = grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "不支持的功能码");
         }
 
+        // 撤销排队中的读或丢弃停止后才返回的结果，不产生采集故障。
+        if (stopToken.stop_requested()) break;
         if (!status.ok()) {
           rejectSample(point.tag, pointDecodeFailed ? kSampleInvalid : readFailureFlags(status));
           updateLastError(connName, status.error_message());
@@ -3024,6 +3111,7 @@ void LinkManager::pollLoop(std::string connName,
                                       static_cast<uint16_t>(start),
                                       static_cast<uint16_t>(block.quantity()),
                                       &values);
+      if (stopToken.stop_requested()) break;
       if (!status.ok()) {
         markBlockFailed(readFailureFlags(status));
         updateLastError(connName, status.error_message());
@@ -3254,6 +3342,7 @@ void LinkManager::pollLoop(std::string connName,
       auto status = bus->ReadCoil(target,
                                   static_cast<uint16_t>(point.address),
                                   &value);
+      if (stopToken.stop_requested()) break;
       if (status.ok()) {
         roundSuccessCount += 1;
         acceptSample(point.tag, value, point.deadband, sampleTimeMs());

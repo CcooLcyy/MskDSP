@@ -1,10 +1,9 @@
 #include "ModbusRTU.h"
 
 #include <boost/dll.hpp>
-#include <condition_variable>
 #include <cstdint>
+#include <latch>
 #include <memory>
-#include <mutex>
 #include <stop_token>
 #include <vector>
 
@@ -51,6 +50,13 @@ ModbusRTU::~ModbusRTU() {}
 void ModbusRTU::start(std::stop_token stopToken) {
   LOG_INFO("ModbusRTU 模块启动");
   LOG_INFO("ModbusRTU 依赖模块: DataCenter, MQTTManager");
+  // 模块管理器先请求退出，再关闭服务。此时先唤醒所有轮询，避免在途 RPC 等待排队的读。
+  std::latch stopped{1};
+  std::stop_callback stopLinks(stopToken, [&] {
+    linkManager_.RequestStop();
+    stopped.count_down();
+  });
+  if (stopToken.stop_requested()) return;
   modbusRTUService_->setModbusRTU(this);
   commandService_->setModbusRTU(this);
   LOG_INFO("ModbusRTU 服务实例绑定完成");
@@ -59,11 +65,7 @@ void ModbusRTU::start(std::stop_token stopToken) {
   LOG_INFO("ModbusRTU gRPC 服务已启动");
   linkManager_.LoadPersistedConfig();
 
-  std::mutex mu;
-  std::condition_variable_any cv;
-  std::stop_callback cb(stopToken, [&cv]() { cv.notify_all(); });
-  std::unique_lock lock(mu);
-  cv.wait(lock, [&stopToken]() { return stopToken.stop_requested(); });
+  stopped.wait();
   LOG_INFO("ModbusRTU 模块停止");
 }
 

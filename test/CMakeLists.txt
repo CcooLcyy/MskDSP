@@ -1510,6 +1510,7 @@ mskdsp_add_isolated_test(iec104SoeStore_test)
 add_executable(modbusRtuLinkManager_test
   modbus_rtu_data_center_client_test.cc
   modbus_rtu_link_manager_test.cc
+  modbus_rtu_mqtt_bus_test.cc
   modbus_rtu_panel_test.cc
   modbus_template_bindings_test.cc
   modbus_rtu_serial_bus_test.cc

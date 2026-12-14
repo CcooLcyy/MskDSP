@@ -14,8 +14,10 @@
 #include <fcntl.h>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <poll.h>
 #include <sstream>
+#include <stop_token>
 #include <stdlib.h>
 #include <string>
 #include <thread>
@@ -30,6 +32,7 @@
 #include "ModbusRTULinkManager.h"
 #include "ModbusRTUSerialBus.h"
 #include "support/FakeDataCenter.hpp"
+#include "support/ModbusRtuMqttBus.hpp"
 
 namespace ModbusRTU {
 class ModbusRTULinkManagerTestPeer {
@@ -63,6 +66,31 @@ public:
     std::lock_guard lock(mgr.mu_);
     const auto& bus = mgr.linksByName_.at(first).bus;
     return bus && bus == mgr.linksByName_.at(second).bus;
+  }
+
+  static std::shared_ptr<MqttBus> GetMqttBus(const LinkManager& mgr, const std::string& name) {
+    std::lock_guard lock(mgr.mu_);
+    return std::dynamic_pointer_cast<MqttBus>(mgr.linksByName_.at(name).bus);
+  }
+
+  static auto GetCommandGate(const LinkManager& mgr, const std::string& name) {
+    std::lock_guard lock(mgr.mu_);
+    return mgr.linksByName_.at(name).commandGate;
+  }
+
+  static std::stop_token CommandWriterToken(const LinkManager& mgr, const std::string& name) {
+    std::lock_guard lock(mgr.mu_);
+    return mgr.linksByName_.at(name).dcCommandWriteThread.get_stop_token();
+  }
+
+  static std::string FirstLinkName(const LinkManager& mgr) {
+    std::lock_guard lock(mgr.mu_);
+    return mgr.linksByName_.empty() ? std::string{} : mgr.linksByName_.begin()->first;
+  }
+
+  static bool WaitForCommandGateClosed(const std::shared_ptr<LinkManager::CommandGate>& gate) {
+    std::unique_lock lock(gate->mu);
+    return gate->cv.wait_for(lock, std::chrono::seconds(2), [&] { return !gate->accepting; });
   }
 
   static uint64_t ReplacedCommandCount(const LinkManager& mgr, const std::string& connName) {
@@ -1059,6 +1087,302 @@ TEST(ModbusRtuLinkManagerTest, SharedMqttBusLogsCurrentCommandLink) {
   EXPECT_THAT(messages, HasSubstr("UART 响应接收: conn_name=NB5, serial_port=RS485-1, device_id=5, RTU报文=05 06"));
   EXPECT_THAT(messages, HasSubstr("UART 请求失败: conn_name=NB5, serial_port=RS485-1, device_id=5, 原因=请求响应 RPC 失败: 等待响应超时"));
 }
+
+namespace {
+class SharedMqttLinkTest : public ::testing::Test {
+protected:
+  FakeDataCenterState state;
+  ModbusRTU::BlockingMqtt mqtt;
+  ScopedTempDir dir;
+  std::unique_ptr<LinkManager> mgr = std::make_unique<LinkManager>("ModbusRTU", dir.path() / "config.db");
+
+  void SetUp() override {
+    mgr->setDataCenterStub(MakeStub(&state));
+    ModbusRTUProto::UpdateConfigResponse response;
+    ASSERT_TRUE(mgr->UpdateConfig(MakeMqttUpdateRequest("127.0.0.1", 1883, "shared-lifecycle"), &response).ok());
+    mgr->setMqttStub(mqtt.stub);
+  }
+
+  void TearDown() override {
+    mqtt.ReleaseAll();
+    mgr.reset();
+  }
+
+  void Reload() {
+    mgr.reset();
+    mgr = std::make_unique<LinkManager>("ModbusRTU", dir.path() / "config.db");
+    mgr->setDataCenterStub(MakeStub(&state));
+    mgr->LoadPersistedConfig();
+    mgr->setMqttStub(mqtt.stub);
+  }
+
+  static ModbusRTUProto::UpsertPointTableRequest Table(const char* name, const ModbusRTUProto::Point& point) {
+    ModbusRTUProto::UpsertPointTableRequest table;
+    table.set_conn_name(name);
+    table.set_replace(true);
+    *table.add_points() = point;
+    return table;
+  }
+
+  grpc::Status Configure(const char* name, uint32_t id, const ModbusRTUProto::Point& point,
+                         bool explicitBlock = false) {
+    auto request = MakeMqttLinkReq(name, "RS485-1", id);
+    request.mutable_config()->set_poll_interval_ms(30000);
+    if (explicitBlock) {
+      auto* plan = request.mutable_config()->mutable_read_plan();
+      plan->set_mode(ModbusRTUProto::READ_PLAN_MODE_EXPLICIT);
+      auto* block = plan->add_blocks();
+      block->set_function(point.function());
+      block->set_start(point.address());
+      block->set_quantity(1);
+    }
+    ModbusRTUProto::LinkInfo info;
+    auto status = mgr->UpsertLink(request, &info);
+    if (!status.ok()) return status;
+    return mgr->UpsertPointTable(Table(name, point));
+  }
+
+  // 失败路径先唤醒阻塞的调用，再让 future 析构和连接线程退出。
+  bool ReleaseOnFailure(bool ready) {
+    if (!ready) {
+      mqtt.ReleaseAll();
+      state.Close();
+    }
+    return ready;
+  }
+
+  bool WaitForResult(auto& operation) {
+    return ReleaseOnFailure(operation.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  }
+};
+
+class SharedMqttDrainTest : public SharedMqttLinkTest, public ::testing::WithParamInterface<bool> {};
+
+// 验证：共用串口时，另一连接可以启动轮询，停止或删除可撤销已排队的线圈读和显式块读。
+TEST_P(SharedMqttDrainTest, StartsAndWithdrawsQueuedReadBeforeOtherResponse) {
+  const bool remove = GetParam();
+  ASSERT_TRUE(Configure("A", 7, MakeHoldingRegisterPoint("sample", 10)).ok());
+  ASSERT_TRUE(Configure("B", 5, remove ? MakeHoldingRegisterPoint("block", 10)
+                                       : MakeCoilPoint("coil", 10), remove).ok());
+  ASSERT_TRUE(mgr->StartLink("A").ok());
+  ASSERT_TRUE(mqtt.WaitForCalls(1));
+  auto bus = ModbusRTULinkManagerTestPeer::GetMqttBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  auto start = std::async(std::launch::async, [&] { return mgr->StartLink("B"); });
+  ASSERT_TRUE(WaitForResult(start));
+  ASSERT_TRUE(start.get().ok());
+  ASSERT_TRUE(ModbusRTULinkManagerTestPeer::SharesBus(*mgr, "A", "B"));
+  ASSERT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForWaiters(*bus, 1, 0));
+
+  auto stop = std::async(std::launch::async, [&] {
+    return remove ? mgr->DeleteLink("B") : mgr->StopLink("B");
+  });
+  ASSERT_TRUE(WaitForResult(stop));
+  ASSERT_TRUE(stop.get().ok());
+  ASSERT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForWaiters(*bus, 0, 0));
+  ModbusRTUProto::LinkInfo info;
+  if (remove) {
+    EXPECT_EQ(mgr->GetLink("B", &info).error_code(), grpc::StatusCode::NOT_FOUND);
+  } else {
+    ASSERT_TRUE(mgr->GetLink("B", &info).ok());
+    EXPECT_EQ(info.state(), ModbusRTUProto::LINK_STATE_STOPPED);
+    EXPECT_TRUE(info.last_error().empty());
+  }
+  ASSERT_TRUE(mgr->GetLink("A", &info).ok());
+  EXPECT_EQ(info.state(), ModbusRTUProto::LINK_STATE_RUNNING);
+  mqtt.ReleaseAll();
+  ASSERT_TRUE(state.WaitForPublishCount(info.conn_id(), "sample", 1, std::chrono::seconds(2)));
+  ASSERT_TRUE(mgr->StopLink("A").ok());
+  const auto frames = mqtt.Frames();
+  ASSERT_EQ(frames.size(), 1u);
+  ASSERT_FALSE(frames.front().empty());
+  EXPECT_EQ(frames.front().front(), 7);
+}
+
+// 验证：等待已发读返回时，同口另一连接仍可新增、启动连接轮询和删除，且不会抢占串口。
+TEST_P(SharedMqttDrainTest, DrainsActivePollWithoutBlockingOtherLifecycle) {
+  const bool remove = GetParam();
+  ASSERT_TRUE(Configure("A", 7, MakeHoldingRegisterPoint("sample", 10)).ok());
+  ASSERT_TRUE(mgr->StartLink("A").ok());
+  ASSERT_TRUE(mqtt.WaitForCalls(1));
+  auto bus = ModbusRTULinkManagerTestPeer::GetMqttBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  auto gate = ModbusRTULinkManagerTestPeer::GetCommandGate(*mgr, "A");
+  auto draining = std::async(std::launch::async, [&] {
+    return remove ? mgr->DeleteLink("A") : mgr->StopLink("A");
+  });
+  ASSERT_TRUE(ReleaseOnFailure(ModbusRTULinkManagerTestPeer::WaitForCommandGateClosed(gate)));
+  auto changes = std::async(std::launch::async, [&] {
+    ASSERT_TRUE(Configure("C", 3, MakeHoldingRegisterPoint("sample", 10)).ok());
+    ASSERT_TRUE(mgr->StartLink("C").ok());
+    ASSERT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForWaiters(*bus, 1, 0));
+    EXPECT_TRUE(mgr->DeleteLink("C").ok());
+  });
+  ASSERT_TRUE(WaitForResult(changes));
+  changes.get();
+  EXPECT_EQ(draining.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  mqtt.ReleaseAll();
+  ASSERT_TRUE(WaitForResult(draining));
+  EXPECT_TRUE(draining.get().ok());
+  EXPECT_EQ(mqtt.Frames().size(), 1u);
+}
+
+// 验证：停止或删除会排空已发同步写，只保留当前名称，其他连接的配置增删在重载后仍生效。
+TEST_P(SharedMqttDrainTest, DrainsIssuedWriteWithoutBlockingUnrelatedChanges) {
+  const bool remove = GetParam();
+  ASSERT_TRUE(Configure("A", 7, MakeWriteSingleRegisterPoint("setpoint", 10)).ok());
+  ASSERT_TRUE(Configure("C", 3, MakeWriteSingleRegisterPoint("old", 10)).ok());
+  ASSERT_TRUE(mgr->StartLink("A").ok());
+  ModbusRTUProto::LinkInfo info;
+  ASSERT_TRUE(mgr->GetLink("A", &info).ok());
+  ASSERT_TRUE(WaitForSubscriptionCount(state, info.conn_id(), 1));
+  auto gate = ModbusRTULinkManagerTestPeer::GetCommandGate(*mgr, "A");
+
+  DataCenterProto::ExecuteCommandRequest command;
+  command.mutable_dst()->set_conn_name("A");
+  command.mutable_dst()->set_conn_id(info.conn_id());
+  command.mutable_dst()->set_tag("setpoint");
+  command.mutable_value()->set_double_value(42);
+  command.set_quality(DataCenterProto::QUALITY_GOOD);
+  DataCenterProto::ExecuteCommandResponse result;
+  auto writing = std::async(std::launch::async, [&] { return mgr->ExecuteCommand(command, &result); });
+  ASSERT_TRUE(ReleaseOnFailure(mqtt.WaitForCalls(1)));
+  auto draining = std::async(std::launch::async, [&] {
+    return remove ? mgr->DeleteLink("A") : mgr->StopLink("A");
+  });
+  ASSERT_TRUE(ReleaseOnFailure(ModbusRTULinkManagerTestPeer::WaitForCommandGateClosed(gate)));
+  auto changes = std::async(std::launch::async, [&] {
+    ModbusRTUProto::LinkInfo other;
+    const auto busy = grpc::StatusCode::FAILED_PRECONDITION;
+    EXPECT_EQ(mgr->StartLink("A").error_code(), busy);
+    EXPECT_EQ(mgr->StopLink("A").error_code(), busy);
+    EXPECT_EQ(mgr->DeleteLink("A").error_code(), busy);
+    auto sameName = MakeMqttLinkReq("A", "RS485-1", 7);
+    EXPECT_EQ(mgr->UpsertLink(sameName, &other).error_code(), busy);
+    sameName.set_create_only(true);
+    EXPECT_EQ(mgr->UpsertLink(sameName, &other).error_code(), busy);
+    EXPECT_EQ(mgr->UpsertPointTable(Table("A", MakeWriteSingleRegisterPoint("replacement", 11))).error_code(), busy);
+    EXPECT_EQ(mgr->RenameLink("A", "X", &other).error_code(), busy);
+    EXPECT_EQ(mgr->RenameLink("C", "A", &other).error_code(), busy);
+    DataCenterProto::ExecuteCommandResponse rejected;
+    EXPECT_TRUE(mgr->ExecuteCommand(command, &rejected).ok());
+    EXPECT_EQ(rejected.status(), DataCenterProto::COMMAND_TARGET_UNAVAILABLE);
+
+    EXPECT_TRUE(mgr->DeleteLink("C").ok());
+    EXPECT_TRUE(Configure("D", 4, MakeWriteSingleRegisterPoint("new", 10)).ok());
+    EXPECT_TRUE(mgr->UpsertPointTable(Table("D", MakeWriteSingleRegisterPoint("saved", 11))).ok());
+    EXPECT_TRUE(mgr->StartLink("D").ok());
+  });
+  ASSERT_TRUE(WaitForResult(changes));
+  changes.get();
+  EXPECT_EQ(draining.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_TRUE(state.HasConnection("ModbusRTU", "A"));
+  mqtt.ReleaseAll();
+  ASSERT_TRUE(WaitForResult(writing));
+  ASSERT_TRUE(WaitForResult(draining));
+  ASSERT_TRUE(writing.get().ok());
+  EXPECT_EQ(result.status(), DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_TRUE(draining.get().ok());
+  EXPECT_EQ(state.GetSubscriptionCount(info.conn_id()), 0u);
+  const auto frames = mqtt.Frames();
+  ASSERT_EQ(frames.size(), 1u);
+  ASSERT_GE(frames.front().size(), 2u);
+  EXPECT_EQ(frames.front()[1], 0x06);
+  if (remove) {
+    EXPECT_EQ(mgr->GetLink("A", &info).error_code(), grpc::StatusCode::NOT_FOUND);
+  } else {
+    ASSERT_TRUE(mgr->GetLink("A", &info).ok());
+    EXPECT_EQ(info.state(), ModbusRTUProto::LINK_STATE_STOPPED);
+    EXPECT_TRUE(mgr->StartLink("A").ok());
+  }
+
+  Reload();
+  EXPECT_EQ(mgr->GetLink("C", &info).error_code(), grpc::StatusCode::NOT_FOUND);
+  EXPECT_EQ(mgr->GetLink("A", &info).ok(), !remove);
+  ModbusRTUProto::PointTable table;
+  ASSERT_TRUE(mgr->GetPointTable("D", &table).ok());
+  ASSERT_EQ(table.points_size(), 1);
+  EXPECT_EQ(table.points(0).tag(), "saved");
+  EXPECT_EQ(table.points(0).address(), 11u);
+}
+
+INSTANTIATE_TEST_SUITE_P(StopAndDelete, SharedMqttDrainTest, ::testing::Bool());
+
+// 验证：删除时只排空已发订阅写，丢弃尚未取出的命令；删除失败不遗留占用，允许重试和同名重建。
+TEST_F(SharedMqttLinkTest, FailedDeleteDrainsSubscriptionAndReleasesNameForRetry) {
+  ASSERT_TRUE(Configure("A", 7, MakeWriteSingleRegisterPoint("setpoint", 10)).ok());
+  ASSERT_TRUE(mgr->StartLink("A").ok());
+  ModbusRTUProto::LinkInfo info;
+  ASSERT_TRUE(mgr->GetLink("A", &info).ok());
+  const auto original = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, original, 1));
+  // 收到写线程停止信号时，待执行的命令队列应已被清空。
+  std::promise<void> stopRequested;
+  auto writerStopping = stopRequested.get_future();
+  std::stop_callback notify(ModbusRTULinkManagerTestPeer::CommandWriterToken(*mgr, "A"),
+                            [&] { stopRequested.set_value(); });
+  state.DeliverUpdate(MakeDeliveredUpdate(99, original, "setpoint", 1));
+  ASSERT_TRUE(mqtt.WaitForCalls(1));
+  state.DeliverUpdate(MakeDeliveredUpdate(99, original, "setpoint", 2));
+  state.DeliverUpdate(MakeDeliveredUpdate(99, original, "setpoint", 3));
+  ASSERT_TRUE(WaitForReplacedCommandCount(*mgr, "A", 1));
+
+  state.FailDeleteForConnName("A");
+  auto deleting = std::async(std::launch::async, [&] { return mgr->DeleteLink("A"); });
+  ASSERT_TRUE(WaitForResult(writerStopping));
+  EXPECT_EQ(deleting.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  mqtt.ReleaseAll();
+  ASSERT_TRUE(WaitForResult(deleting));
+  EXPECT_EQ(deleting.get().error_code(), grpc::StatusCode::INTERNAL);
+  EXPECT_EQ(state.GetSubscriptionCount(original), 0u);
+  EXPECT_EQ(mqtt.Frames().size(), 1u);
+  ASSERT_TRUE(mgr->GetLink("A", &info).ok());
+  ASSERT_EQ(info.state(), ModbusRTUProto::LINK_STATE_PENDING_DELETE);
+  EXPECT_TRUE(state.HasConnection("ModbusRTU", "A"));
+  state.AllowDeleteForConnName("A");
+  ASSERT_TRUE(mgr->DeleteLink("A").ok());
+  EXPECT_FALSE(state.HasConnection("ModbusRTU", "A"));
+  ASSERT_TRUE(Configure("A", 5, MakeWriteSingleRegisterPoint("fresh", 11)).ok());
+  ASSERT_TRUE(mgr->GetLink("A", &info).ok());
+  EXPECT_NE(info.conn_id(), original);
+  EXPECT_TRUE(mgr->StartLink("A").ok());
+}
+
+// 验证：模块退出时先通知所有连接，不能先等首条在途读返回，再通知同口排队的连接。
+TEST_F(SharedMqttLinkTest, ShutdownWithdrawsAllQueuedReadsBeforeJoiningActivePoll) {
+  ASSERT_TRUE(Configure("A", 7, MakeHoldingRegisterPoint("sample", 10)).ok());
+  ASSERT_TRUE(Configure("B", 5, MakeHoldingRegisterPoint("sample", 10)).ok());
+  // 让顺序清理时首先遍历到的连接占用总线，避免哈希表顺序恰好掩盖逐条停止的缺陷。
+  const auto first = ModbusRTULinkManagerTestPeer::FirstLinkName(*mgr);
+  ASSERT_FALSE(first.empty());
+  const auto second = first == "A" ? "B" : "A";
+  ASSERT_TRUE(mgr->StartLink(first).ok());
+  ASSERT_TRUE(mqtt.WaitForCalls(1));
+  ASSERT_TRUE(mgr->StartLink(second).ok());
+  auto bus = ModbusRTULinkManagerTestPeer::GetMqttBus(*mgr, first);
+  ASSERT_NE(bus, nullptr);
+  ASSERT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForWaiters(*bus, 1, 0));
+  auto activeGate = ModbusRTULinkManagerTestPeer::GetCommandGate(*mgr, first);
+  auto queuedGate = ModbusRTULinkManagerTestPeer::GetCommandGate(*mgr, second);
+  auto shutdown = std::async(std::launch::async, [&] { mgr.reset(); });
+  ASSERT_TRUE(ReleaseOnFailure(ModbusRTULinkManagerTestPeer::WaitForCommandGateClosed(activeGate)));
+  ASSERT_TRUE(ReleaseOnFailure(ModbusRTULinkManagerTestPeer::WaitForCommandGateClosed(queuedGate)));
+  ASSERT_TRUE(ReleaseOnFailure(ModbusRTU::MqttBusTestAccess::WaitForWaiters(*bus, 0, 0)));
+  EXPECT_EQ(shutdown.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  mqtt.ReleaseAll();
+  ASSERT_TRUE(WaitForResult(shutdown));
+  shutdown.get();
+  EXPECT_EQ(mqtt.Frames().size(), 1u);
+}
+
+// 验证：模块收到退出请求后，即使连接已具备启动条件，也不能再启动连接轮询。
+TEST_F(SharedMqttLinkTest, RejectsStartAfterModuleStopRequested) {
+  ASSERT_TRUE(Configure("A", 7, MakeHoldingRegisterPoint("sample", 10)).ok());
+  mgr->RequestStop();
+  EXPECT_EQ(mgr->StartLink("A").error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  EXPECT_TRUE(mqtt.Frames().empty());
+}
+}  // 命名空间结束
 
 // 验证：UpsertPointTable 成功后链路保持 STOPPED，需显式调用 StartLink 才启动链路功能。
 TEST(ModbusRtuLinkManagerTest, UpsertPointTableKeepsStoppedUntilExplicitStart) {

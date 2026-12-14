@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <format>
+#include <stop_token>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <grpcpp/support/status.h>
@@ -23,10 +25,13 @@ inline bool IsReadExceptionStatus(const grpc::Status& status) {
 }
 
 struct BusTarget {
-  BusTarget(uint8_t deviceId, std::string_view connName = {}) : deviceId(deviceId), connName(connName) {}
+  BusTarget(uint8_t deviceId, std::string_view connName = {}, std::stop_token stopToken = {})
+      : deviceId(deviceId), connName(connName), stopToken(std::move(stopToken)) {}
 
   uint8_t deviceId;
   std::string_view connName;
+  // 仅用于撤销尚未提交的轮询读；不能中断已提交的事务或已接收的写命令。
+  std::stop_token stopToken;
 };
 
 class Bus {

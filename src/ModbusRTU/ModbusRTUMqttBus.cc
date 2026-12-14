@@ -46,6 +46,68 @@ std::string statusToMessage(int32_t statusCode) {
 
 std::atomic<uint64_t> MqttBus::tokenCounter_{0};
 
+// 一笔事务占用串口直到应答处理完毕。提前返回、超时和异常也由析构统一释放。
+class MqttBus::Transaction {
+public:
+  explicit Transaction(MqttBus &bus) : bus_(bus) {}
+  Transaction(const Transaction &) = delete;
+  Transaction &operator=(const Transaction &) = delete;
+
+  grpc::Status acquire(const BusTarget *read = nullptr) {
+    std::unique_lock lock(bus_.mu_);
+    if (bus_.inFlight_) {
+      auto &waiting = read ? bus_.waitingReads_ : bus_.waitingWrites_;
+      ++waiting;
+      const auto available = [this] { return !bus_.inFlight_; };
+      if (read) {
+        bus_.available_.wait(lock, read->stopToken, available);
+      } else {
+        bus_.available_.wait(lock, available);
+      }
+      --waiting;
+    }
+    // 停止和总线释放可能同时发生；若本次不再占用，仍需唤醒下一笔。
+    if (read && read->stopToken.stop_requested()) {
+      if (!bus_.inFlight_) bus_.wakeNextLocked();
+      lock.unlock();
+      return bus_.cancelledRead(*read);
+    }
+    auto status = bus_.ensureOpenLocked();
+    if (!status.ok()) {
+      bus_.wakeNextLocked();
+      return status;
+    }
+    bus_.inFlight_ = true;
+    acquired_ = true;
+    return grpc::Status::OK;
+  }
+
+  ~Transaction() {
+    if (!acquired_) return;
+    std::lock_guard lock(bus_.mu_);
+    bus_.inFlight_ = false;
+    bus_.wakeNextLocked();
+  }
+
+private:
+  MqttBus &bus_;
+  bool acquired_ = false;
+};
+
+void MqttBus::wakeNextLocked() {
+  if (waitingReads_ || waitingWrites_) {
+    available_.notify_one();
+  } else {
+    drained_.notify_all();
+  }
+}
+
+grpc::Status MqttBus::cancelledRead(const BusTarget &target) const {
+  LOG_DEBUG("ModbusRTU MQTT 轮询停止，撤销未发出的读请求: conn_name={}, serial_port={}, device_id={}",
+            target.connName, config_.serial_port(), target.deviceId);
+  return {grpc::StatusCode::CANCELLED, "轮询已停止，未发送 MQTT 串口读请求"};
+}
+
 MqttBus::MqttBus(ModbusRTUProto::LinkConfig config, MqttClient* client) :
   config_(std::move(config)),
   client_(client) {}
@@ -56,7 +118,8 @@ grpc::Status MqttBus::Open() {
 }
 
 void MqttBus::Close() {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock lock(mu_);
+  drained_.wait(lock, [this] { return !inFlight_ && !waitingReads_ && !waitingWrites_; });
   if (!opened_) {
     return;
   }
@@ -70,8 +133,8 @@ grpc::Status MqttBus::ReadCoil(BusTarget target, uint16_t address, bool* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
+  Transaction transaction(*this);
+  auto status = transaction.acquire(&target);
   if (!status.ok()) {
     return status;
   }
@@ -131,8 +194,8 @@ grpc::Status MqttBus::ReadHoldingRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "quantity 不能为空");
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
+  Transaction transaction(*this);
+  auto status = transaction.acquire(&target);
   if (!status.ok()) {
     return status;
   }
@@ -196,8 +259,8 @@ grpc::Status MqttBus::ReadInputRegister(BusTarget target, uint16_t address, uint
 }
 
 grpc::Status MqttBus::WriteSingleCoil(BusTarget target, uint16_t address, bool value) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
+  Transaction transaction(*this);
+  auto status = transaction.acquire();
   if (!status.ok()) {
     return status;
   }
@@ -231,8 +294,8 @@ grpc::Status MqttBus::ReadInputRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "quantity 不能为空");
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
+  Transaction transaction(*this);
+  auto status = transaction.acquire(&target);
   if (!status.ok()) {
     return status;
   }
@@ -280,8 +343,8 @@ grpc::Status MqttBus::ReadInputRegisters(BusTarget target,
 }
 
 grpc::Status MqttBus::WriteSingleRegister(BusTarget target, uint16_t address, uint16_t value) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
+  Transaction transaction(*this);
+  auto status = transaction.acquire();
   if (!status.ok()) {
     return status;
   }
@@ -314,8 +377,8 @@ grpc::Status MqttBus::WriteMultipleRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "写多寄存器数量不能超过 123");
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
+  Transaction transaction(*this);
+  auto status = transaction.acquire();
   if (!status.ok()) {
     return status;
   }
@@ -394,15 +457,20 @@ grpc::Status MqttBus::sendFrame(BusTarget target, const std::vector<uint8_t>& fr
   const auto respTopic = responseTopic();
   const auto logContext = std::format("conn_name={}, serial_port={}, device_id={}",
                                       target.connName, config_.serial_port(), target.deviceId);
+  std::string responsePayload;
+  std::string error;
+  // 组帧期间也可能发生停止，提交前最后检查一次。提交后始终等到应答或原超时。
+  if (target.stopToken.stop_requested() && frame.size() >= 2 &&
+      (frame[1] == kFunctionReadCoils || frame[1] == kFunctionReadHoldingRegisters ||
+       frame[1] == kFunctionReadInputRegisters)) {
+    return cancelledRead(target);
+  }
   LOG_INFO("ModbusRTU MQTT UART 请求发送: {}, 请求主题={}, 响应主题={}, RTU报文={}",
            logContext,
            reqTopic,
            respTopic,
            bytesToHex(frame));
   LOG_INFO("ModbusRTU MQTT UART 请求报文: {}, payload={}", logContext, requestJson);
-
-  std::string responsePayload;
-  std::string error;
   auto status = client_->RequestAndWait(reqTopic,
                                         respTopic,
                                         requestJson,

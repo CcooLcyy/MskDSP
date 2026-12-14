@@ -39,6 +39,8 @@ public:
                        std::filesystem::path configDbPath = std::filesystem::path("./conf/config.db"));
   ~LinkManager();
 
+  // 模块退出时只广播停止信号，服务处理完在途调用后由析构统一回收。
+  void RequestStop();
   void LoadPersistedConfig();
 
   void setDataCenterServerAddress(std::string address);
@@ -106,6 +108,8 @@ private:
     std::condition_variable cv;
     bool accepting = false;
     size_t active = 0;
+
+    void Close();
   };
 
   struct PendingWriteCommand {
@@ -223,7 +227,8 @@ private:
   grpc::Status ensureMqttCompatibleLocked(const MqttKey& key, const std::string& connName) const;
   std::shared_ptr<Bus> acquireSerialBusLocked(const SerialKey& key, const ModbusRTUProto::SerialConfig& serial);
   std::shared_ptr<Bus> releaseSerialBusLocked(const SerialKey& key);
-  std::shared_ptr<Bus> acquireMqttBusLocked(const MqttKey& key, const ModbusRTUProto::LinkConfig& config);
+  std::shared_ptr<Bus> acquireMqttBusLocked(const MqttKey& key, const ModbusRTUProto::LinkConfig& config,
+                                           bool& reused);
   std::shared_ptr<Bus> releaseMqttBusLocked(const MqttKey& key);
   void startCommandSubscribeLocked(const std::string& connName, LinkRuntime* link);
   grpc::Status executeWriteCommand(const std::string& connName,
@@ -232,7 +237,8 @@ private:
                                    std::shared_ptr<Bus> bus,
                                    const DataCenterProto::PointUpdate& update);
 
-  grpc::Status stopLink(const std::string& connName, bool markSamplesNotTopical);
+  grpc::Status stopLink(const std::string& connName, bool markSamplesNotTopical,
+                        std::unique_lock<std::mutex>& mutationLock);
   static DataCenterProto::PublishRequest makeSampleUpdate(uint32_t connId, const std::string& tag,
                                                          const PollSample& sample);
   void publishStoppedSamples(const std::string& connName, uint32_t connId, PollSamples& samples);
@@ -253,10 +259,10 @@ private:
   static void clearLastErrorLocked(LinkRuntime* link, LastErrorSource source);
 
   mutable std::mutex mu_;
-  // 生命周期串行化；通信发布锁内仅短暂读取 mu_，RPC 不持有 mu_。
-  std::mutex lifecycleMu_;
-  // 整表快照的生成到落盘需要串行化，避免链路修改的旧快照覆盖 CAS 保存结果。
+  bool moduleStopping_ = false;
+  // 变更锁保护名称预留和整表快照直至落盘。先取变更锁再取 mu_，等待线程退出时两者均释放。
   std::mutex pointTableMutationMu_;
+  std::unordered_set<std::string> stoppingByName_;
   PanelIndicators panel_;
   std::unordered_map<std::string, LinkRuntime> linksByName_;
   std::unordered_map<SerialKey, BusEntry, SerialKeyHash> buses_;

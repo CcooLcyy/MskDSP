@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -40,6 +42,10 @@ public:
                                       const std::vector<uint16_t>& values) override;
 
 private:
+  friend struct MqttBusTestAccess;
+  class Transaction;
+  void wakeNextLocked();
+  grpc::Status cancelledRead(const BusTarget &target) const;
   grpc::Status ensureOpenLocked();
   grpc::Status sendFrame(BusTarget target, const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame);
   grpc::Status parseReadResponse(const std::vector<uint8_t>& frame,
@@ -75,7 +81,13 @@ private:
 
   ModbusRTUProto::LinkConfig config_;
   MqttClient* client_ = nullptr;
-  mutable std::mutex mu_;
+  // 短时持锁维护占用状态，等待 MQTT 应答期间允许其他轮询读响应停止信号。
+  std::mutex mu_;
+  std::condition_variable_any available_;
+  std::condition_variable drained_;
+  std::size_t waitingReads_ = 0;
+  std::size_t waitingWrites_ = 0;
+  bool inFlight_ = false;
   bool opened_ = false;
   static std::atomic<uint64_t> tokenCounter_;
 };
