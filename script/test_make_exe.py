@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zlib
 
 
 def bash_path(path: Path) -> str:
@@ -28,6 +29,7 @@ def bash_path(path: Path) -> str:
 
 
 def image_archive(path: Path, *, oci: bool = False, content: bytes | None = None,
+                  layers: tuple[bytes, ...] = (), mtime: int = 0,
                   corrupt_config: bool = False, corrupt_manifest: bool = False,
                   wrong_link: bool = False, multiple: bool = False,
                   multiple_platforms: bool = False, wrong_platform: bool = False,
@@ -37,11 +39,12 @@ def image_archive(path: Path, *, oci: bool = False, content: bytes | None = None
         config += b" " * (1024 * 1024)
     config_hash = hashlib.sha256(config).hexdigest()
     config_path = f"blobs/sha256/{config_hash}" if oci else f"{config_hash}.json"
-    manifest = [{"Config": config_path, "RepoTags": ["mskdsp:test"], "Layers": []}]
+    layer_files = {f"blobs/sha256/{hashlib.sha256(data).hexdigest()}": data for data in layers}
+    manifest = [{"Config": config_path, "RepoTags": ["mskdsp:test"], "Layers": list(layer_files)}]
     if multiple:
         manifest.append(dict(manifest[0]))
     files = {config_path: config + (b" " if corrupt_config else b""),
-             "manifest.json": json.dumps(manifest).encode()}
+             "manifest.json": json.dumps(manifest).encode(), **layer_files}
     manifest_hash = ""
     if oci:
         descriptor = {"schemaVersion": 2,
@@ -61,6 +64,7 @@ def image_archive(path: Path, *, oci: bool = False, content: bytes | None = None
     with tarfile.open(path, "w") as archive:
         for name, data in files.items():
             member = tarfile.TarInfo(name)
+            member.mtime = mtime
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
         if duplicate_config:
@@ -165,7 +169,8 @@ class InstallerIdentityTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         scripts = self.root / "script"
         scripts.mkdir()
-        shutil.copyfile(Path(__file__).with_name("make_exe.sh"), scripts / "make_exe.sh")
+        for name in ("make_exe.sh", "package_delta.py"):
+            shutil.copyfile(Path(__file__).with_name(name), scripts / name)
         # 安装器内嵌准备步骤也只运行隔离桩，严禁测试接触真实宿主机网络。
         (scripts / 'network').mkdir()
         (scripts / 'network/networkd_policy.py').write_text('''import json, os, sys
@@ -194,7 +199,7 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
 
     def run_installer(self, *, oci: bool = False, current_id: str = "", loaded_id: str | None = None,
                       existing_content: bytes | None = None, payload_fault: str | None = None,
-                      payload_content: bytes | None = None,
+                      payload_content: bytes | None = None, layers: tuple[bytes, ...] = (), mtime: int = 0,
                       host_os: str = "Linux", host_arch: str = "x86_64", host_probe_fail: bool = False,
                       archive_limit: int | None = None,
                       compressed_input: str | None = None,
@@ -210,7 +215,8 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
                            if key in {"corrupt_config", "corrupt_manifest", "wrong_link", "multiple",
                                       "multiple_platforms", "wrong_platform", "duplicate_config",
                                       "oversized_config"}}
-        identity = image_archive(self.payload, oci=oci, content=payload_content, **archive_options)
+        identity = image_archive(self.payload, oci=oci, content=payload_content,
+                                 layers=layers, mtime=mtime, **archive_options)
         build_input = self.payload
         if compressed_input:
             build_input = self.payload.with_suffix(".tar." + compressed_input)
@@ -230,8 +236,8 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
         if managed_update:
             env["MSKDSP_MANAGED_UPDATE"] = "1"
         if build_archive_limit is not None:
-            build_script = self.root / "script" / "make_exe.sh"
-            build_script.write_bytes(Path(__file__).with_name("make_exe.sh").read_bytes().replace(
+            build_script = self.root / "script" / "package_delta.py"
+            build_script.write_bytes(Path(__file__).with_name("package_delta.py").read_bytes().replace(
                 b"MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024",
                 f"MAX_ARCHIVE_BYTES = {build_archive_limit}".encode()))
         built = subprocess.run([self.bash, bash_path(self.root / "script" / "make_exe.sh"),
@@ -464,10 +470,77 @@ command -p mv "$@"
         self.assertIn("安装平台校验通过", result.stdout)
         self.assertEqual(len(self.calls("load")), 1)
 
+    def indexed_segments(self) -> list[bytes]:
+        header, payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)
+        self.assertLessEqual(len(header) + len(b"\n__ARCHIVE_BELOW__\n"), 65536)
+        self.assertEqual(header.count(b"# MSKDSP_DELTA_V1="), 1)
+        line = header.splitlines()[-1]
+        self.assertRegex(line, rb"^# MSKDSP_DELTA_V1=[1-9][0-9]*(,[1-9][0-9]*)*$")
+        lengths = [int(value) for value in line.split(b"=")[1].split(b",")]
+        self.assertLessEqual(len(lengths), 4096)
+        self.assertLessEqual(max(lengths), 16 * 1024 * 1024)
+        self.assertEqual(sum(lengths), len(payload))
+        decoder = zlib.decompressobj(31)
+        self.assertEqual(decoder.decompress(payload), self.payload.read_bytes())
+        self.assertTrue(decoder.eof)
+        self.assertFalse(decoder.unused_data)
+        # 与旧宿主机预检一样按单条 gzip 流读取镜像元数据。
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r|gz") as archive:
+            self.assertIn("manifest.json", [entry.name for entry in archive])
+        segments = []
+        offset = 0
+        for length in lengths:
+            segments.append(payload[offset:offset + length])
+            offset += length
+        return segments
+
+    # 只改动时间戳、层顺序和小文件长度时，主程序及模块内容仍可按原压缩字节复用。
+    def test_reuses_large_segments_across_changed_layer_archives(self) -> None:
+        module = hashlib.shake_256(b"module").digest(768 * 1024)
+        binary = hashlib.shake_256(b"binary").digest(512 * 1024)
+        base = hashlib.shake_256(b"base").digest(384 * 1024)
+
+        def build(mtime: int) -> list[bytes]:
+            layer = io.BytesIO()
+            files = [("module/libIEC104.so", module), ("MskDSP", binary)]
+            if mtime == 2:
+                files.reverse()
+            with tarfile.open(fileobj=layer, mode="w") as archive:
+                for name, data in [("conf/config", b"x" * (mtime * 13000)), *files]:
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    member.mtime = mtime
+                    archive.addfile(member, io.BytesIO(data))
+            layers = (base, layer.getvalue()) if mtime == 1 else (layer.getvalue(), base)
+            result = self.run_installer(layers=layers, mtime=mtime)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return self.indexed_segments()
+
+        old = set(build(1))
+        current = build(2)
+        self.assertNotEqual(old, set(current))
+        shared = sum(len(part) for part in current if part in old)
+        self.assertGreaterEqual(shared, len(binary) + len(module) + len(base))
+        self.assertEqual(current, build(2))
+
+    # 缩小协议上限触发回退，安装器必须仍能按全量方式导入同一镜像。
+    def test_delta_index_overflow_preserves_full_install(self) -> None:
+        script = self.root / "script" / "package_delta.py"
+        for limit in (b"MAX_HEADER = 65536", b"MAX_SEGMENTS = 4096", b"MAX_SEGMENT = 16 * 1024 * 1024"):
+            with self.subTest(limit=limit):
+                script.write_bytes(Path(__file__).with_name(script.name).read_bytes().replace(
+                    limit, limit.split(b"=")[0] + b"= 1"))
+                result = self.run_installer(layers=(b"layer" * 64000,))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                header, payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)
+                self.assertNotIn(b"# MSKDSP_DELTA_V1=", header)
+                self.assertEqual(gzip.decompress(payload), self.payload.read_bytes())
+
     # 发布仅压缩归档载荷，关闭 gzip 文件名和时间戳，Docker 完整还原原始 tar。
     def test_generated_payload_is_reproducible_gzip(self) -> None:
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.indexed_segments()
         payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[1]
         self.assertEqual(payload[:3], b"\x1f\x8b\x08")
         self.assertEqual(payload[3], 0, "gzip 不能记录原始文件名")

@@ -160,7 +160,7 @@ class BuildLowerTest(unittest.TestCase):
         root = Path(temporary.name)
         for filename in ("script/gitlab/build_lower.sh", "script/gitlab/lower_metadata.py", "script/gitlab/github_environment.py",
                          "script/gitlab/download_asset.py", "script/gitlab/init_platform_proto.py", "script/make_exe.sh",
-                         "script/network/networkd_policy.py", "script/workflow/write_lower_update_manifest.py",
+                         "script/package_delta.py", "script/network/networkd_policy.py", "script/workflow/write_lower_update_manifest.py",
                          "Dockerfile", "VERSION", "vcpkg-configuration.json",
                          "cmake/toolchains/aarch64-linux-gcc14.cmake", "cmake/vcpkg-triplets/arm64-linux-dynamic-cross.cmake"):
             destination = root / filename
@@ -449,6 +449,7 @@ class BuildLowerTest(unittest.TestCase):
                 self.assertEqual(metadata["build_job_id"], "42")
                 self.assertEqual(metadata["package_job_id"], "50")
                 self.assertTrue((release / metadata["file_name"]).is_file())
+                self.assertIn(b"\n# MSKDSP_DELTA_V1=", (release / metadata["file_name"]).read_bytes())
                 self.assertEqual(list(release.glob("*debugsymbols*.tar.gz")), [])
                 checksums = {}
                 for line in (release / "SHA256SUMS").read_text().splitlines():
@@ -588,7 +589,9 @@ class BuildLowerTest(unittest.TestCase):
                 self.assertEqual([command[1] for command in docker], ["build", "save"])
                 self.assertEqual(docker[0][docker[0].index("--platform") + 1], "linux/" + ("amd64" if arch == "x64" else "arm64"))
                 metadata = json.loads((root / "release" / arch / "metadata.json").read_text())
-                self.assertEqual(metadata["sha256"], hashlib.sha256((root / "release" / arch / metadata["file_name"]).read_bytes()).hexdigest())
+                package = (root / "release" / arch / metadata["file_name"]).read_bytes()
+                self.assertEqual(metadata["sha256"], hashlib.sha256(package).hexdigest())
+                self.assertIn(b"\n# MSKDSP_DELTA_V1=", package)
 
     # 非托管环境、主机架构错配或未知打包后端不能触发 Docker 或 BuildKit。
     def test_local_docker_rejects_uncontrolled_backend_and_host(self):

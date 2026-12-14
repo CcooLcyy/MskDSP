@@ -680,35 +680,7 @@ __ARCHIVE_BELOW__
 EOF
 
 echo "以 gzip 级别 6 封装镜像载荷，不记录文件名和时间戳"
-if ! python3 - "${INPUT_TAR}" "${OUTPUT_PATH}" "${SCRIPT_DIR}/network/networkd_policy.py" <<'PY'
-import base64
-import gzip
-import os
-import shutil
-import sys
-
-source_path, output_path, helper_path = sys.argv[1:]
-with open(helper_path, 'rb') as helper:
-    helper_source = helper.read()
-compile(helper_source, helper_path, 'exec')
-with open(output_path, 'rb') as script:
-    header = script.read()
-placeholder = b'@@MSKDSP_NETWORKD_POLICY@@'
-if header.count(placeholder) != 1:
-    sys.exit('安装器宿主机准备器嵌入位置不唯一')
-with open(output_path, 'wb') as script:
-    script.write(header.replace(placeholder, base64.b64encode(helper_source)))
-MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
-source_bytes = os.path.getsize(source_path)
-if source_bytes > MAX_ARCHIVE_BYTES:
-    sys.exit(f"原始镜像 tar 大小超过 4 GiB 限制，不能发布: {source_bytes} 字节")
-with open(source_path, "rb") as source, open(output_path, "ab") as output:
-    payload_start = output.tell()
-    with gzip.GzipFile(filename="", fileobj=output, mode="wb", compresslevel=6, mtime=0) as compressed:
-        shutil.copyfileobj(source, compressed, length=1024 * 1024)
-    print(f"镜像 tar 原始大小: {source_bytes} 字节，gzip 载荷大小: {output.tell() - payload_start} 字节")
-PY
-then
+if ! python3 "${SCRIPT_DIR}/package_delta.py" "${INPUT_TAR}" "${OUTPUT_PATH}" "${SCRIPT_DIR}/network/networkd_policy.py"; then
   rm -f "${OUTPUT_PATH}"
   die "压缩镜像载荷失败，已清理不完整安装包"
 fi
