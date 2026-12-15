@@ -135,7 +135,7 @@ protected:
   std::vector<DataCenterProto::PointUpdate> updates;
 };
 
-// 验证：单点和批量下发只采信当前路由，重订阅能恢复命令，反馈仅实时返回配对成员。
+// 验证：单点和批量下发只采信当前路由，重订阅能恢复命令，反馈标识和写点参数只实时返回配对成员。
 TEST_P(AgcPowerRoutingTest, ResolvesMeasurementAndOnlyForwardsLiveFeedbackToItsMember) {
   auto previous = Feedback(0);
   previous.clear_agc_feedback();
@@ -162,21 +162,42 @@ TEST_P(AgcPowerRoutingTest, ResolvesMeasurementAndOnlyForwardsLiveFeedbackToItsM
   ASSERT_EQ(snapshot.updates_size(), 1);
   EXPECT_EQ(snapshot.updates(0).agc_dispatch().SerializeAsString(), dispatch.SerializeAsString());
 
-  Publish(Feedback(dispatch.route_revision()));
+  auto feedback = Feedback(dispatch.route_revision());
+  auto *grid = feedback.mutable_agc_feedback()->mutable_write_grid();
+  grid->set_step_decimal("0.10");
+  grid->set_setpoint_decimal("42.50");
+  grid->set_increase_steps(65110);
+  grid->set_decrease_steps(425);
+  Publish(feedback);
   ASSERT_EQ(updates.size(), 2u);
-  for (const auto &update : updates) {
+  for (auto connId : {1u, 4u}) {
+    const auto it = std::find_if(updates.begin(), updates.end(), [connId](const auto &item) {
+      return item.dst_conn_id() == connId;
+    });
+    ASSERT_NE(it, updates.end());
+    const auto &update = *it;
     EXPECT_EQ(update.has_agc_feedback(), update.dst_conn_id() == 1);
+    ASSERT_TRUE(core.PrepareAgcDelivery(*it));
+    if (connId == 1) {
+      ASSERT_TRUE(update.agc_feedback().has_write_grid());
+      const auto &forwarded = update.agc_feedback().write_grid();
+      EXPECT_EQ(forwarded.step_decimal(), "0.10");
+      EXPECT_EQ(forwarded.setpoint_decimal(), "42.50");
+      EXPECT_EQ(forwarded.increase_steps(), 65110u);
+      EXPECT_EQ(forwarded.decrease_steps(), 425u);
+    }
     EXPECT_FALSE(update.has_agc_dispatch());
     EXPECT_EQ(update.value().decimal_value(), "42.5");
     EXPECT_EQ(update.ts_ms(), 12345);
     EXPECT_EQ(update.quality(), DataCenterProto::QUALITY_GOOD);
     EXPECT_TRUE(update.has_quality_flags());
     EXPECT_EQ(update.quality_flags(), 0u);
+
+    const auto measurement = Latest(connId);
+    ASSERT_EQ(measurement.updates_size(), 1);
+    EXPECT_EQ(measurement.updates(0).value().decimal_value(), "42.5");
+    EXPECT_FALSE(measurement.updates(0).has_agc_feedback());
   }
-  const auto measurement = Latest(1);
-  ASSERT_EQ(measurement.updates_size(), 1);
-  EXPECT_EQ(measurement.updates(0).value().decimal_value(), "42.5");
-  EXPECT_FALSE(measurement.updates(0).has_agc_feedback());
 }
 
 // 验证：错误来源、跨连接、多源量测和多目标命令仍按原路由投递，不携带 AGC 调度信息。

@@ -13,17 +13,49 @@ namespace AGC {
 
 // 与 RTU 后续关联轮询的窗口一致。源时标判断样本先后，单调时钟为等待兜底。
 inline constexpr auto kPowerObservationWindow = std::chrono::seconds(30);
+// 总实测允许跨一轮慢速抄读。此窗口不延长调节证据、关联标识或控制轮次。
+inline constexpr auto kPowerTotalWindow = std::chrono::seconds(120);
 
-inline bool FreshPowerSample(int64_t timestampMs, int64_t nowMs, uint32_t validityMs = 0) {
+inline bool WithinPowerWindow(int64_t timestampMs, int64_t nowMs, uint32_t validityMs,
+                              std::chrono::seconds window) {
   return timestampMs > 0 && timestampMs <= nowMs &&
          (validityMs == 0 || nowMs - timestampMs < validityMs) &&
-         std::chrono::milliseconds(nowMs - timestampMs) < kPowerObservationWindow;
+         std::chrono::milliseconds(nowMs - timestampMs) < window;
 }
+
+inline bool FreshPowerSample(int64_t timestampMs, int64_t nowMs, uint32_t validityMs = 0) {
+  return WithinPowerWindow(timestampMs, nowMs, validityMs, kPowerObservationWindow);
+}
+
+inline bool FreshPowerTotalSample(int64_t timestampMs, int64_t nowMs, uint32_t validityMs = 0) {
+  return WithinPowerWindow(timestampMs, nowMs, validityMs, kPowerTotalWindow);
+}
+
+struct PowerWriteGrid {
+  Decimal stepKw;
+  Decimal originalEncodedKw;
+  uint32_t increaseSteps{0};
+  uint32_t decreaseSteps{0};
+};
 
 struct PowerObservation {
   std::string token;
   int64_t sentAtMs{0};
   Decimal originalKw;
+  // 同一轮补偿和回撤保持首次整数写入的基准及首次补偿幅度，不能按新标识清空。
+  std::optional<PowerWriteGrid> writeGrid;
+  bool invalidWriteGrid{false};
+  std::optional<Decimal> firstAdjustedKw;
+
+  void RecordWriteGrid(const DataCenterProto::AgcPowerFeedback &feedback, const Decimal &requestedKw);
+
+  const Decimal &OriginalEncodedKw() const {
+    return writeGrid ? writeGrid->originalEncodedKw : originalKw;
+  }
+
+  const Decimal &EncodedKw(const Decimal &publishedKw) const {
+    return publishedKw == originalKw ? OriginalEncodedKw() : publishedKw;
+  }
   // 只把同一量测源最近实际达到过的功率作为调节余量证据。
   int64_t beforeAtMs{0};
   Decimal beforeKw;
@@ -111,6 +143,7 @@ struct PowerFeedbackRound {
 struct PowerAdjustment {
   std::vector<bool> publish;
   std::vector<Decimal> targetsKw;
+  std::optional<size_t> nextAllocationIndex;
 };
 
 std::optional<Decimal> MeasureGroupPowerKw(const AGCProto::GroupConfig &config,
@@ -120,6 +153,7 @@ std::optional<Decimal> MeasureGroupPowerKw(const AGCProto::GroupConfig &config,
 std::optional<PowerAdjustment> PlanPowerAdjustment(
     const AGCProto::GroupConfig &config, const ControlInput &input,
     const PowerFeedbackRound &round, const std::vector<Decimal> &publishedKw,
-    const Decimal &totalMeasuredKw, int64_t nowMs, const AGVC::WeightedStrategy &strategy);
+    const Decimal &totalMeasuredKw, int64_t nowMs, const AGVC::WeightedStrategy &strategy,
+    size_t firstAllocationIndex = 0);
 
 }  // namespace AGC

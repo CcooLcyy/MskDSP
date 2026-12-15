@@ -789,6 +789,45 @@ TEST(AgcGroupManagerTest, CyclicBurstPublishesOnlyLatestTargetAfterCommandInterv
   EXPECT_GE(publishTimes[1] - publishTimes[0], kCommandInterval);
 }
 
+// 验证：写后混合量测按 120 秒判断汇总品质，同值新回读可恢复品质，单笔反馈不触发补偿。
+TEST(AgcGroupManagerTest, RollingPowerQualityUsesSampleAgeAndRecoversOnFreshEqualValue) {
+  for (const auto ageMs : {60'000, 121'000}) {
+    SCOPED_TRACE(ageMs);
+    FakeDataCenterState state;
+    GroupManager manager("AGC");
+    manager.setDataCenterStub(MakeStub(&state));
+    constexpr auto kGroup = "g-power-sample-age";
+    auto request = MakeGroupReq(kGroup);
+    request.mutable_config()->mutable_outputs()->mutable_p_total_error()->set_tag("P_ERROR");
+    AGCProto::GroupInfo info;
+    ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+    const auto connId = info.conn_id();
+    ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+    auto stamp = MeasurementTimeMs() - 100;
+    PublishDoublePoint(&state, connId, "INV1_P_MEAS", 40, stamp);
+    PublishDoublePoint(&state, connId, "INV2_P_MEAS", 35, stamp - ageMs);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 75));
+    ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+    const auto first = state.GetPublishedUpdates(connId, "INV1_P_SET");
+    const auto second = state.GetPublishedUpdates(connId, "INV2_P_SET");
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_EQ(second.size(), 1u);
+
+    DeliverPowerSample(state, first.front(), 25, &stamp);
+    const auto quality = ageMs == 60'000 ? DataCenterProto::QUALITY_GOOD : DataCenterProto::QUALITY_UNCERTAIN;
+    ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 60, quality));
+    ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_ERROR", 15, quality));
+    const auto errors = state.GetPublishCount(connId, "P_ERROR");
+    DeliverPowerSample(state, second.front(), 35, &stamp);
+    ASSERT_TRUE(WaitForPublishCount(state, connId, "P_ERROR", errors + 1));
+    ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 60, DataCenterProto::QUALITY_GOOD));
+    ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_ERROR", 15, DataCenterProto::QUALITY_GOOD));
+    ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+    EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+    EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+  }
+}
+
 // 验证：成员设点独立关联，混合量测只更新总量，持续停滞后才补偿，普通新量测确认恢复后撤回。
 TEST(AgcGroupManagerTest, TaggedPowerRepliesRollMeasurementsAndRecoverWithoutBlindRetries) {
   FakeDataCenterState state;
@@ -857,6 +896,93 @@ TEST(AgcGroupManagerTest, TaggedPowerRepliesRollMeasurementsAndRecoverWithoutBli
   EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 3u);
   EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：按写点整步补偿，撤回后即使实测滞后也不重复扣减，受限成员继续恢复时可逐步撤回。
+TEST(AgcGroupManagerTest, RegisterStepsWithdrawOnlyNewRecoveryWhileEarlierWritesArePending) {
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-power-write-grid";
+  auto request = MakeFourMemberGroupReq(kGroup);
+  request.mutable_config()->mutable_outputs()->mutable_p_total_target()->set_tag("P_TARGET");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+  auto stamp = MeasurementTimeMs() - 100;
+  for (int i = 0; i < 4; ++i) {
+    PublishDoublePoint(&state, connId, request.config().members(i).p_meas().tag().c_str(), i < 3 ? 50 : 10, stamp);
+  }
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 160));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 160).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto writes = [&](int i) {
+    return state.GetPublishedUpdates(connId, request.config().members(i).p_set().signal().tag());
+  };
+  const auto reply = [&](int i, double measured, uint32_t code = 400) {
+    const auto history = writes(i);
+    ASSERT_FALSE(history.empty());
+    const auto &command = history.back();
+    ASSERT_EQ(command.value().decimal_value(), code == 400 ? "40.00000000000000000000" : "40.10000000000000000000");
+    DeliverPowerSample(state, command, measured, &stamp, [&](auto &sample) {
+      sample.mutable_value()->set_decimal_value(std::to_string(measured));
+      auto *grid = sample.mutable_agc_feedback()->mutable_write_grid();
+      grid->set_step_decimal("0.1");
+      grid->set_setpoint_decimal(command.value().decimal_value());
+      grid->set_increase_steps(65535u - code);
+      grid->set_decrease_steps(code);
+    });
+  };
+
+  // 第四台差 0.35 kW，前三台各增加一个 0.1 kW 整步，剩余 0.05 kW 不足一步。
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int i = 0; i < 4; ++i) reply(i, i < 3 ? 40 : 39.65);
+  }
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", 160.3));
+  for (int i = 0; i < 3; ++i) {
+    const auto history = writes(i);
+    ASSERT_EQ(history.size(), 2u);
+    EXPECT_NE(history[0].agc_dispatch().token(), history[1].agc_dispatch().token());
+    reply(i, 40.1, 401);
+  }
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 159.95));
+
+  // 实测超过目标 0.15 kW，只能撤回一台。不要依赖同等候选的轮换次序。
+  reply(3, 39.85);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", 160.2));
+  int withdrawn = -1;
+  for (int i = 0; i < 3; ++i) {
+    const auto history = writes(i);
+    if (history.size() == 2u) continue;
+    ASSERT_EQ(history.size(), 3u);
+    ASSERT_EQ(withdrawn, -1);
+    withdrawn = i;
+    EXPECT_NE(history[1].agc_dispatch().token(), history[2].agc_dispatch().token());
+  }
+  ASSERT_NE(withdrawn, -1);
+  // 已收到撤回后的新标识，实际出力仍是 40.1。等本次汇总后，以同步同目标应答确认设定和。
+  const auto totals = state.GetPublishCount(connId, "P_TOTAL");
+  reply(withdrawn, 40.1);
+  ASSERT_TRUE(WaitForPublishCount(state, connId, "P_TOTAL", totals + 1));
+  const auto repeated = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 160);
+  ASSERT_EQ(repeated.status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(repeated.accepted_value_decimal(), "160.20000000000000000000");
+  for (int i = 0; i < 3; ++i) EXPECT_EQ(writes(i).size(), i == withdrawn ? 3u : 2u);
+
+  // 前两次撤回尚未反映在实测中，第四台每次恢复只允许再撤回一个整步。
+  reply(3, 39.95);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", 160.1));
+  reply(3, 40);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", 160));
+  for (int i = 0; i < 3; ++i) reply(i, 40);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 160));
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  for (int i = 0; i < 3; ++i) {
+    const auto history = writes(i);
+    ASSERT_EQ(history.size(), 3u);
+    EXPECT_NE(history[1].agc_dispatch().token(), history[2].agc_dispatch().token());
+  }
+  EXPECT_EQ(writes(3).size(), 1u);
 }
 
 // 验证：同一绝对目标在首笔反馈前后均只回显，不重复积分或重启一轮，权限变化与新目标仍生效。

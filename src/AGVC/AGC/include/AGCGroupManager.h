@@ -131,6 +131,8 @@ private:
     };
     std::vector<MeasurementValidity> memberMeasurementValidity;
     PowerFeedbackRound powerFeedback;
+    // 只在成功发出整步余量后轮换同权成员，不改变常规设点分配。
+    size_t nextPowerAllocationIndex{0};
 
     bool hasLastDesiredTotalKw{false};
     Decimal lastDesiredTotalKw;

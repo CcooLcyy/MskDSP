@@ -1768,12 +1768,18 @@ void GroupManager::expirePowerFeedbackLocked(GroupRuntime *group) {
   // 已补偿时仅保留撤回所需的原目标和量测源，不再接纳过期标识。新指令可立即取代。
   if (feedback.HasConfirmedAdjustment() && feedback.revision == group->controlRevision) {
     feedback.closed = true;
+    bool remaining = false;
     for (size_t i = 0; i < feedback.members.size(); ++i) {
       // 未确认生效的量到期后不再假定仍在爬坡，也不能作为回撤依据。
       if (!feedback.members[i].adjustmentConfirmed) {
         feedback.members[i].originalKw = group->publishedMemberTargetKw[i];
+        feedback.members[i].firstAdjustedKw.reset();
+        feedback.members[i].writeGrid.reset();
+      } else if (feedback.members[i].originalKw != group->publishedMemberTargetKw[i]) {
+        remaining = true;
       }
     }
+    if (!remaining) feedback = {};
   } else {
     feedback = {};
   }
@@ -2060,6 +2066,14 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
       const bool fresh = good && measured && FreshPowerSample(sourceTs, nowMs, validityMs) && !round.Expired();
       if (marked && fresh && measurement->second.size() == 1 &&
           observation.Accept(update, g->connId, *measured, nowMs)) {
+        if (member.has_p_set() && member.p_set().mode() != AGCProto::VALUE_MODE_DELTA) {
+          const bool alreadyInvalid = observation.invalidWriteGrid;
+          observation.RecordWriteGrid(update.agc_feedback(), g->publishedMemberTargetKw[idx]);
+          if (!alreadyInvalid && observation.invalidWriteGrid) {
+            LOG_WARNING("AGC 写点步长无效或本轮编码参数变化，停用该成员的反馈调节: group_name={}, tag={}, 标识={}",
+                        g->config.group_name(), tag, observation.token);
+          }
+        }
         if (first) {
           ++round.received;
           LOG_DEBUG("AGC 收到本轮首次有效实测: group_name={}, tag={}, 标识={}, 已反馈={}, 已发布={}, 实测_kw={}",
@@ -2067,9 +2081,10 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
         }
         if (round.adjustmentUsed) {
           const auto &programmed = g->publishedMemberTargetKw[idx];
-          observation.adjustmentConfirmed |=
-              (programmed > observation.originalKw && *measured > observation.originalKw) ||
-              (programmed < observation.originalKw && *measured < observation.originalKw);
+          const auto &baseline = observation.OriginalEncodedKw();
+          const auto &encoded = observation.EncodedKw(programmed);
+          observation.adjustmentConfirmed |= (encoded > baseline && *measured > baseline) ||
+                                             (encoded < baseline && *measured < baseline);
         }
         if (g->config.p_cmd().mode() == AGCProto::VALUE_MODE_DELTA) {
           // 回填后仍使用首次解析的绝对目标，不能重新叠加原增量。
@@ -2438,6 +2453,11 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
       observation.sourceConnId = nextRound.members[i].sourceConnId;
       observation.sourceTag = nextRound.members[i].sourceTag;
       observation.routeRevision = nextRound.members[i].routeRevision;
+      observation.writeGrid = nextRound.members[i].writeGrid;
+      observation.invalidWriteGrid = nextRound.members[i].invalidWriteGrid;
+      observation.firstAdjustedKw = nextRound.members[i].firstAdjustedKw.value_or(memberTargetKw[i]);
+      // 保留首次补偿已经生效的证据，新标识的采样时间和到位状态仍需独立确认。
+      observation.adjustmentConfirmed = nextRound.members[i].adjustmentConfirmed;
     }
     DataCenterProto::AgcPowerDispatch dispatch;
     dispatch.set_token(observation.token);
@@ -2561,7 +2581,8 @@ bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool te
   std::vector<Decimal> publishedKw;
   bool canAdjust = false;
   bool hasTarget = false;
-  int64_t validUntilMs = 0;
+  int64_t controlValidUntilMs = 0;
+  size_t firstAllocationIndex = 0;
   auto quality = DataCenterProto::QUALITY_GOOD;
   {
     std::lock_guard lock(mu_);
@@ -2587,7 +2608,7 @@ bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool te
     // 更不能把缺测按零出力解释或据此认为受限设备已恢复。
     const auto nowMs = measurementNowMs();
     constexpr auto windowMs = std::chrono::duration_cast<std::chrono::milliseconds>(kPowerObservationWindow).count();
-    validUntilMs = nowMs + windowMs;
+    controlValidUntilMs = nowMs + windowMs;
     for (size_t i = 0; i < group.memberMeasurementValidity.size(); ++i) {
       const auto &member = config.members(static_cast<int>(i));
       if (member.controllable() ? (!input.memberAvailable.empty() && !input.memberAvailable[i])
@@ -2595,7 +2616,7 @@ bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool te
       const auto &validity = group.memberMeasurementValidity[i];
       const auto *sample = current && i < feedback.members.size() ? &feedback.members[i] : nullptr;
       if (!validity.good || !group.hasMemberMeasRaw[i] ||
-          !FreshPowerSample(validity.sourceTsMs, nowMs, member.measurement_validity_ms()) ||
+          !FreshPowerTotalSample(validity.sourceTsMs, nowMs, member.measurement_validity_ms()) ||
           (sample && sample->sourceConnId != 0 &&
            (sample->sourceConnId != validity.sourceConnId || sample->sourceTag != validity.sourceTag ||
             (sample->routeRevision && validity.routeRevision && sample->routeRevision != validity.routeRevision)))) {
@@ -2604,11 +2625,14 @@ bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool te
       }
       const auto validityMs = member.measurement_validity_ms();
       const auto ageLimitMs = validityMs == 0 ? windowMs : std::min<int64_t>(validityMs, windowMs);
-      validUntilMs = std::min(validUntilMs, validity.sourceTsMs + ageLimitMs);
+      controlValidUntilMs = std::min(controlValidUntilMs, validity.sourceTsMs + ageLimitMs);
     }
-    canAdjust = tracking && !telemetryOnly && quality == DataCenterProto::QUALITY_GOOD && feedback.CanAdjust();
+    // 30～120 秒的样本只用于滚动显示，不得拿来增加或撤回补偿。
+    canAdjust = tracking && !telemetryOnly && quality == DataCenterProto::QUALITY_GOOD &&
+                nowMs < controlValidUntilMs && feedback.CanAdjust();
     if (canAdjust) {
       round = feedback;
+      firstAllocationIndex = group.nextPowerAllocationIndex;
       publishedKw = group.publishedMemberTargetKw;
       input.controlProfile = group.controlProfile;
       input.controlPeriodSeconds = std::chrono::duration<double>(
@@ -2635,9 +2659,10 @@ bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool te
   publish(config.outputs().p_total_meas().tag(), *total);
   if (hasTarget) publish(config.outputs().p_total_error().tag(), *error);
   // 汇总发布也可能耗时，控制前再次核对整组最早失效时刻。
-  if (!canAdjust || measurementNowMs() >= validUntilMs) return true;
+  if (!canAdjust || measurementNowMs() >= controlValidUntilMs) return true;
 
-  auto plan = PlanPowerAdjustment(config, input, round, publishedKw, *total, measurementNowMs(), weightedStrategy_);
+  auto plan = PlanPowerAdjustment(config, input, round, publishedKw, *total, measurementNowMs(), weightedStrategy_,
+                                  firstAllocationIndex);
   if (!plan) {
     LOG_DEBUG("AGC 保持已发布设点: group_name={}, 目标_kw={}, 实测_kw={}, 偏差_kw={}, 已调整={}",
               groupName, round.desiredTotalKw.ToFixedString(), total->ToFixedString(), error->ToFixedString(),
@@ -2659,6 +2684,7 @@ bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool te
     auto &feedback = it->second.powerFeedback;
     if (!complete) feedback.incomplete = true;
     if (!publishedAny) return true;
+    if (plan->nextAllocationIndex) it->second.nextPowerAllocationIndex = *plan->nextAllocationIndex;
     actualTarget = feedback.programmedTotalKw;
   }
   publish(config.outputs().p_total_target().tag(), actualTarget);

@@ -294,9 +294,32 @@ std::string formatRegisterWords(const std::vector<uint16_t>& values) {
   return out;
 }
 
+// 使用已舍入、尚未调整字序和字节序的寄存器值，避免再次反算或将期望值当成实际写入值。
+template <std::integral Integer>
+void setWriteGrid(const PointTable::Point& point, Integer raw, DataCenterProto::AgcPowerFeedback* feedback) {
+  if (!feedback) return;
+  const auto code = static_cast<int64_t>(raw);
+  const auto setpoint = engineeringFromRaw(code, point.scale, point.offset);
+  const auto step = point.scale.AbsoluteDifference(Decimal20{});
+  if (!setpoint || !step || step->IsZero()) {
+    LOG_WARNING("ModbusRTU 无法换算有功写点参数，仅回传关联实测: tag={}, 原始码={}", point.tag, code);
+    return;
+  }
+  // 先扩宽再作差，覆盖 INT32 和 UINT32 的全部 4294967295 个步长。
+  const auto toMax = static_cast<uint32_t>(static_cast<int64_t>(std::numeric_limits<Integer>::max()) - code);
+  const auto toMin = static_cast<uint32_t>(code - static_cast<int64_t>(std::numeric_limits<Integer>::min()));
+  const bool reversed = point.scale < Decimal20{};
+  auto* grid = feedback->mutable_write_grid();
+  grid->set_step_decimal(step->ToFixedString());
+  grid->set_setpoint_decimal(setpoint->ToFixedString());
+  grid->set_increase_steps(reversed ? toMin : toMax);
+  grid->set_decrease_steps(reversed ? toMax : toMin);
+}
+
 grpc::Status encodeWriteRegisters(const PointTable::Point& point,
                                   const Decimal20& engValue,
-                                  std::vector<uint16_t>* outValues) {
+                                  std::vector<uint16_t>* outValues,
+                                  DataCenterProto::AgcPowerFeedback* feedback) {
   if (outValues == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "outValues 为空");
   }
@@ -323,6 +346,7 @@ grpc::Status encodeWriteRegisters(const PointTable::Point& point,
     if (!raw.has_value()) {
       return grpc::Status(grpc::StatusCode::OUT_OF_RANGE, "UINT16 写入值超出范围");
     }
+    setWriteGrid(point, *raw, feedback);
     auto word = *raw;
     if (point.byteOrder == ModbusRTUProto::BYTE_ORDER_BA) {
       word = swapWordBytes(word);
@@ -335,6 +359,7 @@ grpc::Status encodeWriteRegisters(const PointTable::Point& point,
     if (!raw.has_value()) {
       return grpc::Status(grpc::StatusCode::OUT_OF_RANGE, "INT16 写入值超出范围");
     }
+    setWriteGrid(point, *raw, feedback);
     auto word = static_cast<uint16_t>(*raw);
     if (point.byteOrder == ModbusRTUProto::BYTE_ORDER_BA) {
       word = swapWordBytes(word);
@@ -347,6 +372,7 @@ grpc::Status encodeWriteRegisters(const PointTable::Point& point,
     if (!raw.has_value()) {
       return grpc::Status(grpc::StatusCode::OUT_OF_RANGE, "UINT32 写入值超出范围");
     }
+    setWriteGrid(point, *raw, feedback);
     auto words = encodeUint32(*raw, point.wordOrder, point.byteOrder);
     outValues->push_back(words[0]);
     outValues->push_back(words[1]);
@@ -357,6 +383,7 @@ grpc::Status encodeWriteRegisters(const PointTable::Point& point,
     if (!raw.has_value()) {
       return grpc::Status(grpc::StatusCode::OUT_OF_RANGE, "INT32 写入值超出范围");
     }
+    setWriteGrid(point, *raw, feedback);
     auto words = encodeUint32(static_cast<uint32_t>(*raw),
                               point.wordOrder, point.byteOrder);
     outValues->push_back(words[0]);
@@ -1418,16 +1445,16 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
       [this, connName, config, bus, commandQueue, samples = link->pollSamples](std::stop_token st) {
         PendingWriteCommand command;
         while (commandQueue->WaitPop(st, &command)) {
-          uint64_t order = 0;
+          FeedbackWindow window;
           const auto& update = command.update;
           const auto& dispatch = update.agc_dispatch();
           auto status = executeWriteCommand(connName, config, command.point, bus, update, *samples,
-                                            command.superseded.get_token(), &order);
+                                            command.superseded.get_token(), command.powerRead ? &window : nullptr);
           if (command.powerRead) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - command.received).count();
             LOG_INFO("ModbusRTU AGC 有功写结束: conn_name={}, token={}, 事务序号={}, 成功={}, 收到设点至写结束={}毫秒, 原因={}",
-                     connName, dispatch.token(), order, status.ok(), elapsed, status.error_message());
+                     connName, dispatch.token(), window.writeOrder, status.ok(), elapsed, status.error_message());
           }
           if (status.error_code() == grpc::StatusCode::CANCELLED && command.superseded.stop_requested()) {
             continue;
@@ -1441,7 +1468,7 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
           } else {
             clearLastError(connName, LastErrorSource::kCommand);
             if (command.powerRead && !st.stop_requested() && !command.superseded.stop_requested()) {
-              readPowerFeedback(connName, config, command, *bus, *samples, order, st);
+              readPowerFeedback(connName, config, command, *bus, *samples, std::move(window), st);
             }
           }
         }
@@ -1560,7 +1587,8 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
                                               const PointTable::Point& point,
                                               std::shared_ptr<Bus> bus,
                                               const DataCenterProto::PointUpdate& update,
-                                              PollSamples& samples, std::stop_token superseded, uint64_t* order) {
+                                              PollSamples& samples, std::stop_token superseded,
+                                              FeedbackWindow* pendingFeedback) {
   if (!bus) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "总线未就绪");
   }
@@ -1594,7 +1622,7 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
   auto status = grpc::Status::OK;
   BusTarget target{static_cast<uint8_t>(config.device_id()), connName, superseded,
                    update.has_agc_dispatch() ? BusPriority::AgcControl : BusPriority::Normal};
-  target.transactionOrder = order;
+  if (pendingFeedback) target.transactionOrder = &pendingFeedback->writeOrder;
   target.lastWriteOrder = samples.writeOrder(point.tag);
   if (isWriteSingleCoilFunction(point.function)) {
     const bool coilValue = !engValue->IsZero();
@@ -1607,7 +1635,8 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
     }
     return status;
   }
-  status = encodeWriteRegisters(point, *engValue, &values);
+  auto* feedback = pendingFeedback && update.agc_dispatch().absolute() ? &pendingFeedback->feedback : nullptr;
+  status = encodeWriteRegisters(point, *engValue, &values, feedback);
   if (!status.ok()) {
     return status;
   }
@@ -2804,10 +2833,11 @@ void LinkManager::acceptSample(const std::string& connName, uint32_t connId, Pol
 
 void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTUProto::LinkConfig& config,
                                     const PendingWriteCommand& command, Bus& bus, PollSamples& samples,
-                                    uint64_t writeOrder, std::stop_token stopToken) {
+                                    FeedbackWindow window, std::stop_token stopToken) {
   const auto& read = *command.powerRead;
   const auto& dispatch = command.update.agc_dispatch();
   const auto ack = std::chrono::steady_clock::now();
+  const auto writeOrder = window.writeOrder;
   auto* lastWriteOrder = samples.writeOrder(command.update.dst_tag());
   if (!lastWriteOrder || lastWriteOrder->load() != writeOrder) return;
   // 复用原写线程，一条连接最多挂一笔额外读。停止或更新目标均能撤销未提交的读。
@@ -2815,19 +2845,24 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
   const auto withdraw = [&cancel] { cancel.request_stop(); };
   std::stop_callback stopping(stopToken, withdraw);
   std::stop_callback replacing(command.superseded.get_token(), withdraw);
+  window.feedback.set_token(dispatch.token());
+  window.feedback.set_group_conn_id(command.update.src_conn_id());
+  window.feedback.set_measurement_tag(dispatch.measurement_tag());
+  window.feedback.set_route_revision(dispatch.route_revision());
+  window.writeTag = command.update.dst_tag();
+  window.expires = ack + std::chrono::seconds(30);
+  window.superseded = command.superseded.get_token();
+  if (window.feedback.has_write_grid()) {
+    const auto& grid = window.feedback.write_grid();
+    LOG_DEBUG("ModbusRTU 有功写点参数: conn_name={}, tag={}, token={}, 设点={}, 步长={}, 可上调步数={}, 可下调步数={}",
+              connName, window.writeTag, dispatch.token(), grid.setpoint_decimal(), grid.step_decimal(),
+              grid.increase_steps(), grid.decrease_steps());
+  }
   {
     std::lock_guard lock(samples.mu);
     if (cancel.stop_requested() || !writeOrder) return;
-    auto& window = samples.feedbackByTag[read.point.tag];
-    window.feedback.set_token(dispatch.token());
-    window.feedback.set_group_conn_id(command.update.src_conn_id());
-    window.feedback.set_measurement_tag(dispatch.measurement_tag());
-    window.feedback.set_route_revision(dispatch.route_revision());
-    window.writeTag = command.update.dst_tag();
-    window.writeOrder = writeOrder;
-    window.expires = ack + std::chrono::seconds(30);
-    window.superseded = command.superseded.get_token();
-    window.remainingPolls = 3;
+    // 同一量测点可能紧接着收到增量指令，整窗替换确保不继承旧绝对设点的参数和名额。
+    samples.feedbackByTag.insert_or_assign(read.point.tag, std::move(window));
   }
   uint64_t order = 0;
   BusTarget target{static_cast<uint8_t>(config.device_id()), connName, cancel.get_token(), BusPriority::AgcFeedback};

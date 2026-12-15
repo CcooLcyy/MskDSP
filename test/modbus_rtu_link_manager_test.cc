@@ -77,6 +77,11 @@ public:
     window.writeTag = "setpoint";
     samples.writeOrders.try_emplace("setpoint", 10);
     window.feedback.set_token("latest");
+    auto* grid = window.feedback.mutable_write_grid();
+    grid->set_step_decimal("0.1");
+    grid->set_setpoint_decimal("50");
+    grid->set_increase_steps(65035);
+    grid->set_decrease_steps(500);
     window.expires = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     const auto feed = [&](uint64_t order, int64_t raw, bool priority = false) {
       mgr.acceptSample("A", connId, samples, "power", Decimal20::FromInt64(raw).value(),
@@ -1163,7 +1168,8 @@ protected:
   uint32_t connId = 0;
 
   // 先完成一次正常轮询，随后不必等待第二轮就应收到独立的写后实测。
-  void StartPowerLink(bool block = false, uint32_t timeoutMs = 8000) {
+  void StartPowerLink(bool block = false, uint32_t timeoutMs = 8000,
+                      const ModbusRTUProto::Point& setpoint = MakeWriteSingleRegisterPoint("setpoint", 21)) {
     auto request = this->LinkRequest("A", 7, timeoutMs);
     auto *config = request.mutable_config();
     config->set_address_base(ModbusRTUProto::ADDRESS_BASE_ONE);
@@ -1189,7 +1195,7 @@ protected:
     ASSERT_TRUE(mgr->UpsertLink(request, &info).ok());
     connId = info.conn_id();
     auto table = this->Table("A", power);
-    *table.add_points() = MakeWriteSingleRegisterPoint("setpoint", 21);
+    *table.add_points() = setpoint;
     ASSERT_TRUE(mgr->UpsertPointTable(table).ok());
     ASSERT_TRUE(mgr->StartLink("A").ok());
     ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
@@ -1276,6 +1282,13 @@ void AgcRtuLinkTest<Fixture>::CheckPowerReadback(bool block) {
   EXPECT_EQ(sample.agc_feedback().group_conn_id(), 99u);
   EXPECT_EQ(sample.agc_feedback().measurement_tag(), "member-p");
   EXPECT_EQ(sample.agc_feedback().route_revision(), 17u);
+  // 写点默认倍率为 1，不能借用有功读点的 0.1 倍率或偏移。
+  ASSERT_TRUE(sample.agc_feedback().has_write_grid());
+  const auto& grid = sample.agc_feedback().write_grid();
+  EXPECT_EQ(grid.step_decimal(), "1.00000000000000000000");
+  EXPECT_EQ(grid.setpoint_decimal(), "50.00000000000000000000");
+  EXPECT_EQ(grid.increase_steps(), 65485u);
+  EXPECT_EQ(grid.decrease_steps(), 50u);
   EXPECT_EQ(port.PeakInFlight(), 1u);
   EXPECT_EQ(state.GetPublishCount(connId, "__communication_state"), completed);
   auto bus = ModbusRTULinkManagerTestPeer::GetScheduledBus(*mgr, "A");
@@ -1300,6 +1313,74 @@ TEST_P(AgcSerialReadbackTest, PairsFreshMeasurementOnlyAfterWriteAck) {
 INSTANTIATE_TEST_SUITE_P(PointAndBlock, AgcSerialReadbackTest, ::testing::Bool());
 
 INSTANTIATE_TEST_SUITE_P(PointAndBlock, AgcMqttReadbackTest, ::testing::Bool());
+
+struct AgcWriteGridCase {
+  ModbusRTUProto::DataType type;
+  const char* scale;
+  const char* offset;
+  const char* requested;
+  std::vector<uint8_t> payload;
+  const char* step;
+  const char* setpoint;
+  uint32_t increase;
+  uint32_t decrease;
+};
+
+class AgcMqttWriteGridTest : public AgcMqttLinkTest, public ::testing::WithParamInterface<AgcWriteGridCase> {};
+
+// 验证：按实际写入整数回传可用步数及工程值，后续增量复用量测窗口时不能继承旧参数。
+TEST_P(AgcMqttWriteGridTest, UsesEncodedRegisterAndClearsGridOnDelta) {
+  const auto& example = GetParam();
+  const bool wide = example.payload.size() == 4;
+  auto point = wide ? MakeWriteMultipleRegistersPoint("setpoint", 21) : MakeWriteSingleRegisterPoint("setpoint", 21);
+  point.set_type(example.type);
+  point.set_scale_decimal(example.scale);
+  point.set_offset_decimal(example.offset);
+  point.set_byte_order(ModbusRTUProto::BYTE_ORDER_BA);
+  if (wide) point.set_word_order(ModbusRTUProto::WORD_ORDER_LH);
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink(false, 8000, point));
+  auto absolute = Command("absolute", 0);
+  absolute.mutable_value()->set_decimal_value(example.requested);
+  state.DeliverUpdate(absolute);
+  mqtt.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, std::chrono::seconds(2)));
+  const auto frames = mqtt.Frames();
+  ASSERT_EQ(frames.size(), 3u);
+  const auto& write = frames[1];
+  ASSERT_EQ(write.size(), wide ? 13u : 8u);
+  EXPECT_EQ(write[1], wide ? 0x10 : 0x06);
+  EXPECT_EQ(std::vector<uint8_t>(write.begin() + (wide ? 7 : 4), write.end() - 2), example.payload);
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(updates.size(), 2u);
+  EXPECT_EQ(updates.back().value().decimal_value(), "13.30000000000000000000");
+  const auto& feedback = updates.back().agc_feedback();
+  EXPECT_EQ(feedback.token(), "absolute");
+  ASSERT_TRUE(feedback.has_write_grid());
+  EXPECT_EQ(feedback.write_grid().step_decimal(), example.step);
+  EXPECT_EQ(feedback.write_grid().setpoint_decimal(), example.setpoint);
+  EXPECT_EQ(feedback.write_grid().increase_steps(), example.increase);
+  EXPECT_EQ(feedback.write_grid().decrease_steps(), example.decrease);
+
+  auto delta = Command("delta", 0, false);
+  delta.mutable_value()->set_decimal_value(example.requested);
+  state.DeliverUpdate(delta);
+  mqtt.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 3, std::chrono::seconds(2)));
+  const auto afterDelta = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(afterDelta.size(), 3u);
+  EXPECT_EQ(afterDelta.back().agc_feedback().token(), "delta");
+  EXPECT_FALSE(afterDelta.back().agc_feedback().has_write_grid());
+  EXPECT_EQ(mqtt.Frames().size(), 5u);
+}
+
+INSTANTIATE_TEST_SUITE_P(IntegerWrites, AgcMqttWriteGridTest, ::testing::Values(
+    // 两个有符号设点均反算为 -1.5，实际写 -2。负倍率时增大工程值要减小原始码。
+    AgcWriteGridCase{ModbusRTUProto::DATA_TYPE_INT16, "-0.2", "1.01", "1.31", {0xfe, 0xff},
+                     "0.20000000000000000000", "1.41000000000000000000", 32766u, 32769u},
+    AgcWriteGridCase{ModbusRTUProto::DATA_TYPE_INT32, "0.1", "0.125", "-0.025", {0xfe, 0xff, 0xff, 0xff},
+                     "0.10000000000000000000", "-0.07500000000000000000", 2147483649u, 2147483646u},
+    AgcWriteGridCase{ModbusRTUProto::DATA_TYPE_UINT32, "-0.01", "42949672.95", "0", {0xff, 0xff, 0xff, 0xff},
+                     "0.01000000000000000000", "0.00000000000000000000", 4294967295u, 0u}));
 
 // 验证：重连快照中的已执行设点不会重复写，断流期间的新设点仍可收到。
 TEST_F(AgcMqttLinkTest, ReconnectSkipsAppliedDispatchButAcceptsNewSnapshot) {
@@ -1446,6 +1527,7 @@ TEST_F(AgcMqttLinkTest, AccountsForFreshPollsWithoutReorderingOrBypassingDeadban
   EXPECT_EQ(updates.front().ts_ms(), 1009);
   for (size_t i = 1; i <= 4; ++i) {
     EXPECT_EQ(updates[i].agc_feedback().token(), "latest");
+    EXPECT_EQ(updates[i].agc_feedback().write_grid().step_decimal(), "0.1");
     EXPECT_EQ(updates[i].ts_ms(), 1010 + static_cast<int64_t>(i));
     EXPECT_EQ(updates[i].value().decimal_value(), "50.00000000000000000000");
   }
@@ -1462,6 +1544,7 @@ TEST_F(AgcMqttLinkTest, OrdinaryPowerChangesDoNotConsumeSameValueAllowance) {
   EXPECT_FALSE(updates.front().has_agc_feedback());
   for (size_t i = 1; i < updates.size(); ++i) {
     EXPECT_EQ(updates[i].agc_feedback().token(), "latest");
+    EXPECT_EQ(updates[i].agc_feedback().write_grid().setpoint_decimal(), "50");
     EXPECT_EQ(updates[i].ts_ms(), 1010 + static_cast<int64_t>(i));
   }
   EXPECT_EQ(updates[5].value().decimal_value(), "90.00000000000000000000");

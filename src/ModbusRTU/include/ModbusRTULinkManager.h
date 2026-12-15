@@ -204,7 +204,7 @@ private:
   struct FeedbackWindow {
     DataCenterProto::AgcPowerFeedback feedback;
     std::string writeTag;
-    uint64_t writeOrder;
+    uint64_t writeOrder = 0;
     std::chrono::steady_clock::time_point expires;
     std::stop_token superseded;
     unsigned remainingPolls = 3;
@@ -289,7 +289,8 @@ private:
                                    const PointTable::Point& point,
                                    std::shared_ptr<Bus> bus,
                                    const DataCenterProto::PointUpdate& update,
-                                   PollSamples& samples, std::stop_token superseded = {}, uint64_t* order = nullptr);
+                                   PollSamples& samples, std::stop_token superseded = {},
+                                   FeedbackWindow* pendingFeedback = nullptr);
 
   grpc::Status stopLink(const std::string& connName, bool markSamplesNotTopical,
                         std::unique_lock<std::mutex>& mutationLock);
@@ -302,7 +303,7 @@ private:
                     int64_t tsMs, uint64_t order, std::stop_token stopToken, bool priorityRead);
   void readPowerFeedback(const std::string& connName, const ModbusRTUProto::LinkConfig& config,
                          const PendingWriteCommand& command, Bus& bus,
-                         PollSamples& samples, uint64_t writeOrder, std::stop_token stopToken);
+                         PollSamples& samples, FeedbackWindow window, std::stop_token stopToken);
   void publishStoppedSamples(const std::string& connName, uint32_t connId, PollSamples& samples);
 
   void pollLoop(std::string connName,

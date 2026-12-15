@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <expected>
+#include <limits>
 #include <string_view>
 
 #include "AGCPowerFeedback.hpp"
@@ -268,10 +269,120 @@ std::optional<Decimal> MeasureGroupPowerKw(
   return *total;
 }
 
+void PowerObservation::RecordWriteGrid(const DataCenterProto::AgcPowerFeedback &feedback,
+                                       const Decimal &requestedKw) {
+  if (invalidWriteGrid) return;
+  if (!feedback.has_write_grid()) {
+    // 旧链路无步长，已有整数写点的轮次不能在中途改用连续分配。
+    invalidWriteGrid = writeGrid.has_value();
+    return;
+  }
+  const auto &grid = feedback.write_grid();
+  const auto step = Decimal::Parse(grid.step_decimal());
+  const auto encoded = Decimal::Parse(grid.setpoint_decimal());
+  const uint64_t span = static_cast<uint64_t>(grid.increase_steps()) + grid.decrease_steps();
+  invalidWriteGrid = true;
+  if (!step || *step <= Decimal{} || !encoded ||
+      (span != std::numeric_limits<uint16_t>::max() && span != std::numeric_limits<uint32_t>::max())) return;
+  const auto difference = encoded->AbsoluteDifference(requestedKw);
+  if (!difference) return;
+  const auto twice = difference->Add(*difference);
+  if (!twice || *twice > *step) return;
+
+  if (!writeGrid) {
+    if (firstAdjustedKw || requestedKw != originalKw) return;
+    writeGrid = PowerWriteGrid{*step, *encoded, grid.increase_steps(), grid.decrease_steps()};
+  } else {
+    // 从原始码的可减步数推回本次设点，拒绝同一路由下倍率、偏移或位宽的变化。
+    if (writeGrid->stepKw != *step ||
+        static_cast<uint64_t>(writeGrid->increaseSteps) + writeGrid->decreaseSteps != span) return;
+    const auto moved = Decimal::FromInt64(static_cast<int64_t>(grid.decrease_steps()) - writeGrid->decreaseSteps);
+    if (!moved) return;
+    const auto delta = step->Multiply(*moved);
+    if (!delta) return;
+    const auto expected = writeGrid->originalEncodedKw.Add(*delta);
+    if (!expected || *expected != *encoded) return;
+  }
+  invalidWriteGrid = false;
+}
+
+namespace {
+
+// 量值、步长均为非负工程量。除法末位可能四舍五入到下一整数，乘回后须严格不超额。
+std::optional<Decimal> wholeSteps(const Decimal &amount, const Decimal &step) {
+  if (amount < step) return Decimal{};
+  const auto ratio = amount.Divide(step);
+  if (!ratio) return std::nullopt;
+  const auto count = ratio->Quantize(0, mskdsp::numeric::RoundingMode::kTowardZero);
+  if (!count) return std::nullopt;
+  auto result = step.Multiply(*count);
+  if (!result) return std::nullopt;
+  if (*result > amount) result = result->Subtract(step);
+  if (!result) return std::nullopt;
+  return *result;
+}
+
+// 先保留各成员权重份额的整数步，再按不足一步的比例从大到小分配余量。
+// 处理 32 位寄存器时也只按成员遍历，不逐个枚举可写整数码。
+bool distributeWholeSteps(const PowerFeedbackRound &round,
+                          const std::vector<AGVC::DecimalAllocationMember> &bounds,
+                          size_t firstIndex, std::vector<Decimal> &amounts,
+                          std::optional<size_t> &nextIndex) {
+  struct Share {
+    size_t index;
+    Decimal fraction;
+  };
+  std::vector<Share> shares;
+  Decimal remainder;
+  for (size_t n = 0; n < amounts.size(); ++n) {
+    const size_t i = (firstIndex + n) % amounts.size();
+    if (bounds[i].max.IsZero() || !round.members[i].writeGrid) continue;
+    const auto &step = round.members[i].writeGrid->stepKw;
+    const auto whole = wholeSteps(amounts[i], step);
+    if (!whole) return false;
+    const auto tail = amounts[i].Subtract(*whole);
+    if (!tail) return false;
+    const auto sum = remainder.Add(*tail);
+    const auto fraction = tail->Divide(step);
+    if (!sum || !fraction) return false;
+    remainder = *sum;
+    amounts[i] = *whole;
+    if (*whole < bounds[i].max) shares.push_back({i, *fraction});
+  }
+  if (remainder.IsZero()) return true;
+  std::stable_sort(shares.begin(), shares.end(), [](const Share &a, const Share &b) {
+    return a.fraction > b.fraction;
+  });
+  // 混合步长时，粗步长成员用不掉的余量可继续分给细步长成员。
+  for (bool fill : {false, true}) {
+    for (const auto &share : shares) {
+      const auto i = share.index;
+      const auto &step = round.members[i].writeGrid->stepKw;
+      if (remainder < step) continue;
+      const auto room = bounds[i].max.Subtract(amounts[i]);
+      if (!room) return false;
+      if (*room < step) continue;
+      const auto extra = wholeSteps(fill ? std::min(*room, remainder) : step, step);
+      if (!extra) return false;
+      const auto amount = amounts[i].Add(*extra);
+      const auto left = remainder.Subtract(*extra);
+      if (!amount || !left) return false;
+      amounts[i] = *amount;
+      remainder = *left;
+      nextIndex = (i + 1) % amounts.size();
+      if (remainder.IsZero()) return true;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 std::optional<PowerAdjustment> PlanPowerAdjustment(
     const AGCProto::GroupConfig &config, const ControlInput &input,
     const PowerFeedbackRound &round, const std::vector<Decimal> &publishedKw,
-    const Decimal &totalMeasuredKw, int64_t nowMs, const AGVC::WeightedStrategy &strategy) {
+    const Decimal &totalMeasuredKw, int64_t nowMs, const AGVC::WeightedStrategy &strategy,
+    size_t firstAllocationIndex) {
   const auto count = static_cast<size_t>(config.members_size());
   if (round.members.size() != count || publishedKw.size() != count ||
       (!round.adjustmentUsed && round.incomplete)) return std::nullopt;
@@ -294,14 +405,23 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
     }
     // 估计临时补偿尚未体现在实测中的部分。原来落后的设备恢复时，
     // 即使补偿设备尚在爬坡也可以提前撤回，不等总实测超过目标。
-    if (round.closed || publishedKw[index] == sample.originalKw) continue;
-    const auto applied = publishedKw[index].Subtract(sample.originalKw);
-    const auto measuredChange = measured->Subtract(sample.originalKw);
-    if (!applied || !measuredChange) return std::nullopt;
-    const auto visible = std::clamp(*measuredChange, std::min(*applied, numeric::Zero()),
-                                   std::max(*applied, numeric::Zero()));
+    if ((round.closed && !sample.adjustmentConfirmed) ||
+        (!sample.firstAdjustedKw && publishedKw[index] == sample.originalKw)) continue;
+    const auto &base = sample.OriginalEncodedKw();
+    const auto &current = sample.EncodedKw(publishedKw[index]);
+    const auto applied = current.Subtract(base);
+    const auto initial = sample.firstAdjustedKw.value_or(current).Subtract(base);
+    const auto measuredChange = measured->Subtract(base);
+    if (!applied || !initial || !measuredChange) return std::nullopt;
+    // 用首次补偿幅度作为可见量的边界。回撤已发、出力仍滞后时 pending 可与补偿反向，
+    // 即使该台已经回到原设点，也须抵扣这部分尚未反映在总实测中的回撤。
+    const auto visible = std::clamp(*measuredChange, std::min(*initial, numeric::Zero()),
+                                    std::max(*initial, numeric::Zero()));
     const auto pending = applied->Subtract(visible);
     if (!pending) return std::nullopt;
+    // 超时不再推定补偿仍会继续爬坡，但要保留已确认补偿中尚未回填的反向撤回。
+    if (round.closed && ((*initial > Decimal{} && *pending >= Decimal{}) ||
+                         (*initial < Decimal{} && *pending <= Decimal{}))) continue;
     gap = gap->Subtract(*pending);
     if (!gap) return std::nullopt;
   }
@@ -311,13 +431,17 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
   const auto seconds = Decimal::FromDouble(input.controlPeriodSeconds);
   if (!magnitude || !seconds || *seconds < numeric::Zero()) return std::nullopt;
 
+  const bool requireGrid = std::ranges::any_of(round.members, [](const PowerObservation &sample) {
+    return sample.writeGrid.has_value() || sample.invalidWriteGrid;
+  });
   std::vector<AGVC::DecimalAllocationMember> bounds(count);
   for (size_t index = 0; index < count; ++index) {
     const auto &member = config.members(static_cast<int>(index));
     const auto &sample = round.members[index];
-    const auto &current = publishedKw[index];
+    const auto &current = sample.EncodedKw(publishedKw[index]);
     if (sample.token.empty() || !memberParticipates(config, input, index) || !member.has_p_set() ||
         member.p_set().mode() == AGCProto::VALUE_MODE_DELTA) continue;
+    if (requireGrid && (!sample.writeGrid || sample.invalidWriteGrid)) continue;
     if (round.closed && !sample.adjustmentConfirmed) continue;
     if (!round.adjustmentUsed &&
         (sample.observedKw != current ||
@@ -327,7 +451,7 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
       if (up ? constraint.increaseBlocked : constraint.decreaseBlocked) continue;
     }
     // 按最近实际可达功率限制补偿；撤回只能到最初设定，不能反向追加。
-    const auto limit = clampToMemberLimits(member, round.adjustmentUsed ? sample.originalKw : sample.beforeKw);
+    const auto limit = clampToMemberLimits(member, round.adjustmentUsed ? sample.OriginalEncodedKw() : sample.beforeKw);
     if (!limit) return std::nullopt;
     auto room = up ? limit->Subtract(current) : current.Subtract(*limit);
     if (!room || *room <= numeric::Zero()) continue;
@@ -342,23 +466,45 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
         *room = std::min(*room, *delta);
       }
     }
+    if (sample.writeGrid) {
+      const auto &grid = *sample.writeGrid;
+      if (!round.adjustmentUsed) {
+        const auto steps = Decimal::FromInt64(up ? grid.increaseSteps : grid.decreaseSteps);
+        if (!steps) return std::nullopt;
+        const auto range = grid.stepKw.Multiply(*steps);
+        if (!range) return std::nullopt;
+        *room = std::min(*room, *range);
+      }
+      const auto usable = wholeSteps(*room, grid.stepKw);
+      if (!usable) return std::nullopt;
+      if (usable->IsZero()) continue;
+      *room = *usable;
+    }
     const auto weight = numeric::Weight(member);
     const auto capacity = numeric::Capacity(member);
     if (!weight || !capacity) return std::nullopt;
     bounds[index] = {.weight = *weight > numeric::Zero() ? *weight : *capacity,
                      .min = Decimal{}, .max = *room};
   }
-  const auto allocation = strategy.AllocateDecimal(*magnitude, bounds);
+  auto allocation = strategy.AllocateDecimal(*magnitude, bounds);
   if (!allocation || allocation->unallocated == *magnitude) return std::nullopt;
   PowerAdjustment plan{.publish = std::vector<bool>(count, false), .targetsKw = publishedKw};
+  if (requireGrid && !distributeWholeSteps(round, bounds, firstAllocationIndex, allocation->values,
+                                           plan.nextAllocationIndex)) return std::nullopt;
+  bool changed = false;
   for (size_t index = 0; index < count; ++index) {
     const auto &amount = allocation->values[index];
     if (amount.IsZero()) continue;
-    const auto target = up ? publishedKw[index].Add(amount) : publishedKw[index].Subtract(amount);
+    const auto &sample = round.members[index];
+    const auto &current = sample.EncodedKw(publishedKw[index]);
+    const auto target = up ? current.Add(amount) : current.Subtract(amount);
     if (!target) return std::nullopt;
-    plan.targetsKw[index] = *target;
+    // 回到初始整数码时恢复原工程目标，保留初次舍入前的命令语义和设点判重基准。
+    plan.targetsKw[index] = *target == sample.OriginalEncodedKw() ? sample.originalKw : *target;
     plan.publish[index] = true;
+    changed = true;
   }
+  if (!changed) return std::nullopt;
   return plan;
 }
 

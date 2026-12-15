@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -524,6 +525,21 @@ TEST(AgcControlTest, PeriodicReductionRedistributesUntilAllMembersReachMinimum) 
   EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(cfg, {true, true}, increase->memberTargetKw).decreaseBlocked);
 }
 
+// 验证：汇总固定使用 120 秒，调节证据仍限 30 秒，两者都尊重更短的成员有效期。
+TEST(AgcControlTest, RollingTotalDoesNotExtendControlEvidence) {
+  constexpr int64_t now = 200000;
+  EXPECT_TRUE(AGC::FreshPowerTotalSample(now - 119999, now));
+  EXPECT_FALSE(AGC::FreshPowerTotalSample(now - 120000, now));
+  EXPECT_FALSE(AGC::FreshPowerTotalSample(now - 120000, now, 300000));
+  EXPECT_FALSE(AGC::FreshPowerTotalSample(0, now));
+  EXPECT_FALSE(AGC::FreshPowerTotalSample(now + 1, now));
+  EXPECT_TRUE(AGC::FreshPowerSample(now - 29999, now));
+  EXPECT_FALSE(AGC::FreshPowerSample(now - 30000, now, 120000));
+  EXPECT_TRUE(AGC::FreshPowerTotalSample(now - 999, now, 1000));
+  EXPECT_FALSE(AGC::FreshPowerTotalSample(now - 1000, now, 1000));
+  EXPECT_FALSE(AGC::FreshPowerSample(now - 1000, now, 1000));
+}
+
 // 验证：写后同值只认时标递增的真实样本，旧命令、旧路由、快照和异常数据不推进本轮。
 TEST(AgcControlTest, FreshFeedbackRequiresCurrentTokenAndMonotonicSourceTime) {
   AGC::PowerObservation observation;
@@ -656,6 +672,197 @@ TEST(AgcControlTest, GroupShortfallRequiresSettledFeedbackAndProvenHeadroom) {
   ASSERT_TRUE(confirmed);
   EXPECT_EQ(confirmed->targetsKw.front(), Decimal(50));
   EXPECT_EQ(confirmed->targetsKw[1], Decimal(65));
+}
+
+// 验证：五台受限后每恢复一台只撤回 29 笔，实测未回填时不重复撤回，最后回到原设点。
+TEST(AgcControlTest, QuantizedRecoverySubtractsOnlyNewPowerIncludingPendingWithdrawals) {
+  auto cfg = MakeBaseConfig();
+  const auto prototype = cfg.members(0);
+  cfg.clear_members();
+  auto input = MakeBaseInput(6000, std::vector<double>(150, 40));
+  input.memberMeasurementGood.assign(150, true);
+  AGC::PowerFeedbackRound round;
+  round.desiredTotalKw = Decimal(6000);
+  round.members.resize(150);
+  std::vector<AGC::Decimal> targets(150, Decimal(40));
+  for (size_t i = 0; i < targets.size(); ++i) {
+    *cfg.add_members() = prototype;
+    cfg.mutable_members(static_cast<int>(i))->set_member_name("inv-" + std::to_string(i));
+    if (i >= 145) input.memberMeasRaw[i] = Decimal("37.1");
+    auto &sample = round.members[i];
+    sample.token = std::to_string(i);
+    sample.originalKw = targets[i];
+    sample.beforeKw = Decimal(50);
+    sample.beforeAtMs = 1000;
+    sample.observedKw = input.memberMeasRaw[i];
+    sample.observedAtMs = 1100;
+    sample.stationary = true;
+    sample.writeGrid = AGC::PowerWriteGrid{Decimal("0.1"), Decimal(40), 65135, 400};
+  }
+  auto plan = [&](std::string_view total, size_t first = 0) {
+    return AGC::PlanPowerAdjustment(cfg, input, round, targets, Decimal(total), 1200, AGVC::WeightedStrategy{}, first);
+  };
+  const auto add = plan("5985.5");
+  ASSERT_TRUE(add);
+  EXPECT_EQ(std::ranges::count(add->publish, true), 145);
+  targets = add->targetsKw;
+  round.adjustmentUsed = true;
+  for (size_t i = 0; i < 145; ++i) {
+    ASSERT_EQ(targets[i], Decimal("40.1"));
+    round.members[i].firstAdjustedKw = targets[i];
+    input.memberMeasRaw[i] = targets[i];
+  }
+  // 第一台恢复时 145 台都有余量，余数相同从游标起轮换。
+  input.memberMeasRaw[145] = Decimal(40);
+  const auto rotated = plan("6002.9", 29);
+  ASSERT_TRUE(rotated);
+  EXPECT_FALSE(rotated->publish[0]);
+  EXPECT_TRUE(rotated->publish[29]);
+  size_t cursor = 0;
+  for (const auto total : {"6002.9", "6005.8", "6008.7", "6011.6", "6014.5"}) {
+    const auto restore = plan(total, cursor);
+    ASSERT_TRUE(restore) << total;
+    EXPECT_EQ(std::ranges::count(restore->publish, true), 29);
+    for (size_t i = 0; i < targets.size(); ++i) {
+      if (!restore->publish[i]) continue;
+      EXPECT_LT(i, 145u);
+      EXPECT_EQ(targets[i], Decimal("40.1"));
+      EXPECT_EQ(restore->targetsKw[i], Decimal(40));
+    }
+    targets = restore->targetsKw;
+    cursor = restore->nextAllocationIndex.value_or(cursor);
+    // 撤回设点已发，补偿成员尚未回读。重复同一个偏差不能再次发令。
+    EXPECT_FALSE(plan(total, cursor));
+    for (size_t i = 145; i < 150; ++i) {
+      if (input.memberMeasRaw[i] == Decimal(40)) continue;
+      input.memberMeasRaw[i] = Decimal(40);
+      break;
+    }
+  }
+  EXPECT_EQ(targets, std::vector<AGC::Decimal>(150, Decimal(40)));
+}
+
+// 验证：步长取实际写点，舍弃不足整步的偏差，兼顾偏移、单步限制和无有效参数的成员。
+TEST(AgcControlTest, CompensationRespectsEncodedBaselineGridAndUnknownMembers) {
+  auto cfg = MakeBaseConfig();
+  auto input = MakeBaseInput(80, {40, 40});
+  input.memberMeasurementGood = {true, true};
+  AGC::PowerFeedbackRound round;
+  round.members.resize(2);
+  const std::vector<AGC::Decimal> targets{Decimal("40.03"), Decimal(40)};
+  for (size_t i = 0; i < targets.size(); ++i) {
+    auto &sample = round.members[i];
+    sample.token = std::to_string(i);
+    sample.originalKw = targets[i];
+    sample.observedKw = i == 0 ? Decimal("40.05") : targets[i];
+    sample.beforeKw = Decimal(50);
+    sample.observedAtMs = 1100;
+    sample.beforeAtMs = 1000;
+    sample.stationary = true;
+    input.memberMeasRaw[i] = sample.observedKw;
+  }
+  DataCenterProto::AgcPowerFeedback feedback;
+  auto *grid = feedback.mutable_write_grid();
+  grid->set_step_decimal("0.1");
+  grid->set_setpoint_decimal("40.05");
+  grid->set_increase_steps(2);
+  grid->set_decrease_steps(65533);
+  auto &sample = round.members[0];
+  sample.RecordWriteGrid(feedback, targets[0]);
+  ASSERT_TRUE(sample.writeGrid);
+  auto plan = [&](std::string_view desired) {
+    round.desiredTotalKw = Decimal(desired);
+    return AGC::PlanPowerAdjustment(cfg, input, round, targets, Decimal("80.05"), 1200, AGVC::WeightedStrategy{});
+  };
+  EXPECT_FALSE(plan("80.14"));
+  const auto add = plan("80.45");
+  ASSERT_TRUE(add);
+  EXPECT_EQ(add->targetsKw[0], Decimal("40.25"));
+  EXPECT_FALSE(add->publish[1]);
+  // 初始目标 40.03 落在寄存器可表示的 40.05，撤回必须能恢复原目标及原始整数码。
+  auto returning = round;
+  returning.adjustmentUsed = true;
+  returning.desiredTotalKw = Decimal("80.05");
+  returning.members[0].firstAdjustedKw = add->targetsKw[0];
+  input.memberMeasRaw[0] = Decimal("40.25");
+  const auto restore = AGC::PlanPowerAdjustment(cfg, input, returning, add->targetsKw, Decimal("80.25"), 1200,
+                                                AGVC::WeightedStrategy{});
+  ASSERT_TRUE(restore);
+  EXPECT_EQ(restore->targetsKw, targets);
+  input.memberMeasRaw[0] = Decimal("40.05");
+  auto *profile = input.controlProfile.add_members();
+  profile->set_member_name("m1");
+  profile->set_max_step_kw_decimal("0.09");
+  EXPECT_FALSE(plan("80.45"));
+  input.controlProfile.Clear();
+  grid->set_step_decimal("0");
+  sample.RecordWriteGrid(feedback, targets[0]);
+  EXPECT_FALSE(plan("80.45"));
+}
+
+// 验证：粗步长不足一格时可将多步余量分给细步长成员，不能因进位多调，也不能越过方向闭锁。
+TEST(AgcControlTest, MixedStepsRedistributeRemainderWithoutCrossingTheGap) {
+  auto cfg = MakeBaseConfig();
+  cfg.mutable_members(0)->set_weight(9);
+  cfg.mutable_members(1)->set_weight(1);
+  auto input = MakeBaseInput(81, {40, 40});
+  input.memberMeasurementGood = {true, true};
+  AGC::PowerFeedbackRound round;
+  round.members.resize(2);
+  round.desiredTotalKw = Decimal("80.69");
+  for (size_t i = 0; i < 2; ++i) {
+    auto &sample = round.members[i];
+    sample.token = std::to_string(i);
+    sample.originalKw = sample.observedKw = Decimal(40);
+    sample.beforeKw = Decimal(50);
+    sample.beforeAtMs = 1000;
+    sample.observedAtMs = 1100;
+    sample.stationary = true;
+    sample.writeGrid = AGC::PowerWriteGrid{Decimal(i == 0 ? "1" : "0.1"), Decimal(40), 65135, 400};
+  }
+  auto plan = [&] {
+    return AGC::PlanPowerAdjustment(cfg, input, round, input.memberMeasRaw, Decimal(80), 1200, AGVC::WeightedStrategy{});
+  };
+  const auto add = plan();
+  ASSERT_TRUE(add);
+  EXPECT_FALSE(add->publish[0]);
+  EXPECT_EQ(add->targetsKw[1], Decimal("40.6"));
+  input.memberDirectionConstraints.resize(2);
+  input.memberDirectionConstraints[1].increaseBlocked = true;
+  EXPECT_FALSE(plan());
+}
+
+// 验证：下调补偿部分撤回后，相同偏差不能反复上调。后续新增恢复量仍能继续撤回。
+TEST(AgcControlTest, PartialWithdrawalDoesNotReuseUnchangedMeasurement) {
+  auto cfg = MakeBaseConfig();
+  auto input = MakeBaseInput(100, {40, 58});
+  input.memberMeasurementGood = {true, true};
+  AGC::PowerFeedbackRound round;
+  round.members.resize(2);
+  round.desiredTotalKw = Decimal(100);
+  round.adjustmentUsed = true;
+  auto &sample = round.members[0];
+  sample.token = "decreased";
+  sample.originalKw = Decimal(50);
+  sample.firstAdjustedKw = Decimal(40);
+  round.members[1].originalKw = Decimal(50);
+  std::vector<AGC::Decimal> targets{Decimal(40), Decimal(50)};
+  auto plan = [&](int total) {
+    return AGC::PlanPowerAdjustment(cfg, input, round, targets, Decimal(total), 1200, AGVC::WeightedStrategy{});
+  };
+  const auto first = plan(98);
+  ASSERT_TRUE(first);
+  targets = first->targetsKw;
+  EXPECT_EQ(targets[0], Decimal(42));
+  EXPECT_FALSE(plan(98));
+  // 过了观察期也不能忽略已经下发、仍未体现在实测里的回撤。
+  round.closed = true;
+  sample.adjustmentConfirmed = true;
+  EXPECT_FALSE(plan(98));
+  input.memberMeasRaw[1] = Decimal(55);
+  const auto second = plan(95);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->targetsKw[0], Decimal(45));
 }
 
 // 验证：已到位的 PI 设定和超过主站目标时可按组回调，同时尊重方向闭锁、步长、斜率和成员下限。
