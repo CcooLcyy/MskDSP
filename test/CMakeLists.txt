@@ -1512,6 +1512,7 @@ add_executable(modbusRtuLinkManager_test
   modbus_rtu_link_manager_test.cc
   modbus_rtu_mqtt_bus_test.cc
   modbus_rtu_panel_test.cc
+  modbus_rtu_scheduled_bus_test.cc
   modbus_template_bindings_test.cc
   modbus_rtu_serial_bus_test.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUDataCenterClient.cc
@@ -1524,6 +1525,7 @@ add_executable(modbusRtuLinkManager_test
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUPanelHardware.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUPointTable.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUPointTableStore.cc
+  ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUScheduledBus.cc
   ${CMAKE_SOURCE_DIR}/src/ModbusRTU/ModbusRTUSerialBus.cc
 )
 

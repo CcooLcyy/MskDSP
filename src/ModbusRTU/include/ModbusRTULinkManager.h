@@ -182,6 +182,15 @@ private:
     size_t operator()(const MqttKey& key) const;
   };
 
+  struct PollOrder {
+    uint64_t submitted = 0;
+    uint64_t preceding = 0;
+
+    // 未发帧时，只有取得总线后更新的样本才能取代这次失败。
+    bool supersededBy(uint64_t current) const {
+      return submitted ? current >= submitted : current > preceding;
+    }
+  };
   struct PollSample {
     using Value = std::variant<bool, mskdsp::numeric::Decimal20>;
     Value value;

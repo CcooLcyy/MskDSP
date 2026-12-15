@@ -16,7 +16,8 @@ struct PowerRead {
 
   static std::optional<PowerRead> Resolve(const ModbusRTUProto::LinkConfig& config,
                                           const PointTable::Point& point) {
-    if (config.transport_type() != ModbusRTUProto::TRANSPORT_MQTT_UART ||
+    if ((config.transport_type() != ModbusRTUProto::TRANSPORT_SERIAL &&
+         config.transport_type() != ModbusRTUProto::TRANSPORT_MQTT_UART) ||
         (point.function != ModbusRTUProto::FUNCTION_READ_HOLDING_REGISTERS &&
          point.function != ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS) ||
         point.type == ModbusRTUProto::DATA_TYPE_BOOL || point.regCount == 0 || point.regCount > 2) {

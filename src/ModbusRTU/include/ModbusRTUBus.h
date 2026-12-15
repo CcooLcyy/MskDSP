@@ -25,7 +25,7 @@ inline bool IsReadExceptionStatus(const grpc::Status& status) {
          status.error_details() == kReadExceptionDetails;
 }
 
-// 仅 MQTT 透传使用业务优先级。未关联的读写共用普通队列。
+// 直连与 MQTT 透传共用业务优先级，未关联的读写共用普通队列。
 enum class BusPriority { Normal, AgcControl, AgcFeedback };
 
 struct BusTarget {
@@ -35,11 +35,13 @@ struct BusTarget {
 
   uint8_t deviceId;
   std::string_view connName;
-  // MQTT 透传允许撤销尚未提交的读和可替换的有功设点，普通写及在途事务不受影响。
+  // 允许撤销尚未提交的读和可替换的有功设点，普通写及在途事务不受影响。
   std::stop_token stopToken;
   BusPriority priority;
-  // 仅在同步调用内写入 MQTT 串口提交顺序，未发送为 0；直连串口不填写。
+  // 仅在同步调用内写入当前串口的事务提交序号，未提交为 0。
   uint64_t *transactionOrder = nullptr;
+  // 取得总线时最后一笔已提交序号。发帧前失败也能据此辨别后续成功的回读。
+  uint64_t *precedingOrder = nullptr;
   // 同一写点的同步和订阅写共用提交序号。回读只有在写点未被再次写入时才可提交。
   std::atomic<uint64_t> *lastWriteOrder = nullptr;
   uint64_t expectedWriteOrder = 0;

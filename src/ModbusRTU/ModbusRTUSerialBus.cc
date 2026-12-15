@@ -48,6 +48,7 @@ std::string bytesToHex(const std::vector<uint8_t> &data) {
 }  // namespace
 
 SerialBus::SerialBus(ModbusRTUProto::SerialConfig config, SerialActivity activity) :
+  ScheduledBus(std::format("直连, device={}", config.device())),
   config_(std::move(config)),
   port_(io_),
   activity_(std::move(activity)) {}
@@ -60,13 +61,7 @@ const ModbusRTUProto::SerialConfig& SerialBus::config() const {
   return config_;
 }
 
-grpc::Status SerialBus::Open() {
-  std::lock_guard<std::mutex> lock(mu_);
-  return ensureOpenLocked();
-}
-
-void SerialBus::Close() {
-  std::lock_guard<std::mutex> lock(mu_);
+void SerialBus::closeTransportLocked() {
   // 连续超时可能已重置串口，仍需在总线真正关闭时释放灯位。
   if (activityOpen_) {
     activity_(SerialEvent::Closed);
@@ -82,15 +77,19 @@ void SerialBus::Close() {
   } else {
     LOG_INFO("ModbusRTU 串口已关闭: device={}", config_.device());
   }
-  opened_ = false;
 }
 
 template <typename ReadResponse>
-grpc::Status SerialBus::exchangeLocked(const std::vector<uint8_t>& frame, ReadResponse readResponse) {
-  auto status = waitForIdleLocked();
-  if (!status.ok()) {
-    return status;
-  }
+grpc::Status SerialBus::exchange(BusTarget target, const std::vector<uint8_t>& frame, ReadResponse readResponse) {
+  Transaction transaction(*this);
+  auto status = transaction.acquire(target, frame[1]);
+  if (!status.ok()) return status;
+
+  // 事务独占物理串口直到应答校验和错误恢复结束，期间其他连接可以排队、撤销或复用已打开的串口。
+  status = waitForIdleLocked();
+  if (!status.ok()) return status;
+  status = transaction.commit(target);
+  if (!status.ok()) return status;
 
   boost::system::error_code ec;
   const auto written = boost::asio::write(port_, boost::asio::buffer(frame), ec);
@@ -102,7 +101,9 @@ grpc::Status SerialBus::exchangeLocked(const std::vector<uint8_t>& frame, ReadRe
     if (activity_) {
       activity_(SerialEvent::Tx);
     }
-    LOG_INFO("ModbusRTU 报文发送: 设备={}, 长度={}, 数据={}", config_.device(), frame.size(), bytesToHex(frame));
+    LOG_INFO("ModbusRTU 报文发送: 设备={}, 长度={}, 数据={}, conn_name={}, device_id={}, 类别={}, 串口序号={}, 排队耗时={}微秒",
+             config_.device(), frame.size(), bytesToHex(frame), target.connName, target.deviceId,
+             priorityName(target.priority), transaction.order(), transaction.waitUs());
     status = readResponse();
   }
 
@@ -119,12 +120,6 @@ grpc::Status SerialBus::ReadCoil(BusTarget target, uint16_t address, bool* out) 
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -136,7 +131,7 @@ grpc::Status SerialBus::ReadCoil(BusTarget target, uint16_t address, bool* out) 
   appendCrc(&frame);
 
   std::vector<uint8_t> data;
-  status = exchangeLocked(frame, [&] { return readResponseLocked(target.deviceId, kFunctionReadCoils, 1, &data); });
+  auto status = exchange(target, frame, [&] { return readResponseLocked(target.deviceId, kFunctionReadCoils, 1, &data); });
   if (!status.ok()) {
     return status;
   }
@@ -174,12 +169,6 @@ grpc::Status SerialBus::ReadHoldingRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "quantity 不能为空");
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -191,7 +180,7 @@ grpc::Status SerialBus::ReadHoldingRegisters(BusTarget target,
   appendCrc(&frame);
 
   std::vector<uint8_t> data;
-  status = exchangeLocked(frame, [&] {
+  auto status = exchange(target, frame, [&] {
     return readResponseLocked(target.deviceId, kFunctionReadHoldingRegisters, quantity, &data);
   });
   if (!status.ok()) {
@@ -233,12 +222,6 @@ grpc::Status SerialBus::ReadInputRegister(BusTarget target, uint16_t address, ui
 }
 
 grpc::Status SerialBus::WriteSingleCoil(BusTarget target, uint16_t address, bool value) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -250,7 +233,7 @@ grpc::Status SerialBus::WriteSingleCoil(BusTarget target, uint16_t address, bool
   appendCrc(&frame);
   LOG_INFO("ModbusRTU 写单线圈请求: 设备={}, 地址={}, 值={}, 报文={}",
            config_.device(), address, value, bytesToHex(frame));
-  return exchangeLocked(frame, [&] { return readWriteSingleCoilResponseLocked(target.deviceId, address, value); });
+  return exchange(target, frame, [&] { return readWriteSingleCoilResponseLocked(target.deviceId, address, value); });
 }
 
 grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
@@ -264,12 +247,6 @@ grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "quantity 不能为空");
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -281,7 +258,7 @@ grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
   appendCrc(&frame);
 
   std::vector<uint8_t> data;
-  status = exchangeLocked(frame, [&] {
+  auto status = exchange(target, frame, [&] {
     return readResponseLocked(target.deviceId, kFunctionReadInputRegisters, quantity, &data);
   });
   if (!status.ok()) {
@@ -307,12 +284,6 @@ grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
 }
 
 grpc::Status SerialBus::WriteSingleRegister(BusTarget target, uint16_t address, uint16_t value) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -323,7 +294,7 @@ grpc::Status SerialBus::WriteSingleRegister(BusTarget target, uint16_t address, 
   frame.push_back(static_cast<uint8_t>(value & 0xFF));
   appendCrc(&frame);
 
-  return exchangeLocked(frame, [&] { return readWriteSingleRegisterResponseLocked(target.deviceId, address, value); });
+  return exchange(target, frame, [&] { return readWriteSingleRegisterResponseLocked(target.deviceId, address, value); });
 }
 
 grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
@@ -336,11 +307,6 @@ grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "写多寄存器数量不能超过 123");
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  auto status = ensureOpenLocked();
-  if (!status.ok()) {
-    return status;
-  }
   const auto quantity = static_cast<uint16_t>(values.size());
 
   std::vector<uint8_t> frame;
@@ -358,15 +324,12 @@ grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
   }
   appendCrc(&frame);
 
-  return exchangeLocked(frame, [&] {
+  return exchange(target, frame, [&] {
     return readWriteMultipleRegistersResponseLocked(target.deviceId, address, quantity);
   });
 }
 
-grpc::Status SerialBus::ensureOpenLocked() {
-  if (opened_) {
-    return grpc::Status::OK;
-  }
+grpc::Status SerialBus::openTransportLocked() {
   if (config_.device().empty()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "serial.device 不能为空");
   }
@@ -425,7 +388,6 @@ grpc::Status SerialBus::ensureOpenLocked() {
     return grpc::Status(grpc::StatusCode::UNAVAILABLE, std::format("设置 flow_control 失败: {}", ec.message()));
   }
 
-  opened_ = true;
   if (activity_ && !activityOpen_) {
     activity_(SerialEvent::Opened);
     activityOpen_ = true;
@@ -504,6 +466,8 @@ void SerialBus::enterRecoveryLocked(Clock::time_point txEnd, const grpc::Status&
   if (++consecutiveTimeouts_ < kMaxConsecutiveTimeouts) {
     return;
   }
+  // 复用同口的连接可以同时调用 Open，重置和已打开状态必须一起更新。
+  std::lock_guard lock(mu_);
   LOG_WARNING("ModbusRTU 串口连续事务超时，准备重置: device={}, 连续超时次数={}",
               config_.device(), consecutiveTimeouts_);
   boost::system::error_code ec;

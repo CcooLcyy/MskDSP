@@ -2366,10 +2366,9 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
     // 连接重新启用后总线可能已重建，事务序号只在同一轮运行内可比。
     samples->feedbackByTag.clear();
     samples->writeOrders.clear();
-    if (!isSerial) {
-      for (const auto& point : pointTable.Points()) {
-        if (isWriteRegisterFunction(point.function)) samples->writeOrders.try_emplace(point.tag, 0);
-      }
+    // 两种传输都在实际提交时更新同一写点的序号，手动写也能使旧有功回读失效。
+    for (const auto& point : pointTable.Points()) {
+      if (isWriteRegisterFunction(point.function)) samples->writeOrders.try_emplace(point.tag, 0);
     }
     for (auto& entry : samples->values) entry.second.transactionOrder = 0;
     link.pollThread = ModuleManager::StartModuleThread(
@@ -2861,9 +2860,10 @@ void LinkManager::pollLoop(std::string connName,
                            std::shared_ptr<Bus> bus, PollSamples& samples,
                            std::stop_token stopToken) {
   setCommunicationState(connName, communicationGeneration, CommunicationState::Unknown);
-  uint64_t order = 0;
+  PollOrder order;
   BusTarget target{static_cast<uint8_t>(config.device_id()), connName, stopToken};
-  target.transactionOrder = &order;
+  target.transactionOrder = &order.submitted;
+  target.precedingOrder = &order.preceding;
   const auto interval = std::chrono::milliseconds(config.poll_interval_ms());
   std::mutex intervalMutex;
   std::condition_variable_any intervalCv;
@@ -2874,16 +2874,16 @@ void LinkManager::pollLoop(std::string connName,
   const auto points = pointTable.Points();
   const auto acceptPoll = [&](const std::string& tag, PollSample::Value value,
                               const Decimal20& deadband, int64_t tsMs) {
-    acceptSample(connName, connId, samples, tag, std::move(value), deadband, tsMs, order, stopToken, false);
+    acceptSample(connName, connId, samples, tag, std::move(value), deadband, tsMs, order.submitted, stopToken, false);
   };
-  const auto rejectSample = [&](const std::string& tag, uint32_t flags, uint64_t failedOrder) {
+  const auto rejectSample = [&](const std::string& tag, uint32_t flags, PollOrder failedOrder) {
     std::lock_guard lock(samples.mu);
     if (stopToken.stop_requested()) return;
     auto it = samples.values.find(tag);
     if (it == samples.values.end()) return;
     auto& sample = it->second;
-    if (failedOrder && failedOrder <= sample.transactionOrder) return;
-    if (failedOrder) sample.transactionOrder = failedOrder;
+    if (failedOrder.supersededBy(sample.transactionOrder)) return;
+    if (failedOrder.submitted) sample.transactionOrder = failedOrder.submitted;
     sample.qualityChanged |= sample.flags != flags;
     sample.flags = flags;
     if (sample.qualityChanged || sample.publishedFlags != flags) {
@@ -2923,7 +2923,7 @@ void LinkManager::pollLoop(std::string connName,
         uint32_t address = point.address;
         if (config.address_base() == ModbusRTUProto::ADDRESS_BASE_ONE) {
           if (address == 0) {
-            rejectSample(point.tag, kSampleInvalid, 0);
+            rejectSample(point.tag, kSampleInvalid, {});
             updateLastError(connName, "address_base=ONE 但 address 为 0");
             LOG_WARNING("ModbusRTU 点表地址非法: conn_name={}, tag={}, address=0", connName, point.tag);
             continue;
@@ -3160,7 +3160,7 @@ void LinkManager::pollLoop(std::string connName,
     // 区间失败延后到轮末处理，必须保留实际失败事务的序号。
     struct PollFailure {
       uint32_t flags = 0;
-      uint64_t order = 0;
+      PollOrder order;
     };
     std::unordered_map<std::string, PollFailure> failures;
     const auto markFailed = [&](const std::string& tag, uint32_t flags) {

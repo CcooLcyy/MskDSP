@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -12,19 +11,16 @@
 #include <boost/system/error_code.hpp>
 #include <grpcpp/support/status.h>
 
-#include "ModbusRTUBus.h"
 #include "ModbusRTUPanel.h"
+#include "ModbusRTUScheduledBus.h"
 #include "ModbusRTU.pb.h"
 
 namespace ModbusRTU {
 
-class SerialBus : public Bus {
+class SerialBus : public ScheduledBus {
 public:
   explicit SerialBus(ModbusRTUProto::SerialConfig config, SerialActivity activity = {});
   ~SerialBus() override;
-
-  grpc::Status Open() override;
-  void Close() override;
 
   grpc::Status ReadCoil(BusTarget target, uint16_t address, bool* out) override;
   grpc::Status ReadHoldingRegister(BusTarget target, uint16_t address, uint16_t* out) override;
@@ -51,11 +47,12 @@ private:
     bool timedOut = false;
   };
 
-  grpc::Status ensureOpenLocked();
+  grpc::Status openTransportLocked() override;
+  void closeTransportLocked() override;
   std::chrono::microseconds characterTime(double characters) const;
   grpc::Status waitForIdleLocked();
   template <typename ReadResponse>
-  grpc::Status exchangeLocked(const std::vector<uint8_t>& frame, ReadResponse readResponse);
+  grpc::Status exchange(BusTarget target, const std::vector<uint8_t>& frame, ReadResponse readResponse);
   void enterRecoveryLocked(Clock::time_point txEnd, const grpc::Status& status);
   TimedRead readUntilLocked(uint8_t* data, std::size_t capacity, std::size_t minimum, Clock::time_point deadline);
   grpc::Status readExactLocked(uint8_t* data,
@@ -82,10 +79,8 @@ private:
   ModbusRTUProto::SerialConfig config_;
   boost::asio::io_context io_;
   boost::asio::serial_port port_;
-  std::mutex mu_;
   SerialActivity activity_;
   bool activityOpen_ = false;
-  bool opened_ = false;
   size_t consecutiveTimeouts_ = 0;
   Clock::time_point recoveryUntil_ = Clock::time_point::min();
 };
