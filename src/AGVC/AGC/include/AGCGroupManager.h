@@ -23,6 +23,7 @@
 #include "AGCControl.h"
 #include "AGCControlProfileStore.h"
 #include "AGCGroupStore.h"
+#include "AGCPowerFeedback.hpp"
 #include "AgvcDataCenterClient.h"
 #include "AgvcStrategy.h"
 #include "mskdsp/Decimal20.hpp"
@@ -57,6 +58,7 @@ private:
 
   struct ControlTrigger {
     std::atomic<bool> pending{false};
+    std::atomic<bool> feedbackPending{false};
     std::counting_semaphore<1024> signal{0};
   };
 
@@ -121,10 +123,14 @@ private:
     std::vector<Decimal> memberMeasRaw;
     struct MeasurementValidity {
       int64_t sourceTsMs{0};
+      uint64_t routeRevision{0};
+      uint32_t sourceConnId{0};
+      std::string sourceTag;
       std::chrono::steady_clock::time_point validUntil{};
       bool good{false};
     };
     std::vector<MeasurementValidity> memberMeasurementValidity;
+    PowerFeedbackRound powerFeedback;
 
     bool hasLastDesiredTotalKw{false};
     Decimal lastDesiredTotalKw;
@@ -181,13 +187,12 @@ private:
   bool publishMemberSetpoints(const std::string &groupName,
                               uint32_t connId,
                               const AGCProto::GroupConfig &config,
-                              const std::vector<bool> &memberPublish,
-                              const std::vector<Decimal> &memberPublishKw,
-                              const std::vector<Decimal> &memberTargetKw,
+                              const ControlOutput &output,
                               DataCenterProto::Quality quality,
                               uint64_t expectedRevision,
                               std::string_view trigger,
-                              bool *publishedAny = nullptr);
+                              bool *publishedAny = nullptr,
+                              bool feedbackAdjustment = false);
 
   bool handleUpdateLocked(GroupRuntime *g, const DataCenterProto::PointUpdate &update);
   bool primeMemberControlInputs(const std::string &groupName);
@@ -202,7 +207,10 @@ private:
   bool refreshMemberAvailabilityLocked(GroupRuntime *g);
   void invalidateMemberParticipationLocked(GroupRuntime *g, const char *tuningError);
   void checkMemberAvailabilityTimeouts(const std::string &groupName);
-  void controlTick(const std::string &groupName, bool *retryMemberControlSnapshot = nullptr);
+  static void expirePowerFeedbackLocked(GroupRuntime *group);
+  bool handlePowerFeedbackTick(const std::string &groupName, bool telemetryOnly);
+  void controlTick(const std::string &groupName, bool *retryMemberControlSnapshot = nullptr,
+                   bool telemetryOnly = false);
 
   static bool pointValueToDecimal(const DataCenterProto::PointValue &v, Decimal *out);
 

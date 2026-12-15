@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "AGCControl.h"
+#include "AGCPowerFeedback.hpp"
 #include "mskdsp/AgvcControlMode.hpp"
 #include "AGCGroupValidation.h"
 
@@ -520,6 +522,189 @@ TEST(AgcControlTest, PeriodicReductionRedistributesUntilAllMembersReachMinimum) 
   const std::vector<AGC::Decimal> increaseTargets{Decimal(16), Decimal(40)};
   EXPECT_EQ(increase->memberTargetKw, increaseTargets);
   EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(cfg, {true, true}, increase->memberTargetKw).decreaseBlocked);
+}
+
+// 验证：写后同值只认时标递增的真实样本，旧命令、旧路由、快照和异常数据不推进本轮。
+TEST(AgcControlTest, FreshFeedbackRequiresCurrentTokenAndMonotonicSourceTime) {
+  AGC::PowerObservation observation;
+  observation.token = "round-2";
+  observation.sentAtMs = 1000;
+  DataCenterProto::PointUpdate sample;
+  sample.set_dst_conn_id(5);
+  sample.set_dst_tag("P");
+  sample.set_src_conn_id(7);
+  sample.set_src_tag("meter");
+  sample.set_quality(DataCenterProto::QUALITY_GOOD);
+  sample.mutable_value()->set_double_value(25);
+  sample.set_ts_ms(1001);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  auto *feedback = sample.mutable_agc_feedback();
+  feedback->set_token("round-1");
+  feedback->set_group_conn_id(5);
+  feedback->set_measurement_tag("P");
+  feedback->set_route_revision(3);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  feedback->set_token("round-2");
+  feedback->set_group_conn_id(6);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  feedback->set_group_conn_id(5);
+  feedback->set_measurement_tag("another");
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  feedback->set_measurement_tag("P");
+  sample.set_ts_ms(999);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  sample.set_ts_ms(1001);
+  sample.set_quality_flags(DataCenterProto::QUALITY_FLAG_INVALID);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  sample.clear_quality_flags();
+  ASSERT_TRUE(observation.Accept(sample, 5, Decimal(25), 1010));
+  EXPECT_FALSE(observation.stationary);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  sample.set_ts_ms(1002);
+  feedback->set_route_revision(4);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(25), 1010));
+  feedback->set_route_revision(3);
+  ASSERT_TRUE(observation.Accept(sample, 5, Decimal(25), 1010));
+  EXPECT_TRUE(observation.stationary);
+  sample.set_ts_ms(1003);
+  ASSERT_TRUE(observation.Accept(sample, 5, Decimal(26), 1010));
+  EXPECT_FALSE(observation.stationary);
+  sample.set_ts_ms(31001);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(26), 31001));
+}
+
+// 验证：150 台实测短缺 75 kW 时，不依据额定容量或仍在变化的样本盲目追加，只使用新鲜实测余量。
+TEST(AgcControlTest, GroupShortfallRequiresSettledFeedbackAndProvenHeadroom) {
+  auto cfg = MakeBaseConfig();
+  const auto prototype = cfg.members(0);
+  cfg.clear_members();
+  auto input = MakeBaseInput(7500, std::vector<double>(150, 50));
+  input.memberMeasurementGood.assign(150, true);
+  AGC::PowerFeedbackRound round;
+  round.desiredTotalKw = Decimal(7500);
+  round.members.resize(150);
+  std::vector<AGC::Decimal> targets(150, Decimal(50));
+  for (size_t i = 0; i < targets.size(); ++i) {
+    auto *member = cfg.add_members();
+    *member = prototype;
+    member->set_member_name("inv-" + std::to_string(i));
+    if (i >= 145) input.memberMeasRaw[i] = Decimal(35);
+    auto &sample = round.members[i];
+    sample.token = "member-" + std::to_string(i);
+    sample.originalKw = targets[i];
+    sample.observedKw = input.memberMeasRaw[i];
+    sample.observedAtMs = 40001;
+    sample.stationary = true;
+  }
+  AGVC::WeightedStrategy strategy;
+  auto plan = [&] {
+    return AGC::PlanPowerAdjustment(cfg, input, round, targets, Decimal(7425), 40002, strategy);
+  };
+  EXPECT_FALSE(plan());
+  for (size_t i = 0; i < 5; ++i) {
+    round.members[i].beforeKw = Decimal(65);
+    round.members[i].beforeAtMs = 1;
+  }
+  EXPECT_FALSE(plan());
+  for (size_t i = 0; i < 5; ++i) round.members[i].beforeAtMs = 39000;
+  for (int i = 0; i < 5; ++i) cfg.mutable_members(i)->set_measurement_validity_ms(1000);
+  EXPECT_FALSE(plan());
+  for (int i = 0; i < 5; ++i) cfg.mutable_members(i)->set_measurement_validity_ms(0);
+  round.members.back().stationary = false;
+  EXPECT_FALSE(plan());
+  round.members.back().stationary = true;
+  round.members.back().observedAtMs = 0;
+  EXPECT_FALSE(plan());
+  round.members.back().observedAtMs = 40001;
+  // 未变更的成员不期待写后标识，但必须在本轮有新实测，且不能把它当作补偿候选。
+  auto &unchanged = round.members.front();
+  unchanged.token.clear();
+  unchanged.sentAtMs = 40000;
+  unchanged.observedAtMs = 0;
+  EXPECT_FALSE(plan());
+  EXPECT_FALSE(unchanged.ObserveUnchanged(Decimal(50), 39999, 40002));
+  EXPECT_TRUE(unchanged.ObserveUnchanged(Decimal(50), 40001, 40002));
+  const auto partial = plan();
+  ASSERT_TRUE(partial);
+  EXPECT_FALSE(partial->publish.front());
+  EXPECT_EQ(partial->targetsKw[1], Decimal(65));
+  unchanged.token = "member-0";
+  unchanged.stationary = true;
+  const auto correction = plan();
+  ASSERT_TRUE(correction);
+  for (size_t i = 0; i < targets.size(); ++i) {
+    EXPECT_EQ(correction->publish[i], i < 5);
+    EXPECT_EQ(correction->targetsKw[i], Decimal(i < 5 ? 65 : 50));
+  }
+  targets = correction->targetsKw;
+  round.adjustmentUsed = true;
+  EXPECT_FALSE(plan());
+  // 原先落后成员恢复时，即使补偿成员尚未回填，也要及时撤回临时补偿。
+  for (size_t i = 145; i < 150; ++i) input.memberMeasRaw[i] = Decimal(50);
+  const auto restore = AGC::PlanPowerAdjustment(cfg, input, round, targets, Decimal(7500), 40003, strategy);
+  ASSERT_TRUE(restore);
+  EXPECT_EQ(restore->targetsKw, std::vector<AGC::Decimal>(150, Decimal(50)));
+  // 超时后无任何生效证据时结束本轮，只有确认生效的临时调节量允许按新实测撤回。
+  round.outstanding = true;
+  EXPECT_FALSE(round.HasConfirmedAdjustment());
+  round.members.front().adjustmentConfirmed = true;
+  EXPECT_TRUE(round.HasConfirmedAdjustment());
+  round.closed = true;
+  EXPECT_FALSE(AGC::PlanPowerAdjustment(cfg, input, round, targets, Decimal(7500), 40004, strategy));
+  input.memberMeasRaw.front() = Decimal(65);
+  const auto confirmed = AGC::PlanPowerAdjustment(cfg, input, round, targets, Decimal(7515), 40005, strategy);
+  ASSERT_TRUE(confirmed);
+  EXPECT_EQ(confirmed->targetsKw.front(), Decimal(50));
+  EXPECT_EQ(confirmed->targetsKw[1], Decimal(65));
+}
+
+// 验证：已到位的 PI 设定和超过主站目标时可按组回调，同时尊重方向闭锁、步长、斜率和成员下限。
+TEST(AgcControlTest, SettledOvershootRespectsLimitsAndNeverReplaysDelta) {
+  auto cfg = MakeBaseConfig();
+  auto input = MakeBaseInput(60, {26, 40});
+  input.controlPeriodSeconds = 1;
+  input.memberMeasurementGood = {true, true};
+  input.memberDirectionConstraints.resize(2);
+  input.memberDirectionConstraints[1].decreaseBlocked = true;
+  auto *profile = input.controlProfile.add_members();
+  profile->set_member_name("m1");
+  profile->set_max_step_kw(3);
+  profile->set_max_ramp_kw_per_s(2);
+  AGC::PowerFeedbackRound round;
+  round.desiredTotalKw = Decimal(60);
+  round.members.resize(2);
+  for (size_t i = 0; i < 2; ++i) {
+    auto &member = round.members[i];
+    member.token = "member-" + std::to_string(i);
+    member.originalKw = input.memberMeasRaw[i];
+    member.beforeKw = Decimal(i == 0 ? 10 : 20);
+    member.beforeAtMs = 100;
+    member.observedAtMs = 1100;
+    member.observedKw = member.originalKw;
+    member.stationary = true;
+  }
+  auto plan = [&] {
+    return AGC::PlanPowerAdjustment(cfg, input, round, input.memberMeasRaw, Decimal(66), 1200, AGVC::WeightedStrategy{});
+  };
+  round.members.front().stationary = false;
+  EXPECT_FALSE(plan());
+  round.members.front().stationary = true;
+  const auto first = plan();
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->targetsKw, (std::vector<AGC::Decimal>{Decimal(24), Decimal(40)}));
+  profile->set_max_ramp_kw_per_s(0);
+  const auto step = plan();
+  ASSERT_TRUE(step);
+  EXPECT_EQ(step->targetsKw.front(), Decimal(23));
+  cfg.mutable_members(0)->set_min_kw(25);
+  const auto lower = plan();
+  ASSERT_TRUE(lower);
+  EXPECT_EQ(lower->targetsKw.front(), Decimal(25));
+  cfg.mutable_members(0)->mutable_p_set()->set_mode(AGCProto::VALUE_MODE_DELTA);
+  EXPECT_FALSE(plan());
+  cfg.mutable_members(0)->mutable_p_set()->set_mode(AGCProto::VALUE_MODE_ABSOLUTE);
+  input.memberMaintenanceBlocked = {true, false};
+  EXPECT_FALSE(plan());
 }
 
 // 验证：周期分配模式强制校验计算周期和命令周期范围。

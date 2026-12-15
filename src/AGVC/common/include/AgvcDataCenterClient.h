@@ -34,9 +34,12 @@ public:
       const std::string& tag,
       const DataCenterProto::PointValue& value,
       DataCenterProto::Quality quality,
-      int64_t tsMs);
+      int64_t tsMs,
+      const DataCenterProto::AgcPowerDispatch* dispatch = nullptr);
   grpc::Status PublishDouble(uint32_t connId, const std::string& tag, double value, DataCenterProto::Quality quality, int64_t tsMs);
-  grpc::Status PublishDecimal(uint32_t connId, const std::string& tag, std::string value, DataCenterProto::Quality quality, int64_t tsMs);
+  grpc::Status PublishDecimal(uint32_t connId, const std::string& tag, std::string value,
+                              DataCenterProto::Quality quality, int64_t tsMs,
+                              const DataCenterProto::AgcPowerDispatch* dispatch = nullptr);
 
   grpc::Status GetLatest(uint32_t connId, const std::vector<std::string>& tags, DataCenterProto::GetLatestResponse* out);
   std::unique_ptr<grpc::ClientReaderInterface<DataCenterProto::PointUpdate>> Subscribe(

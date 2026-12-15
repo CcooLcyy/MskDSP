@@ -49,6 +49,18 @@ const char *groupStateToString(AGCProto::GroupState state) {
 
 constexpr auto kMemberSetpointRefreshInterval = std::chrono::seconds(30);
 
+int64_t measurementNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string nextPowerRoundId(uint32_t connId) {
+  // 轮次跨控制组实例、停启和同名重建递增，进程重启时更换前缀。
+  static const auto instance = std::chrono::system_clock::now().time_since_epoch().count();
+  static std::atomic<uint64_t> sequence{0};
+  return std::format("{}-{}-{}", instance, connId, ++sequence);
+}
+
 AGCProto::ControlMode effectiveControlMode(const AGCProto::GroupConfig &config) {
   return config.control_mode() == AGCProto::CONTROL_MODE_UNSPECIFIED
              ? AGVC::kEventTriggered<AGCProto::ControlMode>
@@ -688,6 +700,10 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
           const auto wakeAt = std::min(nextTick, std::chrono::steady_clock::now() + std::chrono::milliseconds(250));
           if (trigger->signal.try_acquire_until(wakeAt)) {
             trigger->pending.store(false);
+            // 反馈唤醒只上送实测和偏差，不移动周期计算时刻或绕过命令限频。
+            if (!st.stop_requested() && trigger->feedbackPending.exchange(false)) {
+              controlTick(groupName, nullptr, true);
+            }
             continue;
           }
           if (std::chrono::steady_clock::now() < nextTick) continue;
@@ -723,12 +739,17 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
               break;
             }
             const auto measurement = it->second.memberIndexesByMeasTag.find(update.dst_tag());
+            const auto &feedback = it->second.powerFeedback;
+            // 关联回读必须等标识登记。首轮批量发布期间普通实测仍可更新缓存，
+            // 只有可能改变保护条件或正在按整组样本校正时才同输出串行。
             const bool affectsMemberControl = measurement != it->second.memberIndexesByMeasTag.end() &&
-                std::ranges::any_of(measurement->second, [&](size_t index) {
-                  const auto &member = it->second.config.members(static_cast<int>(index));
-                  return member.measurement_validity_ms() != 0 || member.has_increase_block_input() ||
-                         member.has_decrease_block_input() || member.has_maintenance_status();
-                });
+                (update.has_agc_feedback() ||
+                 (feedback.Tracking(it->second.controlRevision) && feedback.CanAdjust()) ||
+                 std::ranges::any_of(measurement->second, [&](size_t index) {
+                   const auto &member = it->second.config.members(static_cast<int>(index));
+                   return member.measurement_validity_ms() != 0 || member.has_increase_block_input() ||
+                          member.has_decrease_block_input() || member.has_maintenance_status();
+                 }));
             const bool affectsControlTarget =
                 (!it->second.cmdTag.empty() && update.dst_tag() == it->second.cmdTag) ||
                 it->second.baseTags.contains(update.dst_tag()) ||
@@ -746,12 +767,13 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
           }
 
           bool publishCommandEcho = false;
+          bool publishMeasurementOnly = false;
           uint32_t commandEchoConnId = 0;
           AGCProto::ValueSpec commandEchoSpec;
           {
             std::lock_guard<std::mutex> lock(mu_);
             auto it = groupsByName_.find(groupName);
-            if (it == groupsByName_.end()) {
+            if (it == groupsByName_.end() || it->second.dcSubscribeContext != ctx) {
               break;
             }
             if (!it->second.cmdTag.empty() && update.dst_tag() == it->second.cmdTag) {
@@ -759,10 +781,25 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
               commandEchoConnId = it->second.connId;
               commandEchoSpec = it->second.config.p_cmd();
             }
-            if (handleUpdateLocked(&it->second, update)) {
-              requestControlLocked(groupName, &it->second, "订阅输入点更新", update.dst_tag());
+            auto &group = it->second;
+            const auto revision = group.controlRevision;
+            if (handleUpdateLocked(&group, update)) {
+              const bool measurement = group.memberIndexesByMeasTag.contains(update.dst_tag());
+              const bool tracking = group.powerFeedback.Tracking(group.controlRevision);
+              if (measurement && update.has_agc_feedback() && !tracking && group.controlRevision == revision &&
+                  group.tuningStatus.state() != AGCProto::TUNING_STATE_RUNNING) {
+                // 迟到的关联量测仍然是真实出力。只更新汇总，不因旧标识另启一轮。
+                publishMeasurementOnly = true;
+              } else if (group.controlTrigger && isPeriodicAllocationMode(group.config) && tracking && measurement) {
+                if (!group.controlTrigger->feedbackPending.exchange(true)) {
+                  group.controlTrigger->signal.release();
+                }
+              } else {
+                requestControlLocked(groupName, &group, "订阅输入点更新", update.dst_tag());
+              }
             }
           }
+          if (publishMeasurementOnly) handlePowerFeedbackTick(groupName, true);
           if (publishCommandEcho && commandEchoConnId != 0) {
             publishCommandEchoPoint(commandEchoConnId, commandEchoSpec, update);
           }
@@ -866,6 +903,7 @@ grpc::Status GroupManager::StopGroup(const std::string &groupName) {
     pendingDelete = (it->second.state == AGCProto::GROUP_STATE_PENDING_DELETE);
     it->second.state = pendingDelete ? AGCProto::GROUP_STATE_PENDING_DELETE : AGCProto::GROUP_STATE_STOPPED;
     ++it->second.controlRevision;
+    it->second.powerFeedback = {};
     std::fill(it->second.hasLastPublishedMemberSetpoint.begin(),
               it->second.hasLastPublishedMemberSetpoint.end(),
               false);
@@ -1034,6 +1072,7 @@ grpc::Status GroupManager::ExecuteCommand(
         if (it->second.functionEnabled != value) {
           it->second.functionEnabled = value;
           ++it->second.controlRevision;
+          it->second.powerFeedback = {};
           std::fill(it->second.hasLastPublishedMemberSetpoint.begin(),
                     it->second.hasLastPublishedMemberSetpoint.end(),
                     false);
@@ -1091,6 +1130,7 @@ grpc::Status GroupManager::ExecuteCommand(
   AGCProto::GroupConfig config;
   uint32_t connId = 0;
   bool periodicAllocation = false;
+  std::optional<Decimal> repeatedTarget;
   ControlInput input;
   uint64_t controlRevision = 0;
   if (!primeMemberControlInputs(groupName)) {
@@ -1152,7 +1192,16 @@ grpc::Status GroupManager::ExecuteCommand(
     input.includePassiveMembersWithAvailability = it->second.memberIndexesByCommunicationTag.empty();
     copyMemberMeasurementsLocked(it->second, &input);
     copyMemberMaintenanceInputsLocked(it->second, &input);
-    if (periodicAllocation && it->second.hasCmdRaw && sameValue(it->second.cmdRaw, raw)) {
+    expirePowerFeedbackLocked(&it->second);
+    const auto &feedback = it->second.powerFeedback;
+    const bool sameCommand = it->second.hasCmdRaw && sameValue(it->second.cmdRaw, raw);
+    if (sameCommand && config.p_cmd().mode() != AGCProto::VALUE_MODE_DELTA &&
+        feedback.revision == it->second.controlRevision && feedback.published != 0 &&
+        !feedback.incomplete && !feedback.Expired()) {
+      // 首笔写后回读可能仍在排队，不能因主站重复同一目标就替换标识或再积分。
+      repeatedTarget = feedback.programmedTotalKw;
+    }
+    if (periodicAllocation && sameCommand) {
       input.periodicReductionBaselineKw = it->second.periodicReductionBaselineKw;
     }
     input.hasLastMemberTargetKw = it->second.hasLastMemberTargetKw;
@@ -1161,7 +1210,7 @@ grpc::Status GroupManager::ExecuteCommand(
     input.lastDesiredTotalKw = it->second.lastDesiredTotalKw;
     input.controlProfile = it->second.controlProfile;
     input.integralMemoryKw = it->second.integralMemoryKw;
-    input.enableFeedbackCorrection = !periodicAllocation;
+    input.enableFeedbackCorrection = !periodicAllocation && !repeatedTarget;
     copyMemberDirectionInputsLocked(it->second, &input);
   }
 
@@ -1241,6 +1290,18 @@ grpc::Status GroupManager::ExecuteCommand(
   commandUpdate.mutable_value()->CopyFrom(request.value());
   commandUpdate.set_ts_ms(request.ts_ms());
   commandUpdate.set_quality(request.quality());
+
+  if (repeatedTarget) {
+    // 权限、闭锁、缺测和范围仍按当前状态校验。回显本次输入，保留本轮实际设定和。
+    publishCommandEchoPoint(connId, config.p_cmd(), commandUpdate);
+    publishDefaultLimitPoints(groupName, "相同总有功目标");
+    response->set_accepted_value_decimal(repeatedTarget->ToFixedString());
+    response->set_accepted_value(numeric::ToLegacyDouble(*repeatedTarget));
+    response->set_status(DataCenterProto::COMMAND_ACCEPTED);
+    response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSPECIFIED);
+    response->set_reason(clampedAtUpperLimit ? "AGC 保持本轮限幅后的设点" : "AGC 保持本轮已发布的设点");
+    return grpc::Status::OK;
+  }
 
   if (periodicAllocation) {
     // 周期分配模式执行与事件触发模式相同的范围和缺测校验，再仅缓存最新命令。
@@ -1329,9 +1390,7 @@ grpc::Status GroupManager::ExecuteCommand(
   (void)publishMemberSetpoints(groupName,
                                connId,
                                config,
-                               output.memberPublish,
-                               output.memberPublishKw,
-                               output.memberTargetKw,
+                               output,
                                quality,
                                controlRevision,
                                "同步总有功命令");
@@ -1445,6 +1504,7 @@ void GroupManager::rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets) 
   g->memberMaintenanceRuntime.clear();
   g->directionInputByTag.clear();
   g->memberControlInputsPrimed = false;
+  g->powerFeedback = {};
   g->memberAvailable.clear();
   g->baseTags.clear();
   g->subscribeTags.clear();
@@ -1678,6 +1738,7 @@ bool GroupManager::refreshMemberAvailabilityLocked(GroupRuntime *g) {
 
 void GroupManager::invalidateMemberParticipationLocked(GroupRuntime *g, const char *tuningError) {
   ++g->controlRevision;
+  g->powerFeedback = {};
   g->periodicReductionBaselineKw.reset();
   std::fill(g->integralMemoryKw.begin(), g->integralMemoryKw.end(), Decimal{});
   if (g->tuningStatus.state() != AGCProto::TUNING_STATE_RUNNING) return;
@@ -1692,18 +1753,48 @@ void GroupManager::invalidateMemberParticipationLocked(GroupRuntime *g, const ch
   LOG_WARNING("AGC 成员参与条件中止自动调试: group_name={}", g->config.group_name());
 }
 
+void GroupManager::expirePowerFeedbackLocked(GroupRuntime *group) {
+  auto &feedback = group->powerFeedback;
+  if (!feedback.published || feedback.closed || !feedback.Expired()) return;
+  if (feedback.Tracking(group->controlRevision)) {
+    LOG_INFO("AGC 有功反馈观察超时: group_name={}, 已发布={}, 已反馈={}, 缺失={}, 待撤回补偿={}",
+             group->config.group_name(), feedback.published, feedback.received,
+             feedback.published - feedback.received, feedback.outstanding);
+    group->lastControlTickAt = {};
+  } else if (feedback.revision == group->controlRevision) {
+    LOG_DEBUG("AGC 有功关联窗口结束，未收到配对反馈，沿用原控制路径: group_name={}, 已发布={}",
+              group->config.group_name(), feedback.published);
+  }
+  // 已补偿时仅保留撤回所需的原目标和量测源，不再接纳过期标识。新指令可立即取代。
+  if (feedback.HasConfirmedAdjustment() && feedback.revision == group->controlRevision) {
+    feedback.closed = true;
+    for (size_t i = 0; i < feedback.members.size(); ++i) {
+      // 未确认生效的量到期后不再假定仍在爬坡，也不能作为回撤依据。
+      if (!feedback.members[i].adjustmentConfirmed) {
+        feedback.members[i].originalKw = group->publishedMemberTargetKw[i];
+      }
+    }
+  } else {
+    feedback = {};
+  }
+}
+
 void GroupManager::checkMemberAvailabilityTimeouts(const std::string &groupName) {
   std::shared_ptr<std::mutex> outputMutex;
   {
     std::lock_guard lock(mu_);
     const auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end() || it->second.memberAvailable.empty()) return;
+    if (it == groupsByName_.end()) return;
+    const auto &feedback = it->second.powerFeedback;
+    if (it->second.memberAvailable.empty() &&
+        (feedback.published == 0 || feedback.closed || !feedback.Expired())) return;
     outputMutex = it->second.outputMutex;
   }
   std::lock_guard outputLock(*outputMutex);
   std::lock_guard lock(mu_);
   const auto it = groupsByName_.find(groupName);
   if (it != groupsByName_.end()) {
+    expirePowerFeedbackLocked(&it->second);
     refreshMemberAvailabilityLocked(&it->second);
   }
 }
@@ -1926,31 +2017,83 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
     return changed;
   }
 
+  const auto measurement = g->memberIndexesByMeasTag.find(tag);
+  const auto nowMs = measurementNowMs();
+  const auto now = std::chrono::steady_clock::now();
+  const auto sourceTs = update.ts_ms();
+  const bool good = hasRaw && !update.value().has_bool_value() &&
+                    update.quality() == DataCenterProto::QUALITY_GOOD &&
+                    (!update.has_quality_flags() || update.quality_flags() == 0);
+  const bool marked = measurement != g->memberIndexesByMeasTag.end() && update.has_agc_feedback() &&
+                      g->tuningStatus.state() != AGCProto::TUNING_STATE_RUNNING;
+  if (marked) expirePowerFeedbackLocked(g);
+  auto &round = g->powerFeedback;
+  const bool measurementBase = measurement != g->memberIndexesByMeasTag.end() &&
+                               (marked || round.Tracking(g->controlRevision));
   bool changed = false;
-  if (hasRaw && g->baseTags.contains(tag)) {
+  if (hasRaw && !measurementBase && g->baseTags.contains(tag)) {
     auto it = g->baseRawByTag.find(tag);
     changed = (it == g->baseRawByTag.end()) || !sameValue(it->second, raw);
     g->baseRawByTag[tag] = raw;
-    if (changed) {
-      ++g->controlRevision;
-    }
+    if (changed) ++g->controlRevision;
   }
-
-  const auto measurement = g->memberIndexesByMeasTag.find(tag);
   if (measurement == g->memberIndexesByMeasTag.end()) return changed;
 
-  const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  const auto now = std::chrono::steady_clock::now();
-  const auto sourceTs = update.ts_ms();
-  const bool good = hasRaw && update.quality() == DataCenterProto::QUALITY_GOOD &&
-                    (!update.has_quality_flags() || update.quality_flags() == 0);
   bool checkAvailability = false;
   for (const auto idx : measurement->second) {
-    changed |= handleMemberDirectionMeasurementLocked(g, idx, update);
     const auto &member = g->config.members(static_cast<int>(idx));
     const auto validityMs = member.measurement_validity_ms();
     auto &validity = g->memberMeasurementValidity[idx];
+    if (marked || round.Tracking(g->controlRevision)) {
+      if (sourceTs <= 0 || sourceTs > nowMs || sourceTs < validity.sourceTsMs ||
+          (good && sourceTs == validity.sourceTsMs)) continue;
+      if (measurementBase && good && g->baseTags.contains(tag)) g->baseRawByTag[tag] = raw;
+      changed |= marked || validity.good != good || validity.sourceConnId != update.src_conn_id() ||
+                 validity.sourceTag != update.src_tag();
+    }
+
+    if (round.revision == g->controlRevision && idx < round.members.size() &&
+        g->tuningStatus.state() != AGCProto::TUNING_STATE_RUNNING) {
+      auto &observation = round.members[idx];
+      const bool first = observation.observedAtMs == 0;
+      const auto measured = engineeringValue(member.p_meas(), raw);
+      const bool fresh = good && measured && FreshPowerSample(sourceTs, nowMs, validityMs) && !round.Expired();
+      if (marked && fresh && measurement->second.size() == 1 &&
+          observation.Accept(update, g->connId, *measured, nowMs)) {
+        if (first) {
+          ++round.received;
+          LOG_DEBUG("AGC 收到本轮首次有效实测: group_name={}, tag={}, 标识={}, 已反馈={}, 已发布={}, 实测_kw={}",
+                    g->config.group_name(), tag, observation.token, round.received, round.published, measured->ToFixedString());
+        }
+        if (round.adjustmentUsed) {
+          const auto &programmed = g->publishedMemberTargetKw[idx];
+          observation.adjustmentConfirmed |=
+              (programmed > observation.originalKw && *measured > observation.originalKw) ||
+              (programmed < observation.originalKw && *measured < observation.originalKw);
+        }
+        if (g->config.p_cmd().mode() == AGCProto::VALUE_MODE_DELTA) {
+          // 回填后仍使用首次解析的绝对目标，不能重新叠加原增量。
+          g->hasDirectResolvedDesiredTotalKw = true;
+          g->directResolvedCommandRevision = g->commandRevision;
+          g->directResolvedDesiredTotalKw = round.desiredTotalKw;
+        }
+        changed = true;
+      } else if (!marked && fresh && update.src_conn_id() != 0 && !update.src_tag().empty() &&
+                 (observation.sourceConnId == 0 || (observation.sourceConnId == update.src_conn_id() &&
+                                                   observation.sourceTag == update.src_tag())) &&
+                 observation.ObserveUnchanged(*measured, sourceTs, nowMs)) {
+        observation.sourceConnId = update.src_conn_id();
+        observation.sourceTag = update.src_tag();
+        changed |= round.Tracking(g->controlRevision);
+      } else if (marked || !good || !g->hasMemberMeasRaw[idx] || raw != g->memberMeasRaw[idx] ||
+                 observation.sourceConnId != update.src_conn_id() || observation.sourceTag != update.src_tag()) {
+        // 旧标识和普通样本可以更新汇总、确认资源恢复，但不能补齐缺失的关联反馈。
+        observation.interrupted = true;
+      }
+      if (round.outstanding && good) changed = true;
+    }
+    const bool tracking = round.Tracking(g->controlRevision);
+    changed |= handleMemberDirectionMeasurementLocked(g, idx, update);
     if (validityMs != 0) {
       if (sourceTs <= 0 || sourceTs > nowMs || sourceTs < validity.sourceTsMs ||
           (good && sourceTs == validity.sourceTsMs)) {
@@ -1967,13 +2110,22 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
     } else {
       if (member.has_maintenance_status()) {
         if (sourceTs < validity.sourceTsMs) continue;
-        validity.sourceTsMs = sourceTs;
         if (isMemberMaintenanceBlocked(*g, idx) && validity.good != good) changed = true;
       }
+      validity.sourceTsMs = sourceTs;
       validity.good = good;
     }
+    validity.sourceConnId = update.src_conn_id();
+    validity.sourceTag = update.src_tag();
+    validity.routeRevision = marked ? update.agc_feedback().route_revision() : 0;
+    if ((tracking || marked) && !good) continue;
     if (hasRaw) {
-      changed |= !g->hasMemberMeasRaw[idx] || !sameValue(g->memberMeasRaw[idx], raw);
+      const bool valueChanged = !g->hasMemberMeasRaw[idx] || !sameValue(g->memberMeasRaw[idx], raw);
+      if (tracking && valueChanged && (!member.controllable() || isMemberMaintenanceBlocked(*g, idx))) {
+        // 被动出力发生改变，沿用原目标重新计算可控份额。
+        ++g->controlRevision;
+      }
+      changed |= valueChanged;
       g->memberMeasRaw[idx] = raw;
       g->hasMemberMeasRaw[idx] = true;
     }
@@ -2146,13 +2298,15 @@ void GroupManager::publishCommandEchoPoint(
 bool GroupManager::publishMemberSetpoints(const std::string &groupName,
                                           uint32_t connId,
                                           const AGCProto::GroupConfig &config,
-                                          const std::vector<bool> &memberPublish,
-                                          const std::vector<Decimal> &memberPublishKw,
-                                          const std::vector<Decimal> &memberTargetKw,
+                                          const ControlOutput &output,
                                           DataCenterProto::Quality quality,
                                           uint64_t expectedRevision,
                                           std::string_view trigger,
-                                          bool *publishedAny) {
+                                          bool *publishedAny,
+                                          bool feedbackAdjustment) {
+  const auto &memberPublish = output.memberPublish;
+  const auto &memberTargetKw = output.memberTargetKw;
+  const auto &memberPublishKw = feedbackAdjustment ? memberTargetKw : output.memberPublishKw;
   if (publishedAny != nullptr) {
     *publishedAny = false;
   }
@@ -2161,6 +2315,8 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
   size_t skippedCount = 0;
   bool allSucceeded = true;
   bool cyclicCommandBlocked = false;
+  PowerFeedbackRound nextRound;
+  std::string roundId;
   const auto commandNow = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -2193,6 +2349,9 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     const auto now = std::chrono::steady_clock::now();
     bool shouldPublish = false;
     bool refreshPublish = false;
+    const bool delta = member.p_set().mode() == AGCProto::VALUE_MODE_DELTA;
+    Decimal publishKw = memberPublishKw[i];
+    PowerObservation observation;
     {
       std::lock_guard<std::mutex> lock(mu_);
       auto it = groupsByName_.find(groupName);
@@ -2218,11 +2377,43 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
         continue;
       }
 
-      const bool valueChanged = !runtime.hasLastPublishedMemberSetpoint[i] ||
-                                !sameValue(runtime.lastPublishedMemberSetpointKw[i], memberPublishKw[i]);
-      refreshPublish = runtime.hasLastPublishedMemberSetpoint[i] &&
+      // 相邻两笔不同绝对目标可能都是 +10。按目标判重，增量不能低频重放。
+      const bool hasPublished = runtime.hasLastPublishedMemberSetpoint[i] && runtime.hasPublishedMemberTargetKw[i];
+      const bool valueChanged = !hasPublished || (delta
+          ? !sameValue(runtime.publishedMemberTargetKw[i], memberTargetKw[i])
+          : !sameValue(runtime.lastPublishedMemberSetpointKw[i], publishKw));
+      refreshPublish = !delta && !feedbackAdjustment && hasPublished &&
                        now - runtime.lastMemberSetpointPublishedAt[i] >= kMemberSetpointRefreshInterval;
       shouldPublish = valueChanged || refreshPublish;
+      if (shouldPublish && delta && member.p_set().delta_base() == AGCProto::DELTA_BASE_LAST_TARGET) {
+        // 发布失败时计算缓存可能已前移，重试仍从上次发布成功的绝对目标计算。
+        const auto change = memberTargetKw[i].Subtract(hasPublished ? runtime.publishedMemberTargetKw[i] : Decimal{});
+        if (!change) {
+          LOG_ERROR("AGC 计算成员发布增量失败: group_name={}, member_name={}", groupName, member.member_name());
+          allSucceeded = false;
+          continue;
+        }
+        publishKw = *change;
+      }
+      if (shouldPublish && feedbackAdjustment && roundId.empty()) {
+        if (!runtime.powerFeedback.Tracking(expectedRevision) ||
+            runtime.powerFeedback.members.size() != memberCount) return false;
+        nextRound = runtime.powerFeedback;
+        nextRound.adjustmentUsed = true;
+        nextRound.closed = false;
+      }
+      if (shouldPublish && !feedbackAdjustment && runtime.tuningStatus.state() != AGCProto::TUNING_STATE_RUNNING) {
+        const auto &validity = runtime.memberMeasurementValidity[i];
+        if (validity.good && runtime.hasMemberMeasRaw[i] &&
+            FreshPowerSample(validity.sourceTsMs, measurementNowMs(), member.measurement_validity_ms())) {
+          if (auto value = engineeringValue(member.p_meas(), runtime.memberMeasRaw[i])) {
+            observation.beforeKw = *value;
+            observation.beforeAtMs = validity.sourceTsMs;
+            observation.sourceConnId = validity.sourceConnId;
+            observation.sourceTag = validity.sourceTag;
+          }
+        }
+      }
     }
 
     if (!shouldPublish) {
@@ -2231,14 +2422,36 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     }
 
     const auto &tag = member.p_set().signal().tag();
-    auto status = dataCenter_.PublishDecimal(connId, tag, memberPublishKw[i].ToFixedString(), quality, 0);
+    if (roundId.empty()) {
+      roundId = nextPowerRoundId(connId);
+      if (!feedbackAdjustment) {
+        nextRound.revision = expectedRevision;
+        nextRound.desiredTotalKw = output.desiredTotalKw;
+        nextRound.programmedTotalKw = output.actualTargetKw;
+        nextRound.members.resize(memberCount);
+      }
+    }
+    observation.token = std::format("{}-{}", roundId, i);
+    observation.originalKw = feedbackAdjustment ? nextRound.members[i].originalKw : memberTargetKw[i];
+    if (feedbackAdjustment) {
+      // 补偿前后的量测必须来自同一路由，不能将重绑后的设备当作原设备恢复。
+      observation.sourceConnId = nextRound.members[i].sourceConnId;
+      observation.sourceTag = nextRound.members[i].sourceTag;
+      observation.routeRevision = nextRound.members[i].routeRevision;
+    }
+    DataCenterProto::AgcPowerDispatch dispatch;
+    dispatch.set_token(observation.token);
+    dispatch.set_measurement_tag(member.p_meas().tag());
+    dispatch.set_absolute(!delta);
+    observation.sentAtMs = measurementNowMs();
+    auto status = dataCenter_.PublishDecimal(connId, tag, publishKw.ToFixedString(), quality, 0, &dispatch);
     if (!status.ok()) {
       allSucceeded = false;
       LOG_ERROR("AGC 发布成员设点失败: group_name={}, member_name={}, tag={}, value_kw={}, trigger={}, 原因={}",
                 groupName,
                 member.member_name(),
                 tag,
-                memberPublishKw[i].ToFixedString(),
+                publishKw.ToFixedString(),
                 trigger,
                 status.error_message());
       continue;
@@ -2250,8 +2463,21 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
       auto it = groupsByName_.find(groupName);
       if (it != groupsByName_.end() && it->second.state == AGCProto::GROUP_STATE_RUNNING &&
           it->second.controlRevision == expectedRevision && i < it->second.hasLastPublishedMemberSetpoint.size()) {
+        if (feedbackAdjustment) {
+          const auto change = memberTargetKw[i].Subtract(it->second.publishedMemberTargetKw[i]);
+          if (change) {
+            const auto adjusted = nextRound.programmedTotalKw.Add(*change);
+            if (adjusted) nextRound.programmedTotalKw = *adjusted;
+          }
+          it->second.hasLastMemberTargetKw[i] = true;
+          it->second.lastMemberTargetKw[i] = memberTargetKw[i];
+          if (nextRound.members[i].observedAtMs > 0) --nextRound.received;
+        } else {
+          ++nextRound.published;
+        }
+        nextRound.members[i] = std::move(observation);
         it->second.hasLastPublishedMemberSetpoint[i] = true;
-        it->second.lastPublishedMemberSetpointKw[i] = memberPublishKw[i];
+        it->second.lastPublishedMemberSetpointKw[i] = publishKw;
         it->second.lastMemberSetpointPublishedAt[i] = publishedAt;
         it->second.hasPublishedMemberTargetKw[i] = true;
         it->second.publishedMemberTargetKw[i] = memberTargetKw[i];
@@ -2269,15 +2495,51 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     if (publishedAny != nullptr) {
       *publishedAny = true;
     }
-    LOG_DEBUG("AGC 已发布成员设点: group_name={}, member_name={}, tag={}, value_kw={}, trigger={}, 低频刷新={}",
+    LOG_DEBUG("AGC 已发布成员设点: group_name={}, member_name={}, tag={}, value_kw={}, trigger={}, 低频刷新={}, 标识={}",
               groupName,
               member.member_name(),
               tag,
-              memberPublishKw[i].ToFixedString(),
+              publishKw.ToFixedString(),
               trigger,
-              refreshPublish);
+              refreshPublish,
+              dispatch.token());
   }
 
+  if (publishedCount != 0) {
+    std::lock_guard lock(mu_);
+    const auto it = groupsByName_.find(groupName);
+    if (it == groupsByName_.end() || it->second.controlRevision != expectedRevision) return false;
+    nextRound.startedAt = std::chrono::steady_clock::now();
+    nextRound.incomplete = !allSucceeded;
+    if (!feedbackAdjustment) {
+      const auto &previous = it->second.powerFeedback;
+      nextRound.previouslyLinked = it->second.tuningStatus.state() != AGCProto::TUNING_STATE_RUNNING &&
+                                   !previous.Expired() && (previous.received != 0 || previous.adjustmentUsed ||
+                                                          previous.previouslyLinked);
+      const auto nowMs = measurementNowMs();
+      for (size_t i = 0; i < memberCount; ++i) {
+        if (nextRound.members[i].token.empty() && it->second.hasPublishedMemberTargetKw[i]) {
+          nextRound.members[i].originalKw = it->second.publishedMemberTargetKw[i];
+          nextRound.members[i].sentAtMs = nowMs;
+          nextRound.members[i].sourceConnId = it->second.memberMeasurementValidity[i].sourceConnId;
+          nextRound.members[i].sourceTag = it->second.memberMeasurementValidity[i].sourceTag;
+        }
+      }
+    } else {
+      nextRound.outstanding = false;
+      for (size_t i = 0; i < memberCount; ++i) {
+        if (!nextRound.members[i].token.empty() &&
+            nextRound.members[i].originalKw != it->second.publishedMemberTargetKw[i]) {
+          nextRound.outstanding = true;
+          break;
+        }
+      }
+    }
+    LOG_INFO("AGC 有功设点发布结束: group_name={}, 轮次={}, 已发布={}, 发布完整={}, 触发来源={}, 耗时_ms={}",
+             groupName, roundId, publishedCount, allSucceeded, trigger,
+             std::chrono::duration_cast<std::chrono::milliseconds>(nextRound.startedAt - commandNow).count());
+    it->second.powerFeedback = std::move(nextRound);
+  }
   if (skippedCount > 0) {
     LOG_DEBUG("AGC 已跳过未变化成员设点: group_name={}, revision={}, 跳过数={}, 发布数={}, trigger={}",
               groupName,
@@ -2290,7 +2552,123 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
   return allSucceeded;
 }
 
-void GroupManager::controlTick(const std::string &groupName, bool *retryMemberControlSnapshot) {
+bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool telemetryOnly) {
+  // 调用方持有本组输出锁。处理混合回填时只更新量测，不让每台逆变器各推进一次 PI。
+  AGCProto::GroupConfig config;
+  ControlInput input;
+  uint32_t connId = 0;
+  PowerFeedbackRound round;
+  std::vector<Decimal> publishedKw;
+  bool canAdjust = false;
+  bool hasTarget = false;
+  int64_t validUntilMs = 0;
+  auto quality = DataCenterProto::QUALITY_GOOD;
+  {
+    std::lock_guard lock(mu_);
+    const auto it = groupsByName_.find(groupName);
+    if (it == groupsByName_.end() || it->second.state != AGCProto::GROUP_STATE_RUNNING) return true;
+    auto &group = it->second;
+    expirePowerFeedbackLocked(&group);
+    auto &feedback = group.powerFeedback;
+    const bool tracking = feedback.Tracking(group.controlRevision);
+    if ((!tracking && !telemetryOnly) || refreshMemberAvailabilityLocked(&group)) return telemetryOnly;
+    // 原有积分记忆保留，跟踪等待时间不计入下一次积分。
+    if (tracking) group.lastControlTickAt = {};
+    config = group.config;
+    connId = group.connId;
+    input.memberAvailable = group.memberAvailable;
+    input.includePassiveMembersWithAvailability = group.memberIndexesByCommunicationTag.empty();
+    copyMemberMeasurementsLocked(group, &input);
+    copyMemberMaintenanceInputsLocked(group, &input);
+    const bool current = feedback.revision == group.controlRevision && feedback.published != 0;
+    hasTarget = current || group.hasLastDesiredTotalKw;
+    round.desiredTotalKw = current ? feedback.desiredTotalKw : group.lastDesiredTotalKw;
+    // 滚动总量允许显示上次实测，失效、缺测、异源时必须同时传递不确定品质，
+    // 更不能把缺测按零出力解释或据此认为受限设备已恢复。
+    const auto nowMs = measurementNowMs();
+    constexpr auto windowMs = std::chrono::duration_cast<std::chrono::milliseconds>(kPowerObservationWindow).count();
+    validUntilMs = nowMs + windowMs;
+    for (size_t i = 0; i < group.memberMeasurementValidity.size(); ++i) {
+      const auto &member = config.members(static_cast<int>(i));
+      if (member.controllable() ? (!input.memberAvailable.empty() && !input.memberAvailable[i])
+                                : !input.includePassiveMembersWithAvailability) continue;
+      const auto &validity = group.memberMeasurementValidity[i];
+      const auto *sample = current && i < feedback.members.size() ? &feedback.members[i] : nullptr;
+      if (!validity.good || !group.hasMemberMeasRaw[i] ||
+          !FreshPowerSample(validity.sourceTsMs, nowMs, member.measurement_validity_ms()) ||
+          (sample && sample->sourceConnId != 0 &&
+           (sample->sourceConnId != validity.sourceConnId || sample->sourceTag != validity.sourceTag ||
+            (sample->routeRevision && validity.routeRevision && sample->routeRevision != validity.routeRevision)))) {
+        quality = DataCenterProto::QUALITY_UNCERTAIN;
+        break;
+      }
+      const auto validityMs = member.measurement_validity_ms();
+      const auto ageLimitMs = validityMs == 0 ? windowMs : std::min<int64_t>(validityMs, windowMs);
+      validUntilMs = std::min(validUntilMs, validity.sourceTsMs + ageLimitMs);
+    }
+    canAdjust = tracking && !telemetryOnly && quality == DataCenterProto::QUALITY_GOOD && feedback.CanAdjust();
+    if (canAdjust) {
+      round = feedback;
+      publishedKw = group.publishedMemberTargetKw;
+      input.controlProfile = group.controlProfile;
+      input.controlPeriodSeconds = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - feedback.startedAt).count();
+      copyMemberDirectionInputsLocked(group, &input);
+    }
+  }
+
+  const auto total = MeasureGroupPowerKw(config, input);
+  if (!total) return true;
+  const auto error = round.desiredTotalKw.Subtract(*total);
+  if (!error) {
+    LOG_ERROR("AGC 计算写后有功偏差失败: group_name={}, 原因={}", groupName,
+              mskdsp::numeric::DecimalErrorMessage(error.error()));
+    return true;
+  }
+  const auto publish = [&](const std::string &tag, const Decimal &value) {
+    if (tag.empty()) return;
+    const auto status = dataCenter_.PublishDecimal(connId, tag, value.ToFixedString(), quality, 0);
+    if (!status.ok()) {
+      LOG_ERROR("AGC 发布有功反馈汇总失败: group_name={}, tag={}, 原因={}", groupName, tag, status.error_message());
+    }
+  };
+  publish(config.outputs().p_total_meas().tag(), *total);
+  if (hasTarget) publish(config.outputs().p_total_error().tag(), *error);
+  // 汇总发布也可能耗时，控制前再次核对整组最早失效时刻。
+  if (!canAdjust || measurementNowMs() >= validUntilMs) return true;
+
+  auto plan = PlanPowerAdjustment(config, input, round, publishedKw, *total, measurementNowMs(), weightedStrategy_);
+  if (!plan) {
+    LOG_DEBUG("AGC 保持已发布设点: group_name={}, 目标_kw={}, 实测_kw={}, 偏差_kw={}, 已调整={}",
+              groupName, round.desiredTotalKw.ToFixedString(), total->ToFixedString(), error->ToFixedString(),
+              round.adjustmentUsed);
+    return true;
+  }
+  ControlOutput adjustment;
+  adjustment.memberPublish = std::move(plan->publish);
+  adjustment.memberTargetKw = std::move(plan->targetsKw);
+  bool publishedAny = false;
+  const auto reason = round.adjustmentUsed ? "撤回有功临时补偿" : "按实测余量补偿有功偏差";
+  const bool complete = publishMemberSetpoints(groupName, connId, config, adjustment, DataCenterProto::QUALITY_GOOD,
+                                               round.revision, reason, &publishedAny, true);
+  Decimal actualTarget;
+  {
+    std::lock_guard lock(mu_);
+    const auto it = groupsByName_.find(groupName);
+    if (it == groupsByName_.end() || it->second.controlRevision != round.revision) return true;
+    auto &feedback = it->second.powerFeedback;
+    if (!complete) feedback.incomplete = true;
+    if (!publishedAny) return true;
+    actualTarget = feedback.programmedTotalKw;
+  }
+  publish(config.outputs().p_total_target().tag(), actualTarget);
+  LOG_INFO("AGC 已发布反馈调节设点: group_name={}, 原因={}, 总目标_kw={}, 本轮设定和_kw={}, 实测_kw={}, 偏差_kw={}",
+           groupName, reason, round.desiredTotalKw.ToFixedString(), actualTarget.ToFixedString(),
+           total->ToFixedString(), error->ToFixedString());
+  return true;
+}
+
+void GroupManager::controlTick(const std::string &groupName, bool *retryMemberControlSnapshot, bool telemetryOnly) {
   std::shared_ptr<std::mutex> outputMutex;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -2304,6 +2682,7 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryMemberCo
     return;
   }
   std::unique_lock<std::mutex> outputLock(*outputMutex);
+  if (handlePowerFeedbackTick(groupName, telemetryOnly)) return;
   if (!primeMemberControlInputs(groupName)) {
     if (retryMemberControlSnapshot != nullptr) *retryMemberControlSnapshot = true;
     return;
@@ -2350,7 +2729,8 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryMemberCo
     input.integralMemoryKw = it->second.integralMemoryKw;
     input.enableFeedbackCorrection = !isPeriodicAllocationMode(config);
     stableDeltaTarget = config.p_cmd().mode() == AGCProto::VALUE_MODE_DELTA &&
-                        (!input.memberAvailable.empty() || !input.memberMaintenanceBlocked.empty() ||
+                        (it->second.hasDirectResolvedDesiredTotalKw ||
+                         !input.memberAvailable.empty() || !input.memberMaintenanceBlocked.empty() ||
                          !input.memberDirectionConstraints.empty() ||
                          (isPeriodicAllocationMode(config) && config.p_cmd().delta_base() == AGCProto::DELTA_BASE_LAST_TARGET));
     if (stableDeltaTarget && it->second.hasDirectResolvedDesiredTotalKw &&
@@ -2514,9 +2894,7 @@ void GroupManager::controlTick(const std::string &groupName, bool *retryMemberCo
   (void)publishMemberSetpoints(groupName,
                                connId,
                                config,
-                               output.memberPublish,
-                               output.memberPublishKw,
-                               output.memberTargetKw,
+                               output,
                                quality,
                                controlRevision,
                                isPeriodicAllocationMode(config) ? "周期分配" : "事件触发",

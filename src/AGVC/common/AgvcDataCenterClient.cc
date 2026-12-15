@@ -138,7 +138,8 @@ grpc::Status DataCenterClient::UpsertConnTags(uint32_t connId, const std::vector
 }
 
 grpc::Status DataCenterClient::PublishValue(
-    uint32_t connId, const std::string& tag, const DataCenterProto::PointValue& value, DataCenterProto::Quality quality, int64_t tsMs) {
+    uint32_t connId, const std::string& tag, const DataCenterProto::PointValue& value,
+    DataCenterProto::Quality quality, int64_t tsMs, const DataCenterProto::AgcPowerDispatch* dispatch) {
   if (connId == 0) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "conn_id 不能为空");
   }
@@ -153,6 +154,7 @@ grpc::Status DataCenterClient::PublishValue(
   DataCenterProto::PublishRequest req;
   req.set_conn_id(connId);
   req.set_tag(tag);
+  if (dispatch != nullptr) *req.mutable_agc_dispatch() = *dispatch;
   req.mutable_value()->CopyFrom(value);
   if (tsMs > 0) {
     req.set_ts_ms(tsMs);
@@ -173,7 +175,7 @@ grpc::Status DataCenterClient::PublishDouble(
 
 grpc::Status DataCenterClient::PublishDecimal(
     uint32_t connId, const std::string& tag, std::string value,
-    DataCenterProto::Quality quality, int64_t tsMs) {
+    DataCenterProto::Quality quality, int64_t tsMs, const DataCenterProto::AgcPowerDispatch* dispatch) {
   auto decimal = mskdsp::numeric::Decimal20::Parse(value);
   if (!decimal.has_value()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
@@ -182,7 +184,7 @@ grpc::Status DataCenterClient::PublishDecimal(
   }
   DataCenterProto::PointValue pointValue;
   pointValue.set_decimal_value(decimal->ToFixedString());
-  return PublishValue(connId, tag, pointValue, quality, tsMs);
+  return PublishValue(connId, tag, pointValue, quality, tsMs, dispatch);
 }
 
 grpc::Status DataCenterClient::GetLatest(

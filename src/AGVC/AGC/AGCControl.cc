@@ -5,6 +5,7 @@
 #include <expected>
 #include <string_view>
 
+#include "AGCPowerFeedback.hpp"
 #include "Logger.h"
 #include "mskdsp/AgvcControlMode.hpp"
 
@@ -252,15 +253,113 @@ std::optional<Decimal> ComputeTotalMeasKw(
       config.outputs().p_total_meas().tag().empty()) {
     return std::nullopt;
   }
-  auto total = computeTotalMeasKw(config, input);
+  auto total = MeasureGroupPowerKw(config, input);
+  if (total && totalMeasKwOut != nullptr) *totalMeasKwOut = *total;
+  return total;
+}
+
+std::optional<Decimal> MeasureGroupPowerKw(
+    const AGCProto::GroupConfig &config, const ControlInput &input) {
+  const auto total = computeTotalMeasKw(config, input);
   if (!total.has_value()) {
     logCalculationError(config, "汇总成员量测", total.error());
     return std::nullopt;
   }
-  if (totalMeasKwOut != nullptr) {
-    *totalMeasKwOut = *total;
-  }
   return *total;
+}
+
+std::optional<PowerAdjustment> PlanPowerAdjustment(
+    const AGCProto::GroupConfig &config, const ControlInput &input,
+    const PowerFeedbackRound &round, const std::vector<Decimal> &publishedKw,
+    const Decimal &totalMeasuredKw, int64_t nowMs, const AGVC::WeightedStrategy &strategy) {
+  const auto count = static_cast<size_t>(config.members_size());
+  if (round.members.size() != count || publishedKw.size() != count ||
+      (!round.adjustmentUsed && round.incomplete)) return std::nullopt;
+  auto gap = round.desiredTotalKw.Subtract(totalMeasuredKw);
+  if (!gap) return std::nullopt;
+  for (size_t index = 0; index < count; ++index) {
+    if (!memberParticipates(config, input, index)) continue;
+    const auto &sample = round.members[index];
+    if (!hasValidMemberMeasurement(input, index)) return std::nullopt;
+    const auto &member = config.members(static_cast<int>(index));
+    const auto measured = toPhysicalAbs(member.p_meas(), input.memberMeasRaw[index]);
+    if (!measured) return std::nullopt;
+    if (!round.adjustmentUsed) {
+      // 量测仍在跟随、缺少本轮样本或其后收到不同的普通量测时，继续观察。
+      if (!sample.stationary || sample.interrupted || *measured != sample.observedKw ||
+          !FreshPowerSample(sample.observedAtMs, nowMs, member.measurement_validity_ms())) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    // 估计临时补偿尚未体现在实测中的部分。原来落后的设备恢复时，
+    // 即使补偿设备尚在爬坡也可以提前撤回，不等总实测超过目标。
+    if (round.closed || publishedKw[index] == sample.originalKw) continue;
+    const auto applied = publishedKw[index].Subtract(sample.originalKw);
+    const auto measuredChange = measured->Subtract(sample.originalKw);
+    if (!applied || !measuredChange) return std::nullopt;
+    const auto visible = std::clamp(*measuredChange, std::min(*applied, numeric::Zero()),
+                                   std::max(*applied, numeric::Zero()));
+    const auto pending = applied->Subtract(visible);
+    if (!pending) return std::nullopt;
+    gap = gap->Subtract(*pending);
+    if (!gap) return std::nullopt;
+  }
+  if (gap->IsZero()) return std::nullopt;
+  const bool up = *gap > numeric::Zero();
+  const auto magnitude = numeric::Absolute(*gap);
+  const auto seconds = Decimal::FromDouble(input.controlPeriodSeconds);
+  if (!magnitude || !seconds || *seconds < numeric::Zero()) return std::nullopt;
+
+  std::vector<AGVC::DecimalAllocationMember> bounds(count);
+  for (size_t index = 0; index < count; ++index) {
+    const auto &member = config.members(static_cast<int>(index));
+    const auto &sample = round.members[index];
+    const auto &current = publishedKw[index];
+    if (sample.token.empty() || !memberParticipates(config, input, index) || !member.has_p_set() ||
+        member.p_set().mode() == AGCProto::VALUE_MODE_DELTA) continue;
+    if (round.closed && !sample.adjustmentConfirmed) continue;
+    if (!round.adjustmentUsed &&
+        (sample.observedKw != current ||
+         !FreshPowerSample(sample.beforeAtMs, nowMs, member.measurement_validity_ms()))) continue;
+    if (index < input.memberDirectionConstraints.size()) {
+      const auto &constraint = input.memberDirectionConstraints[index];
+      if (up ? constraint.increaseBlocked : constraint.decreaseBlocked) continue;
+    }
+    // 按最近实际可达功率限制补偿；撤回只能到最初设定，不能反向追加。
+    const auto limit = clampToMemberLimits(member, round.adjustmentUsed ? sample.originalKw : sample.beforeKw);
+    if (!limit) return std::nullopt;
+    auto room = up ? limit->Subtract(current) : current.Subtract(*limit);
+    if (!room || *room <= numeric::Zero()) continue;
+    if (const auto *profile = findControlProfile(input.controlProfile, member.member_name())) {
+      const auto step = numeric::MaximumStep(*profile);
+      const auto ramp = numeric::MaximumRamp(*profile);
+      if (!step || !ramp) return std::nullopt;
+      if (*step > numeric::Zero()) *room = std::min(*room, *step);
+      if (*ramp > numeric::Zero()) {
+        const auto delta = ramp->Multiply(*seconds);
+        if (!delta) return std::nullopt;
+        *room = std::min(*room, *delta);
+      }
+    }
+    const auto weight = numeric::Weight(member);
+    const auto capacity = numeric::Capacity(member);
+    if (!weight || !capacity) return std::nullopt;
+    bounds[index] = {.weight = *weight > numeric::Zero() ? *weight : *capacity,
+                     .min = Decimal{}, .max = *room};
+  }
+  const auto allocation = strategy.AllocateDecimal(*magnitude, bounds);
+  if (!allocation || allocation->unallocated == *magnitude) return std::nullopt;
+  PowerAdjustment plan{.publish = std::vector<bool>(count, false), .targetsKw = publishedKw};
+  for (size_t index = 0; index < count; ++index) {
+    const auto &amount = allocation->values[index];
+    if (amount.IsZero()) continue;
+    const auto target = up ? publishedKw[index].Add(amount) : publishedKw[index].Subtract(amount);
+    if (!target) return std::nullopt;
+    plan.targetsKw[index] = *target;
+    plan.publish[index] = true;
+  }
+  return plan;
 }
 
 DefaultPointOutput ComputeDefaultPointOutput(

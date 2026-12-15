@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -426,6 +427,38 @@ bool WaitForSubscriptionCount(const FakeDataCenterState &state, uint32_t connId,
   }
   return false;
 }
+
+int64_t MeasurementTimeMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// 复用真实订阅队列，逐次送入带不同采样时间的关联回读，避免同毫秒样本被当作重复帧。
+void DeliverPowerSample(FakeDataCenterState &state, const DataCenterProto::PointUpdate &published,
+                        double value, int64_t *previousTime,
+                        const std::function<void(DataCenterProto::PointUpdate &)> &edit = {}) {
+  using namespace std::chrono;
+  ASSERT_TRUE(published.has_agc_dispatch());
+  if (MeasurementTimeMs() <= *previousTime) {
+    std::this_thread::sleep_until(system_clock::time_point(milliseconds(*previousTime + 1)));
+  }
+  *previousTime = MeasurementTimeMs();
+  DataCenterProto::PointUpdate update;
+  update.set_dst_conn_id(published.src_conn_id());
+  update.set_dst_tag(published.agc_dispatch().measurement_tag());
+  update.set_src_conn_id(published.src_conn_id());
+  update.set_src_tag(update.dst_tag());
+  update.set_ts_ms(*previousTime);
+  update.set_quality(DataCenterProto::QUALITY_GOOD);
+  update.mutable_value()->set_double_value(value);
+  auto *feedback = update.mutable_agc_feedback();
+  feedback->set_group_conn_id(update.dst_conn_id());
+  feedback->set_measurement_tag(update.dst_tag());
+  feedback->set_token(published.agc_dispatch().token());
+  feedback->set_route_revision(9);
+  if (edit) edit(update);
+  state.DeliverUpdate(update);
+}
 }  // namespace
 
 // 验证：十进制配置和 PointValue 经 GroupManager 控制链后仍发布固定 20 位 decimal_value。
@@ -754,6 +787,213 @@ TEST(AgcGroupManagerTest, CyclicBurstPublishesOnlyLatestTargetAfterCommandInterv
   EXPECT_DOUBLE_EQ(secondSetpoint, 40);
   ASSERT_EQ(publishTimes.size(), 2u);
   EXPECT_GE(publishTimes[1] - publishTimes[0], kCommandInterval);
+}
+
+// 验证：成员设点独立关联，混合量测只更新总量，持续停滞后才补偿，普通新量测确认恢复后撤回。
+TEST(AgcGroupManagerTest, TaggedPowerRepliesRollMeasurementsAndRecoverWithoutBlindRetries) {
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-follow-power";
+  auto request = MakeGroupReq(kGroup);
+  request.mutable_config()->mutable_outputs()->mutable_p_total_error()->set_tag("P_ERROR");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+  auto stamp = MeasurementTimeMs() - 100;
+  PublishDoublePoint(&state, connId, "INV1_P_MEAS", 40, stamp);
+  PublishDoublePoint(&state, connId, "INV2_P_MEAS", 35, stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 75));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto first = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  const auto second = state.GetPublishedUpdates(connId, "INV2_P_SET");
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(second.size(), 1u);
+  ASSERT_TRUE(first[0].has_agc_dispatch());
+  ASSERT_TRUE(second[0].has_agc_dispatch());
+  EXPECT_EQ(first[0].agc_dispatch().measurement_tag(), "INV1_P_MEAS");
+  EXPECT_EQ(second[0].agc_dispatch().measurement_tag(), "INV2_P_MEAS");
+  EXPECT_TRUE(first[0].agc_dispatch().absolute());
+  EXPECT_FALSE(first[0].agc_dispatch().token().empty());
+  EXPECT_NE(first[0].agc_dispatch().token(), second[0].agc_dispatch().token());
+  EXPECT_EQ(first[0].agc_dispatch().measurement_conn_id(), 0u);
+  EXPECT_FALSE(state.GetPublishedUpdates(connId, "P_TOTAL").back().has_agc_dispatch());
+  DeliverPowerSample(state, first[0], 25, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 60));
+  DeliverPowerSample(state, second[0], 35, &stamp);
+  DeliverPowerSample(state, first[0], 25, &stamp);
+  DeliverPowerSample(state, second[0], 40, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_ERROR", 10));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+  DeliverPowerSample(state, second[0], 40, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 35));
+  const auto corrected = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  ASSERT_EQ(corrected.size(), 2u);
+  EXPECT_NE(first[0].agc_dispatch().token(), corrected.back().agc_dispatch().token());
+  DeliverPowerSample(state, corrected.back(), 35, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_ERROR", 0));
+  // 未启用量测超时时，失效品质仍要上送，不能把上次有效值伪装成新的好值。
+  DeliverPowerSample(state, second[0], 50, &stamp, [](auto &sample) {
+    sample.clear_agc_feedback();
+    sample.set_quality_flags(DataCenterProto::QUALITY_FLAG_NOT_TOPICAL);
+  });
+  ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 75, DataCenterProto::QUALITY_UNCERTAIN));
+  DeliverPowerSample(state, second[0], 40, &stamp);
+  ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 75, DataCenterProto::QUALITY_GOOD));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 2u);
+  // 旧轮次标识不再有效，但更新的实际读数仍应计入汇总。
+  DeliverPowerSample(state, first[0], 34, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_ERROR", 1));
+  DeliverPowerSample(state, second[0], 50, &stamp, [](auto &sample) {
+    sample.set_src_conn_id(sample.src_conn_id() + 1);
+  });
+  ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 84, DataCenterProto::QUALITY_UNCERTAIN));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 2u);
+  DeliverPowerSample(state, second[0], 50, &stamp, [](auto &sample) { sample.clear_agc_feedback(); });
+  ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 84, DataCenterProto::QUALITY_GOOD));
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 25));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 3u);
+  EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：同一绝对目标在首笔反馈前后均只回显，不重复积分或重启一轮，权限变化与新目标仍生效。
+TEST(AgcGroupManagerTest, RepeatedAbsoluteTargetKeepsOriginalFeedbackAndIntegralState) {
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  GroupManager manager("AGC", dir.path() / "config.db");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-repeated-target";
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(MakeGroupReq(kGroup), &info).ok());
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  AGCProto::GroupControlProfile profile;
+  profile.set_group_name(kGroup);
+  auto *member = profile.add_members();
+  member->set_member_name("inv-1");
+  member->set_up_i_gain(0.1);
+  member->set_integral_limit_kw(100);
+  profile.add_members()->set_member_name("inv-2");
+  AGCProto::GroupControlProfile confirmed;
+  ASSERT_TRUE(manager.ConfirmControlProfile(profile, &confirmed).ok());
+  ASSERT_TRUE(manager.StartGroup(kGroup).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+  auto stamp = MeasurementTimeMs() - 100;
+  PublishDoublePoint(&state, connId, "INV1_P_MEAS", 10, stamp);
+  PublishDoublePoint(&state, connId, "INV2_P_MEAS", 20, stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 30));
+  auto command = [&] { return ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75); };
+  const auto initial = command();
+  ASSERT_EQ(initial.status(), DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 26.5));
+  const auto first = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  ASSERT_EQ(first.size(), 1u);
+  const auto echoes = state.GetPublishCount(connId, "调节返回值");
+  for (int i = 0; i < 2; ++i) {
+    const auto repeat = command();
+    ASSERT_EQ(repeat.status(), DataCenterProto::COMMAND_ACCEPTED);
+    EXPECT_EQ(repeat.accepted_value_decimal(), initial.accepted_value_decimal());
+    PublishDoublePoint(&state, connId, "P_CMD", 75);
+    ASSERT_TRUE(WaitForPublishCount(state, connId, "调节返回值", echoes + 2 * (i + 1)));
+    DeliverPowerSample(state, first[0], 20 + i, &stamp);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 40 + i));
+    EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+    EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+  }
+  ASSERT_EQ(ExecuteBoolCommand(&manager, kGroup, connId, "AGC远方操作", false).status(),
+            DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(command().status(), DataCenterProto::COMMAND_REJECTED);
+  ASSERT_EQ(ExecuteBoolCommand(&manager, kGroup, connId, "AGC远方操作", true).status(),
+            DataCenterProto::COMMAND_ACCEPTED);
+  PublishDoublePoint(&state, connId, "P_CMD", 90);
+  ASSERT_TRUE(WaitForPublishCount(state, connId, "INV1_P_SET", 2));
+  EXPECT_NE(state.GetPublishedUpdates(connId, "INV1_P_SET").back().agc_dispatch().token(),
+            first.front().agc_dispatch().token());
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：新总目标先行，迟到的旧标识只更新总实测，不触发增量成员重发。
+TEST(AgcGroupManagerTest, NewCommandSupersedesObservationButStillMeasuresOldGeneration) {
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-new-generation";
+  auto request = MakeGroupReq(kGroup);
+  auto *secondMember = request.mutable_config()->mutable_members(1)->mutable_p_set();
+  secondMember->set_mode(AGCProto::VALUE_MODE_DELTA);
+  secondMember->set_delta_base(AGCProto::DELTA_BASE_LAST_TARGET);
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  auto first = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  auto second = state.GetPublishedUpdates(connId, "INV2_P_SET");
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(second.size(), 1u);
+  ASSERT_TRUE(second[0].has_agc_dispatch());
+  EXPECT_FALSE(second[0].agc_dispatch().absolute());
+  int64_t stamp = 0;
+  DeliverPowerSample(state, first[0], 25, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 25));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 90).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto next = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  ASSERT_EQ(next.size(), 2u);
+  ASSERT_NE(first[0].agc_dispatch().token(), next[1].agc_dispatch().token());
+  DeliverPowerSample(state, second[0], 50, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 75));
+  DeliverPowerSample(state, next[1], 30, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 80));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 2u);
+  // 第二台的绝对目标从 50 到 60 再到 70，两次相邻增量相同也必须分别交付。
+  // 本次发布失败后重试仍应从成功发布的 60 算 +10，不得把未发布的 70 当作基准。
+  state.FailPublishForTag("INV2_P_SET");
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 105).status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(state.GetFailedPublishCount(connId, "INV2_P_SET"), 1u);
+  state.AllowPublishForTag("INV2_P_SET");
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 105).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto history = state.GetPublishedUpdates(connId, "INV2_P_SET");
+  ASSERT_EQ(history.size(), 3u);
+  EXPECT_EQ(history[1].value().decimal_value(), "10.00000000000000000000");
+  EXPECT_EQ(history[2].value().decimal_value(), "10.00000000000000000000");
+  EXPECT_FALSE(history[2].agc_dispatch().absolute());
+  EXPECT_NE(history[1].agc_dispatch().token(), history[2].agc_dispatch().token());
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：写后实测不等下一次周期计算即可上送，反馈事件不绕过最短命令间隔。
+TEST(AgcGroupManagerTest, CyclicFeedbackPublishesTotalWithoutAdvancingAllocationClock) {
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-cyclic-feedback";
+  auto request = MakeGroupReq(kGroup);
+  request.mutable_config()->set_control_mode(AGVC::kPeriodicAllocation<AGCProto::ControlMode>);
+  request.mutable_config()->set_calculation_execution_period_seconds(15);
+  request.mutable_config()->set_command_control_period_seconds(15);
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_TRUE(WaitForPublishCount(state, connId, "INV2_P_SET", 1u));
+  const auto first = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  const auto second = state.GetPublishedUpdates(connId, "INV2_P_SET");
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(second.size(), 1u);
+  int64_t stamp = 0;
+  DeliverPowerSample(state, first.front(), 25, &stamp);
+  DeliverPowerSample(state, second.front(), 40, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 65));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  DeliverPowerSample(state, second.front(), 45, &stamp, [](auto &sample) { sample.clear_agc_feedback(); });
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 70));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+  EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
 }
 
 // 验证：DELTA 成员发布零增量时，遥信仍依据绝对目标到上限，不会误判减闭锁。
