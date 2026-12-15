@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -7,11 +9,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 
 #include <grpcpp/client_context.h>
@@ -28,6 +32,7 @@
 #include "ModbusRTUPanel.h"
 #include "ModbusRTUPointTable.h"
 #include "ModbusRTUPointTableStore.h"
+#include "ModbusRTUPowerRead.hpp"
 #include "ModbusRTUSerialBus.h"
 #include "mskdsp/CommunicationState.hpp"
 
@@ -115,10 +120,18 @@ private:
   struct PendingWriteCommand {
     PointTable::Point point;
     DataCenterProto::PointUpdate update;
+    std::optional<PowerRead> powerRead;
+    // 仅同一来源的新绝对设点可以撤销尚未提交的事务。
+    std::stop_source superseded{std::nostopstate};
+    std::chrono::steady_clock::time_point received = std::chrono::steady_clock::now();
   };
 
   class LatestCommandQueue {
   public:
+    using TokenHistory = std::unordered_map<std::string, std::string>;
+    explicit LatestCommandQueue(std::shared_ptr<TokenHistory> history = std::make_shared<TokenHistory>())
+        : latestTokenByTag_(std::move(history)) {}
+
     bool Push(PendingWriteCommand command);
     bool WaitPop(std::stop_token stopToken, PendingWriteCommand* out);
     void Close(bool discardPending);
@@ -127,8 +140,16 @@ private:
   private:
     mutable std::mutex mu_;
     std::condition_variable_any cv_;
-    std::deque<std::string> tagOrder_;
-    std::unordered_map<std::string, PendingWriteCommand> pendingByTag_;
+    struct ActiveAbsolute {
+      uint32_t source;
+      std::string sourceTag;
+      std::string destinationTag;
+      std::stop_source superseded;
+      bool canReplace = true;
+    };
+    std::deque<PendingWriteCommand> pending_;
+    std::optional<ActiveAbsolute> active_;
+    std::shared_ptr<TokenHistory> latestTokenByTag_;
     bool closed_{false};
     uint64_t replacedCount_{0};
   };
@@ -169,8 +190,29 @@ private:
     bool qualityChanged = true;
     std::optional<uint32_t> publishedFlags;
     std::optional<mskdsp::numeric::Decimal20> publishedNumeric;
+    uint64_t transactionOrder = 0;
   };
-  using PollSamples = std::unordered_map<std::string, PollSample>;
+  struct FeedbackWindow {
+    DataCenterProto::AgcPowerFeedback feedback;
+    std::string writeTag;
+    uint64_t writeOrder;
+    std::chrono::steady_clock::time_point expires;
+    std::stop_token superseded;
+    unsigned remainingPolls = 3;
+  };
+  struct PollSamples {
+    // 只在处理和发布已完成的采样时持有，等待总线期间必须释放。
+    std::mutex mu;
+    std::unordered_map<std::string, PollSample> values;
+    std::unordered_map<std::string, FeedbackWindow> feedbackByTag;
+    // 线程开始之前填充，连接运行期间只更新各写点的原子序号。
+    std::unordered_map<std::string, std::atomic<uint64_t>> writeOrders;
+
+    std::atomic<uint64_t>* writeOrder(const std::string& tag) {
+      auto it = writeOrders.find(tag);
+      return it == writeOrders.end() ? nullptr : &it->second;
+    }
+  };
 
   struct LinkRuntime {
     ModbusRTUProto::LinkConfig config;
@@ -198,10 +240,12 @@ private:
     bool pointTableConfigured = false;
     std::shared_ptr<Bus> bus;
     std::shared_ptr<CommandGate> commandGate = std::make_shared<CommandGate>();
-    // 轮询线程写入，停止并等待线程退出后由手动停止路径更新。
+    // 轮询和写后回读共用最新值，停止路径在两个线程都退出后更新品质。
     std::shared_ptr<PollSamples> pollSamples = std::make_shared<PollSamples>();
     std::jthread pollThread;
     std::shared_ptr<grpc::ClientContext> dcCommandContext;
+    // 同名连接仅在旧订阅完全退出后才能重新启用，历史标识随连接保留以过滤旧快照。
+    std::shared_ptr<LatestCommandQueue::TokenHistory> agcTokenHistory = std::make_shared<LatestCommandQueue::TokenHistory>();
     std::shared_ptr<LatestCommandQueue> dcCommandQueue;
     std::jthread dcCommandReadThread;
     std::jthread dcCommandWriteThread;
@@ -235,12 +279,21 @@ private:
                                    const ModbusRTUProto::LinkConfig& config,
                                    const PointTable::Point& point,
                                    std::shared_ptr<Bus> bus,
-                                   const DataCenterProto::PointUpdate& update);
+                                   const DataCenterProto::PointUpdate& update,
+                                   PollSamples& samples, std::stop_token superseded = {}, uint64_t* order = nullptr);
 
   grpc::Status stopLink(const std::string& connName, bool markSamplesNotTopical,
                         std::unique_lock<std::mutex>& mutationLock);
   static DataCenterProto::PublishRequest makeSampleUpdate(uint32_t connId, const std::string& tag,
                                                          const PollSample& sample);
+  void publishSampleLocked(const std::string& connName, uint32_t connId, const std::string& tag,
+                           PollSample& sample, const DataCenterProto::AgcPowerFeedback* feedback);
+  void acceptSample(const std::string& connName, uint32_t connId, PollSamples& samples,
+                    const std::string& tag, PollSample::Value value, const mskdsp::numeric::Decimal20& deadband,
+                    int64_t tsMs, uint64_t order, std::stop_token stopToken, bool priorityRead);
+  void readPowerFeedback(const std::string& connName, const ModbusRTUProto::LinkConfig& config,
+                         const PendingWriteCommand& command, Bus& bus,
+                         PollSamples& samples, uint64_t writeOrder, std::stop_token stopToken);
   void publishStoppedSamples(const std::string& connName, uint32_t connId, PollSamples& samples);
 
   void pollLoop(std::string connName,

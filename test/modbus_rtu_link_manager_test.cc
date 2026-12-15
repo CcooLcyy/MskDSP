@@ -39,6 +39,68 @@ class ModbusRTULinkManagerTestPeer {
 public:
   using LastErrorSource = LinkManager::LastErrorSource;
 
+  static bool StopAfterDelta(const DataCenterProto::PointUpdate& absolute, const DataCenterProto::PointUpdate& delta) {
+    LinkManager::LatestCommandQueue queue;
+    LinkManager::PendingWriteCommand current;
+    current.update = absolute;
+    queue.Push(std::move(current));
+    if (!queue.WaitPop({}, &current)) return false;
+    LinkManager::PendingWriteCommand next;
+    next.update = delta;
+    queue.Push(std::move(next));
+    if (current.superseded.stop_requested()) return false;
+    queue.Close(true);
+    return current.superseded.stop_requested();
+  }
+
+  static std::vector<double> QueuedSetpoints(const std::vector<DataCenterProto::PointUpdate>& updates) {
+    LinkManager::LatestCommandQueue queue;
+    for (const auto& update : updates) {
+      LinkManager::PendingWriteCommand command;
+      command.update = update;
+      queue.Push(std::move(command));
+    }
+    queue.Close(false);
+    LinkManager::PendingWriteCommand next;
+    std::vector<double> result;
+    while (queue.WaitPop({}, &next)) result.push_back(next.update.value().double_value());
+    return result;
+  }
+
+  static void FeedPowerWindow(LinkManager& mgr, uint32_t connId, bool ramp = false) {
+    using mskdsp::numeric::Decimal20;
+    LinkManager::PollSamples samples;
+    auto& window = samples.feedbackByTag["power"];
+    window.writeOrder = 10;
+    window.writeTag = "setpoint";
+    samples.writeOrders.try_emplace("setpoint", 10);
+    window.feedback.set_token("latest");
+    window.expires = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto feed = [&](uint64_t order, int64_t raw, bool priority = false) {
+      mgr.acceptSample("A", connId, samples, "power", Decimal20::FromInt64(raw).value(),
+                       Decimal20::FromInt64(10).value(), 1000 + static_cast<int64_t>(order), order, {}, priority);
+    };
+    feed(9, 50);        // 写前采集的样本可以正常上报，但不能计入本次反馈。
+    feed(11, 50, true);
+    feed(8, 5);         // 更老的样本即使超出死区，也不能覆盖写后实测。
+    if (ramp) {
+      feed(12, 60);
+      feed(13, 70);
+      feed(14, 80);
+      feed(15, 90);
+      feed(16, 90);     // 连续爬坡结束，仍能获得第二次稳定量测。
+      return;
+    }
+    feed(12, 50);
+    feed(13, 50);
+    feed(14, 50);
+    feed(15, 50);       // 已用完三个普通采样名额，恢复死区。
+    window.remainingPolls = 3;
+    window.expires = std::chrono::steady_clock::now();
+    feed(16, 62);       // 过期后真正的功率变化仍可正常上报。
+    feed(17, 62);       // 已过期的未用名额不能强制上报同值。
+  }
+
   static uint64_t CommunicationGeneration(const LinkManager& mgr, const std::string& name) {
     std::lock_guard lock(mgr.mu_);
     return mgr.linksByName_.at(name).communicationGeneration;
@@ -1155,6 +1217,306 @@ protected:
     return ReleaseOnFailure(operation.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
   }
 };
+
+class AgcMqttLinkTest : public SharedMqttLinkTest {
+protected:
+  uint32_t connId = 0;
+
+  // 先完成一次正常轮询，随后不必等待第二轮就应收到独立的写后实测。
+  void StartPowerLink(bool block = false) {
+    auto request = MakeMqttLinkReq("A", "RS485-1", 7);
+    auto *config = request.mutable_config();
+    config->set_address_base(ModbusRTUProto::ADDRESS_BASE_ONE);
+    config->set_poll_interval_ms(30000);
+    auto power = MakeHoldingRegisterPoint("power", 13);
+    power.set_deadband_decimal("10");
+    power.set_scale_decimal("0.1");
+    power.set_offset_decimal("1");
+    if (block) {
+      power.set_type(ModbusRTUProto::DATA_TYPE_INT32);
+      power.set_function(ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS);
+      auto *plan = config->mutable_read_plan();
+      plan->set_mode(ModbusRTUProto::READ_PLAN_MODE_EXPLICIT);
+      auto *range = plan->add_blocks();
+      range->set_function(power.function());
+      range->set_start(11);
+      range->set_quantity(4);
+      mqtt.SetReadRegisters({11, 22, 0xffff, 0xffd6});
+    } else {
+      mqtt.SetReadRegisters({123});
+    }
+    ModbusRTUProto::LinkInfo info;
+    ASSERT_TRUE(mgr->UpsertLink(request, &info).ok());
+    connId = info.conn_id();
+    auto table = Table("A", power);
+    *table.add_points() = MakeWriteSingleRegisterPoint("setpoint", 21);
+    ASSERT_TRUE(mgr->UpsertPointTable(table).ok());
+    ASSERT_TRUE(mgr->StartLink("A").ok());
+    ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+    ASSERT_TRUE(mqtt.WaitForCalls(1));
+    const auto before = state.GetPublishCount(connId, "__communication_state");
+    mqtt.Release();
+    ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 1, std::chrono::seconds(2)));
+    ASSERT_TRUE(state.WaitForPublishCount(connId, "__communication_state", before + 1, std::chrono::seconds(2)));
+    const auto heartbeat = state.GetPublishedUpdates(connId, "__communication_state");
+    ASSERT_EQ(heartbeat.back().value().int_value(), 1);
+  }
+
+  DataCenterProto::PointUpdate Command(const std::string& token, uint16_t value, bool absolute = true) const {
+    auto update = MakeDeliveredUpdate(99, connId, "setpoint", value);
+    auto *context = update.mutable_agc_dispatch();
+    context->set_token(token);
+    context->set_measurement_tag("member-p");
+    context->set_absolute(absolute);
+    context->set_measurement_conn_id(connId);
+    context->set_measurement_point("power");
+    context->set_route_revision(17);
+    return update;
+  }
+};
+
+// 验证：不同来源和增量是合并边界，重连重复的同一增量不会被再次执行。
+TEST_F(AgcMqttLinkTest, AbsoluteCoalescingPreservesDeltaAndSourceBoundaries) {
+  const auto delta = Command("delta-a", 3, false);
+  EXPECT_TRUE(ModbusRTULinkManagerTestPeer::StopAfterDelta(Command("start", 10), delta));
+  auto other = Command("other", 31);
+  other.set_src_conn_id(100);
+  const auto pending = ModbusRTULinkManagerTestPeer::QueuedSetpoints(
+      {Command("old", 10), Command("new", 20), delta, delta, Command("delta-b", 4, false),
+       Command("next", 30), other, Command("last", 32)});
+  EXPECT_EQ(pending, (std::vector<double>{20, 3, 4, 30, 31, 32}));
+}
+
+class AgcMqttReadbackTest : public AgcMqttLinkTest, public ::testing::WithParamInterface<bool> {};
+
+// 验证：同值回读携带本轮关联信息，沿用地址基准、符号、功能码和工程量换算。
+TEST_P(AgcMqttReadbackTest, PairsFreshMeasurementOnlyAfterWriteAck) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink(GetParam()));
+  const auto completed = state.GetPublishCount(connId, "__communication_state");
+  state.DeliverUpdate(Command("round-1", 50));
+  ASSERT_TRUE(mqtt.WaitForCalls(2));
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  mqtt.Release();
+  ASSERT_TRUE(mqtt.WaitForCalls(3));
+  const auto frames = mqtt.Frames();
+  ASSERT_EQ(frames.size(), 3u);
+  EXPECT_EQ(frames[1][1], 6);
+  EXPECT_EQ(frames[1][3], 20);
+  EXPECT_EQ(frames[1][5], 50);
+  EXPECT_EQ(frames[2], frames[0]);
+  EXPECT_EQ(frames[2][1], GetParam() ? 4 : 3);
+  EXPECT_EQ(frames[2][3], GetParam() ? 10 : 12);
+  EXPECT_EQ(frames[2][5], GetParam() ? 4 : 1);
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  mqtt.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, std::chrono::seconds(2)));
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(updates.size(), 2u);
+  EXPECT_FALSE(updates.front().has_agc_feedback());
+  const auto& sample = updates.back();
+  EXPECT_EQ(sample.value().decimal_value(), GetParam() ? "-3.20000000000000000000" : "13.30000000000000000000");
+  EXPECT_EQ(sample.value().decimal_value(), updates.front().value().decimal_value());
+  EXPECT_GE(sample.ts_ms(), updates.front().ts_ms());
+  EXPECT_EQ(sample.quality(), DataCenterProto::QUALITY_GOOD);
+  ASSERT_TRUE(sample.has_agc_feedback());
+  EXPECT_EQ(sample.agc_feedback().token(), "round-1");
+  EXPECT_EQ(sample.agc_feedback().group_conn_id(), 99u);
+  EXPECT_EQ(sample.agc_feedback().measurement_tag(), "member-p");
+  EXPECT_EQ(sample.agc_feedback().route_revision(), 17u);
+  EXPECT_EQ(mqtt.PeakInFlight(), 1u);
+  EXPECT_EQ(state.GetPublishCount(connId, "__communication_state"), completed);
+}
+
+INSTANTIATE_TEST_SUITE_P(PointAndBlock, AgcMqttReadbackTest, ::testing::Bool());
+
+// 验证：重连快照中的已执行设点不会重复写，断流期间的新设点仍可收到。
+TEST_F(AgcMqttLinkTest, ReconnectSkipsAppliedDispatchButAcceptsNewSnapshot) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  state.DeliverUpdate(Command("first", 40));
+  mqtt.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, std::chrono::seconds(2)));
+  state.CloseSubscriptions(connId);
+  ASSERT_TRUE(WaitForSubscriptionCreateCount(state, connId, 2));
+  // 同一订阅中的普通写作屏障，若重复执行快照，第四帧的值会错误。
+  state.DeliverUpdate(MakeDeliveredUpdate(92, connId, "setpoint", 41));
+  ASSERT_TRUE(mqtt.WaitForCalls(4));
+  EXPECT_EQ(mqtt.Frames().at(3)[5], 41);
+  mqtt.Release();
+  state.CloseSubscriptions(connId);
+  state.DeliverUpdate(Command("offline", 42));
+  ASSERT_TRUE(WaitForSubscriptionCreateCount(state, connId, 3));
+  ASSERT_TRUE(mqtt.WaitForCalls(5));
+  EXPECT_EQ(mqtt.Frames().at(4)[5], 42);
+  mqtt.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 3, std::chrono::seconds(2)));
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  EXPECT_EQ(updates.back().agc_feedback().token(), "offline");
+}
+
+// 验证：链路功能停用再启用后再次重连，旧的增量设点只能执行一次。
+TEST_F(AgcMqttLinkTest, AppliedDeltaIsNotReplayedAfterRestartAndResubscribe) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  state.DeliverUpdate(Command("delta", 5, false));
+  mqtt.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, std::chrono::seconds(2)));
+  ASSERT_TRUE(mgr->StopLink("A").ok());
+  ASSERT_TRUE(mgr->StartLink("A").ok());
+  ASSERT_TRUE(WaitForSubscriptionCreateCount(state, connId, 2));
+  ASSERT_TRUE(mqtt.WaitForCalls(4));
+  EXPECT_EQ(mqtt.Frames().at(3)[1], 3);
+  mqtt.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 4, std::chrono::seconds(2)));
+  state.CloseSubscriptions(connId);
+  ASSERT_TRUE(WaitForSubscriptionCreateCount(state, connId, 3));
+  state.DeliverUpdate(MakeDeliveredUpdate(92, connId, "setpoint", 42));
+  ASSERT_TRUE(mqtt.WaitForCalls(5));
+  EXPECT_EQ(mqtt.Frames().at(4)[1], 6);
+  EXPECT_EQ(mqtt.Frames().at(4)[5], 42);
+}
+
+// 验证：写超时不触发读，读超时不以旧值补齐，错误配对不访问另一台设备。
+TEST_F(AgcMqttLinkTest, FailedOrMismatchedDispatchCannotConfirmPower) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  mqtt.TimeoutNext();
+  state.DeliverUpdate(Command("failed-write", 10));
+  ASSERT_TRUE(mqtt.WaitForCalls(2));
+  mqtt.Release();
+  auto mismatch = Command("other-device", 11);
+  mismatch.mutable_agc_dispatch()->set_measurement_conn_id(connId + 1);
+  state.DeliverUpdate(mismatch);
+  ASSERT_TRUE(mqtt.WaitForCalls(3));
+  EXPECT_EQ(mqtt.Frames().at(2)[1], 6);
+  EXPECT_EQ(mqtt.Frames().at(2)[5], 11);
+  mqtt.Release();
+  state.DeliverUpdate(Command("failed-read", 12));
+  ASSERT_TRUE(mqtt.WaitForCalls(4));
+  EXPECT_EQ(mqtt.Frames().at(3)[1], 6);
+  mqtt.TimeoutNext();
+  mqtt.Release();
+  ASSERT_TRUE(mqtt.WaitForCalls(5));
+  EXPECT_EQ(mqtt.Frames().at(4)[1], 3);
+  mqtt.Release();
+  // 先等普通写到达，确保上一笔读超时已处理，不会被同源新目标取消。
+  state.DeliverUpdate(MakeDeliveredUpdate(92, connId, "setpoint", 14));
+  ASSERT_TRUE(mqtt.WaitForCalls(6));
+  EXPECT_EQ(mqtt.Frames().at(5)[5], 14);
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  mqtt.Release();
+  state.DeliverUpdate(Command("success", 13));
+  mqtt.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, std::chrono::seconds(2)));
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(updates.size(), 2u);
+  EXPECT_EQ(updates.back().agc_feedback().token(), "success");
+}
+
+// 验证：普通读已在途时只替换排队中的旧绝对值，同一路只会真正发送最新一笔控制。
+TEST_F(AgcMqttLinkTest, SupersedesQueuedAbsoluteWriteBeforeItReachesMqtt) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  ASSERT_TRUE(Configure("B", 8, MakeHoldingRegisterPoint("voltage", 10)).ok());
+  ASSERT_TRUE(mgr->StartLink("B").ok());
+  ASSERT_TRUE(mqtt.WaitForCalls(2));
+  auto bus = ModbusRTULinkManagerTestPeer::GetMqttBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  state.DeliverUpdate(Command("old", 30));
+  ASSERT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForPriorityWaiters(*bus, 1, 0, 0));
+  state.DeliverUpdate(Command("latest", 40));
+  ASSERT_TRUE(WaitForReplacedCommandCount(*mgr, "A", 1));
+  mqtt.Release();
+  ASSERT_TRUE(mqtt.WaitForCalls(3));
+  EXPECT_EQ(mqtt.Frames().at(2)[1], 6);
+  EXPECT_EQ(mqtt.Frames().at(2)[5], 40);
+  mqtt.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, std::chrono::seconds(2)));
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  EXPECT_EQ(updates.back().agc_feedback().token(), "latest");
+  EXPECT_EQ(mqtt.Frames().size(), 4u);
+}
+
+// 验证：仅在写后新采集且有效的有限窗口内跳过死区，落后的普通读不会覆盖新回读。
+TEST_F(AgcMqttLinkTest, AccountsForFreshPollsWithoutReorderingOrBypassingDeadbandForever) {
+  ModbusRTULinkManagerTestPeer::FeedPowerWindow(*mgr, 37);
+  const auto updates = state.GetPublishedUpdates(37, "power");
+  ASSERT_EQ(updates.size(), 6u);
+  EXPECT_FALSE(updates.front().has_agc_feedback());
+  EXPECT_EQ(updates.front().ts_ms(), 1009);
+  for (size_t i = 1; i <= 4; ++i) {
+    EXPECT_EQ(updates[i].agc_feedback().token(), "latest");
+    EXPECT_EQ(updates[i].ts_ms(), 1010 + static_cast<int64_t>(i));
+    EXPECT_EQ(updates[i].value().decimal_value(), "50.00000000000000000000");
+  }
+  EXPECT_FALSE(updates.back().has_agc_feedback());
+  EXPECT_EQ(updates.back().ts_ms(), 1016);
+  EXPECT_EQ(updates.back().value().decimal_value(), "62.00000000000000000000");
+}
+
+// 验证：正常上送的功率爬坡不占用同值反馈次数，超过三笔变化后仍能确认稳定。
+TEST_F(AgcMqttLinkTest, OrdinaryPowerChangesDoNotConsumeSameValueAllowance) {
+  ModbusRTULinkManagerTestPeer::FeedPowerWindow(*mgr, 37, true);
+  const auto updates = state.GetPublishedUpdates(37, "power");
+  ASSERT_EQ(updates.size(), 7u);
+  EXPECT_FALSE(updates.front().has_agc_feedback());
+  for (size_t i = 1; i < updates.size(); ++i) {
+    EXPECT_EQ(updates[i].agc_feedback().token(), "latest");
+    EXPECT_EQ(updates[i].ts_ms(), 1010 + static_cast<int64_t>(i));
+  }
+  EXPECT_EQ(updates[5].value().decimal_value(), "90.00000000000000000000");
+  EXPECT_EQ(updates[6].value().decimal_value(), updates[5].value().decimal_value());
+}
+
+// 验证：停止连接时撤销排队的反馈，不能等另一台应答后补发或给停止品质附加反馈标识。
+TEST_F(AgcMqttLinkTest, StopWithdrawsQueuedReadbackWithoutWaitingForAnotherDevice) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  ASSERT_TRUE(Configure("B", 8, MakeHoldingRegisterPoint("voltage", 10)).ok());
+  state.DeliverUpdate(Command("stopped", 45));
+  ASSERT_TRUE(mqtt.WaitForCalls(2));
+  auto bus = ModbusRTULinkManagerTestPeer::GetMqttBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  ASSERT_TRUE(mgr->StartLink("B").ok());
+  ASSERT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForPriorityWaiters(*bus, 0, 0, 1));
+  mqtt.Release();
+  ASSERT_TRUE(mqtt.WaitForCalls(3));
+  ASSERT_EQ(mqtt.Frames().at(2)[0], 8);
+  ASSERT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForPriorityWaiters(*bus, 0, 1, 0));
+  auto stopping = std::async(std::launch::async, [&] { return mgr->StopLink("A"); });
+  ASSERT_TRUE(WaitForResult(stopping));
+  EXPECT_TRUE(stopping.get().ok());
+  EXPECT_TRUE(ModbusRTU::MqttBusTestAccess::WaitForPriorityWaiters(*bus, 0, 0, 0));
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(updates.size(), 2u);
+  EXPECT_NE(updates.back().quality_flags() & DataCenterProto::QUALITY_FLAG_NOT_TOPICAL, 0u);
+  EXPECT_FALSE(updates.back().has_agc_feedback());
+  EXPECT_EQ(mqtt.Frames().size(), 3u);
+}
+
+// 验证：同步手动写若先于回读真正发送，不能把手动改变的功率关联到旧 AGC。
+TEST_F(AgcMqttLinkTest, ManualWriteToSamePointInvalidatesPreviousAgcFeedback) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  state.DeliverUpdate(Command("first", 40));
+  ASSERT_TRUE(mqtt.WaitForCalls(2));
+  auto bus = ModbusRTULinkManagerTestPeer::GetMqttBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  DataCenterProto::ExecuteCommandRequest manual;
+  manual.mutable_dst()->set_conn_id(connId);
+  manual.mutable_dst()->set_tag("setpoint");
+  manual.mutable_value()->set_double_value(45);
+  manual.set_quality(DataCenterProto::QUALITY_GOOD);
+  DataCenterProto::ExecuteCommandResponse result;
+  auto writing = std::async(std::launch::async, [&] { return mgr->ExecuteCommand(manual, &result); });
+  ASSERT_TRUE(ReleaseOnFailure(ModbusRTU::MqttBusTestAccess::WaitForPriorityWaiters(*bus, 0, 0, 1)));
+  mqtt.Release();
+  ASSERT_TRUE(ReleaseOnFailure(mqtt.WaitForCalls(3)));
+  EXPECT_EQ(mqtt.Frames().at(2)[5], 45);
+  mqtt.Release();
+  ASSERT_TRUE(WaitForResult(writing));
+  EXPECT_TRUE(writing.get().ok());
+  EXPECT_EQ(result.status(), DataCenterProto::COMMAND_ACCEPTED);
+  state.DeliverUpdate(MakeDeliveredUpdate(92, connId, "setpoint", 46));
+  ASSERT_TRUE(mqtt.WaitForCalls(4));
+  EXPECT_EQ(mqtt.Frames().at(3)[1], 6);
+  EXPECT_EQ(mqtt.Frames().at(3)[5], 46);
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+}
 
 class SharedMqttDrainTest : public SharedMqttLinkTest, public ::testing::WithParamInterface<bool> {};
 

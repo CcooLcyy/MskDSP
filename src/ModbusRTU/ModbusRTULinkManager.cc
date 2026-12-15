@@ -65,14 +65,6 @@ using mskdsp::numeric::Decimal20;
 using mskdsp::numeric::DecimalError;
 using mskdsp::numeric::RoundingMode;
 
-bool is16BitRegisterType(ModbusRTUProto::DataType type) {
-  return type == ModbusRTUProto::DATA_TYPE_UINT16 || type == ModbusRTUProto::DATA_TYPE_INT16;
-}
-
-bool is32BitRegisterType(ModbusRTUProto::DataType type) {
-  return type == ModbusRTUProto::DATA_TYPE_UINT32 || type == ModbusRTUProto::DATA_TYPE_INT32;
-}
-
 bool isReadRegisterFunction(ModbusRTUProto::FunctionCode function) {
   return function == ModbusRTUProto::FUNCTION_READ_HOLDING_REGISTERS ||
       function == ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS;
@@ -195,6 +187,45 @@ grpc::Status assignEngineeringFromRaw(
   }
   *out = *engineering;
   return grpc::Status::OK;
+}
+
+// 普通点读、显式块和写后回读共用寄存器解码及工程量换算。
+grpc::Status decodeNumericRegister(std::string_view connName, const auto& point,
+                                    const std::vector<uint16_t>& values, size_t offset, Decimal20* out) {
+  if (offset >= values.size() || values.size() - offset < point.regCount) {
+    return {grpc::StatusCode::OUT_OF_RANGE, "数值寄存器响应未完整覆盖目标点"};
+  }
+  const auto first = values[offset];
+  int64_t raw = 0;
+  if (point.type == ModbusRTUProto::DATA_TYPE_UINT16 && point.regCount == 1) {
+    raw = point.byteOrder == ModbusRTUProto::BYTE_ORDER_BA ? swapWordBytes(first) : first;
+  } else if (point.type == ModbusRTUProto::DATA_TYPE_INT16 && point.regCount == 1) {
+    raw = decodeInt16(first, point.byteOrder);
+  } else if (point.type == ModbusRTUProto::DATA_TYPE_UINT32 && point.regCount == 2) {
+    raw = decodeUint32(first, values[offset + 1], point.wordOrder, point.byteOrder);
+  } else if (point.type == ModbusRTUProto::DATA_TYPE_INT32 && point.regCount == 2) {
+    raw = decodeInt32(first, values[offset + 1], point.wordOrder, point.byteOrder);
+  } else {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "寄存器点位类型与数量不匹配"};
+  }
+  LOG_DEBUG("ModbusRTU 读取数值寄存器: conn_name={}, tag={}, type={}, raw={}, word_order={}, byte_order={}",
+            connName, point.tag, static_cast<int>(point.type), raw, static_cast<int>(point.wordOrder),
+            static_cast<int>(point.byteOrder));
+  return assignEngineeringFromRaw(raw, point.scale, point.offset, out);
+}
+
+grpc::Status readNumericRegister(Bus& bus, BusTarget target, const PointTable::Point& point,
+                                 uint16_t start, uint16_t quantity, size_t offset,
+                                 Decimal20* out, bool& decodeFailed) {
+  std::vector<uint16_t> values;
+  auto status = point.function == ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS
+      ? bus.ReadInputRegisters(target, start, quantity, &values)
+      : bus.ReadHoldingRegisters(target, start, quantity, &values);
+  if (!status.ok()) return status;
+  if (values.size() != quantity) return {grpc::StatusCode::UNAVAILABLE, "寄存器响应数量异常"};
+  status = decodeNumericRegister(target.connName, point, values, offset, out);
+  decodeFailed = !status.ok();
+  return status;
 }
 
 template <std::integral Integer>
@@ -1247,61 +1278,87 @@ std::shared_ptr<Bus> LinkManager::releaseMqttBusLocked(const MqttKey& key) {
 }
 
 bool LinkManager::LatestCommandQueue::Push(PendingWriteCommand command) {
-  const auto tag = command.update.dst_tag();
-  if (tag.empty()) {
-    return false;
+  const auto& update = command.update;
+  const auto& tag = update.dst_tag();
+  if (tag.empty()) return false;
+
+  std::unique_lock lock(mu_);
+  if (closed_) return false;
+  const bool marked = update.has_agc_dispatch();
+  if (marked) {
+    auto& last = (*latestTokenByTag_)[tag];
+    if (last == update.agc_dispatch().token()) {
+      LOG_DEBUG("ModbusRTU 忽略重复的 AGC 设点快照: tag={}, token={}", tag, last);
+      return false;
+    }
+    last = update.agc_dispatch().token();
   }
 
   bool replaced = false;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (closed_) {
-      return false;
-    }
-    auto it = pendingByTag_.find(tag);
-    if (it == pendingByTag_.end()) {
-      tagOrder_.push_back(tag);
-      pendingByTag_.emplace(tag, std::move(command));
-    } else {
-      it->second = std::move(command);
+  const auto sameSource = [&](uint32_t source, const std::string& sourceTag) {
+    return marked && update.agc_dispatch().absolute() && update.src_conn_id() == source &&
+           update.src_tag() == sourceTag;
+  };
+  if (active_ && active_->destinationTag == tag) {
+    // 在途写照常收完应答，令牌只撤销尚未发出的旧写或其回读。
+    if (active_->canReplace && sameSource(active_->source, active_->sourceTag)) {
+      active_->superseded.request_stop();
       ++replacedCount_;
       replaced = true;
     }
+    // 不再允许跨来源替换，但停止连接时仍需能够撤销尚未提交的旧写。
+    active_->canReplace = false;
   }
-  cv_.notify_one();
+
+  // 仅在同一写点最近一条命令的语义相同时替换，不能跨过增量或其他来源。
+  const auto previous = std::find_if(pending_.rbegin(), pending_.rend(), [&](const auto& item) {
+    return item.update.dst_tag() == tag;
+  });
+  if (previous != pending_.rend()) {
+    const auto& old = previous->update;
+    if ((!marked && !old.has_agc_dispatch()) ||
+        (old.has_agc_dispatch() && old.agc_dispatch().absolute() &&
+         sameSource(old.src_conn_id(), old.src_tag()))) {
+      *previous = std::move(command);
+      ++replacedCount_;
+      return true;
+    }
+  }
+  // 增量不能按最新值折叠，积压时让订阅读线程等待，避免无界扩张。
+  cv_.wait(lock, [this] { return closed_ || pending_.size() < 256; });
+  if (closed_) return false;
+  pending_.push_back(std::move(command));
+  lock.unlock();
+  cv_.notify_all();
   return replaced;
 }
 
 bool LinkManager::LatestCommandQueue::WaitPop(std::stop_token stopToken, PendingWriteCommand* out) {
-  if (out == nullptr) {
+  if (out == nullptr) return false;
+  std::unique_lock lock(mu_);
+  active_.reset();
+  if (!cv_.wait(lock, stopToken, [this] { return closed_ || !pending_.empty(); }) || pending_.empty()) {
     return false;
   }
-
-  std::unique_lock<std::mutex> lock(mu_);
-  if (!cv_.wait(lock, stopToken, [this]() { return closed_ || !tagOrder_.empty(); })) {
-    return false;
+  *out = std::move(pending_.front());
+  pending_.pop_front();
+  const auto& update = out->update;
+  if (update.has_agc_dispatch() && update.agc_dispatch().absolute()) {
+    out->superseded = std::stop_source{};
+    active_.emplace(ActiveAbsolute{update.src_conn_id(), update.src_tag(), update.dst_tag(), out->superseded});
   }
-  while (!tagOrder_.empty()) {
-    auto tag = std::move(tagOrder_.front());
-    tagOrder_.pop_front();
-    auto it = pendingByTag_.find(tag);
-    if (it == pendingByTag_.end()) {
-      continue;
-    }
-    *out = std::move(it->second);
-    pendingByTag_.erase(it);
-    return true;
-  }
-  return false;
+  lock.unlock();
+  cv_.notify_all();
+  return true;
 }
 
 void LinkManager::LatestCommandQueue::Close(bool discardPending) {
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard lock(mu_);
     closed_ = true;
     if (discardPending) {
-      tagOrder_.clear();
-      pendingByTag_.clear();
+      pending_.clear();
+      if (active_) active_->superseded.request_stop();
     }
   }
   cv_.notify_all();
@@ -1322,9 +1379,12 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
   }
 
   std::vector<PointTable::Point> writePoints;
+  std::unordered_map<std::string, PowerRead> powerReads;
   for (const auto& point : link->pointTable.Points()) {
     if (isWriteFunction(point.function)) {
       writePoints.push_back(point);
+    } else if (auto read = PowerRead::Resolve(link->config, point)) {
+      powerReads.emplace(point.tag, std::move(*read));
     }
   }
   if (writePoints.empty()) {
@@ -1350,15 +1410,28 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
            tags.size());
 
   link->dcCommandContext.reset();
-  link->dcCommandQueue = std::make_shared<LatestCommandQueue>();
+  link->dcCommandQueue = std::make_shared<LatestCommandQueue>(link->agcTokenHistory);
   auto commandQueue = link->dcCommandQueue;
 
   link->dcCommandWriteThread = ModuleManager::StartModuleThread(
       ModbusRTULibInfo.LIB_NAME,
-      [this, connName, config, bus, commandQueue](std::stop_token st) {
+      [this, connName, config, bus, commandQueue, samples = link->pollSamples](std::stop_token st) {
         PendingWriteCommand command;
         while (commandQueue->WaitPop(st, &command)) {
-          auto status = executeWriteCommand(connName, config, command.point, bus, command.update);
+          uint64_t order = 0;
+          const auto& update = command.update;
+          const auto& dispatch = update.agc_dispatch();
+          auto status = executeWriteCommand(connName, config, command.point, bus, update, *samples,
+                                            command.superseded.get_token(), &order);
+          if (command.powerRead) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - command.received).count();
+            LOG_INFO("ModbusRTU AGC 有功写结束: conn_name={}, token={}, 事务序号={}, 成功={}, 收到设点至写结束={}毫秒, 原因={}",
+                     connName, dispatch.token(), order, status.ok(), elapsed, status.error_message());
+          }
+          if (status.error_code() == grpc::StatusCode::CANCELLED && command.superseded.stop_requested()) {
+            continue;
+          }
           if (!status.ok()) {
             updateLastError(connName, status.error_message(), LastErrorSource::kCommand);
             LOG_WARNING("ModbusRTU 写点失败: conn_name={}, tag={}, 原因={}",
@@ -1367,6 +1440,9 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
                         status.error_message());
           } else {
             clearLastError(connName, LastErrorSource::kCommand);
+            if (command.powerRead && !st.stop_requested() && !command.superseded.stop_requested()) {
+              readPowerFeedback(connName, config, command, *bus, *samples, order, st);
+            }
           }
         }
         LOG_INFO("ModbusRTU 命令写线程已停止: conn_name={}, 已覆盖旧命令数={}", connName, commandQueue->replacedCount());
@@ -1374,7 +1450,8 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
 
   link->dcCommandReadThread = ModuleManager::StartModuleThread(
       ModbusRTULibInfo.LIB_NAME,
-      [this, connName, connId, tags, pointByTag, commandQueue](std::stop_token st) {
+      [this, connName, connId, tags, pointByTag, powerReads = std::move(powerReads), commandQueue,
+       enabledAtMs = sampleTimeMs()](std::stop_token st) {
         constexpr auto kSubscribeRetryInterval = std::chrono::milliseconds(500);
         std::mutex retryMutex;
         std::condition_variable_any retryCv;
@@ -1425,7 +1502,25 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
               if (it == pointByTag.end()) {
                 continue;
               }
-              PendingWriteCommand command{.point = it->second, .update = update};
+              PendingWriteCommand command{.point = it->second, .update = update, .powerRead = std::nullopt};
+              if (update.has_agc_dispatch()) {
+                const auto& dispatch = update.agc_dispatch();
+                const auto read = powerReads.find(dispatch.measurement_point());
+                if (read != powerReads.end() && dispatch.measurement_conn_id() == connId &&
+                    update.dst_conn_id() == connId && update.src_conn_id() != 0 && !update.src_tag().empty() &&
+                    dispatch.route_revision() != 0 && !dispatch.token().empty() && !dispatch.measurement_tag().empty() &&
+                    isWriteRegisterFunction(it->second.function) && it->second.type != ModbusRTUProto::DATA_TYPE_BOOL) {
+                  if (requestSnapshot && update.ts_ms() > 0 && update.ts_ms() < enabledAtMs) {
+                    LOG_DEBUG("ModbusRTU 跳过连接启用前的 AGC 设点快照: conn_name={}, token={}", connName, dispatch.token());
+                    continue;
+                  }
+                  command.powerRead = read->second;
+                } else {
+                  LOG_DEBUG("ModbusRTU 有功关联与本机点表不匹配，沿用普通写: conn_name={}, tag={}, token={}",
+                            connName, update.dst_tag(), dispatch.token());
+                  command.update.clear_agc_dispatch();
+                }
+              }
               if (commandQueue->Push(std::move(command))) {
                 LOG_DEBUG("ModbusRTU 已用最新值覆盖未执行旧命令: conn_name={}, tag={}", connName, update.dst_tag());
               }
@@ -1464,7 +1559,8 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
                                               const ModbusRTUProto::LinkConfig& config,
                                               const PointTable::Point& point,
                                               std::shared_ptr<Bus> bus,
-                                              const DataCenterProto::PointUpdate& update) {
+                                              const DataCenterProto::PointUpdate& update,
+                                              PollSamples& samples, std::stop_token superseded, uint64_t* order) {
   if (!bus) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "总线未就绪");
   }
@@ -1496,7 +1592,10 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
 
   std::vector<uint16_t> values;
   auto status = grpc::Status::OK;
-  const BusTarget target{static_cast<uint8_t>(config.device_id()), connName};
+  BusTarget target{static_cast<uint8_t>(config.device_id()), connName, superseded,
+                   update.has_agc_dispatch() ? BusPriority::AgcControl : BusPriority::Normal};
+  target.transactionOrder = order;
+  target.lastWriteOrder = samples.writeOrder(point.tag);
   if (isWriteSingleCoilFunction(point.function)) {
     const bool coilValue = !engValue->IsZero();
     LOG_INFO("ModbusRTU 触发写单线圈: conn_name={}, tag={}, device_id={}, address={}, value={}",
@@ -1608,6 +1707,7 @@ grpc::Status LinkManager::ExecuteCommand(
   PointTable::Point point;
   std::shared_ptr<Bus> bus;
   std::shared_ptr<CommandGate> commandGate;
+  std::shared_ptr<PollSamples> samples;
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto linkIt = linksByName_.end();
@@ -1651,6 +1751,7 @@ grpc::Status LinkManager::ExecuteCommand(
     config = link.config;
     point = *pointOpt;
     bus = link.bus;
+    samples = link.pollSamples;
     std::lock_guard<std::mutex> gateLock(link.commandGate->mu);
     if (!link.commandGate->accepting) {
       response->set_status(DataCenterProto::COMMAND_TARGET_UNAVAILABLE);
@@ -1692,7 +1793,7 @@ grpc::Status LinkManager::ExecuteCommand(
            point.tag,
            requestedDecimal->ToString(),
            request.request_id());
-  auto status = executeWriteCommand(connName, config, point, bus, update);
+  auto status = executeWriteCommand(connName, config, point, bus, update, *samples);
   if (!status.ok()) {
     updateLastError(connName, status.error_message(), LastErrorSource::kCommand);
     if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
@@ -1791,7 +1892,7 @@ grpc::Status LinkManager::UpsertLink(const ModbusRTUProto::UpsertLinkRequest& re
       }
 
       if (it->second.config.SerializeAsString() != normalized.SerializeAsString()) {
-        it->second.pollSamples->clear();
+        it->second.pollSamples->values.clear();
       }
       it->second.config = normalized;
       it->second.serialKey = serialKey;
@@ -2262,6 +2363,15 @@ grpc::Status LinkManager::StartLink(const std::string& connName) {
     clearLastErrorLocked(&link, LastErrorSource::kSubscription);
     clearLastErrorLocked(&link, LastErrorSource::kPolling);
     auto samples = link.pollSamples;
+    // 连接重新启用后总线可能已重建，事务序号只在同一轮运行内可比。
+    samples->feedbackByTag.clear();
+    samples->writeOrders.clear();
+    if (!isSerial) {
+      for (const auto& point : pointTable.Points()) {
+        if (isWriteRegisterFunction(point.function)) samples->writeOrders.try_emplace(point.tag, 0);
+      }
+    }
+    for (auto& entry : samples->values) entry.second.transactionOrder = 0;
     link.pollThread = ModuleManager::StartModuleThread(
         ModbusRTULibInfo.LIB_NAME,
         [this, connName, connId, generation, config, pointTable, bus, samples](std::stop_token stopToken) {
@@ -2550,7 +2660,7 @@ grpc::Status LinkManager::UpsertPointTable(const ModbusRTUProto::UpsertPointTabl
     return status;
   }
   // 保留采样含义未变化的点，清除删除或重新映射的旧值。
-  std::erase_if(*link.pollSamples, [&](const auto& entry) {
+  std::erase_if(link.pollSamples->values, [&](const auto& entry) {
     const auto oldPoint = link.pointTable.FindByTag(entry.first);
     const auto newPoint = next.FindByTag(entry.first);
     return !oldPoint || !newPoint || oldPoint->function != newPoint->function ||
@@ -2606,7 +2716,7 @@ DataCenterProto::PublishRequest LinkManager::makeSampleUpdate(
 void LinkManager::publishStoppedSamples(const std::string& connName, uint32_t connId,
                                         PollSamples& samples) {
   DataCenterProto::BatchPublishRequest request;
-  for (auto& [tag, sample] : samples) {
+  for (auto& [tag, sample] : samples.values) {
     sample.qualityChanged |= (sample.flags & kSampleNotTopical) == 0;
     sample.flags |= kSampleNotTopical;
     if (sample.qualityChanged || sample.publishedFlags != sample.flags) {
@@ -2621,12 +2731,127 @@ void LinkManager::publishStoppedSamples(const std::string& connName, uint32_t co
     return;
   }
   for (const auto& point : request.points()) {
-    auto& sample = samples.at(point.tag());
+    auto& sample = samples.values.at(point.tag());
     sample.publishedFlags = sample.flags;
     sample.qualityChanged = false;
   }
   LOG_INFO("ModbusRTU 停止时已标记最近采样为非当前: conn_name={}, 点数={}",
            connName, request.points_size());
+}
+
+void LinkManager::publishSampleLocked(const std::string& connName, uint32_t connId, const std::string& tag,
+                                      PollSample& sample, const DataCenterProto::AgcPowerFeedback* feedback) {
+  auto request = makeSampleUpdate(connId, tag, sample);
+  if (feedback) *request.mutable_agc_feedback() = *feedback;
+  const auto status = dataCenter_.PublishSample(request);
+  if (!status.ok()) {
+    updateLastError(connName, status.error_message());
+    LOG_ERROR("ModbusRTU 发布采集值失败: conn_name={}, tag={}, 品质位=0x{:02X}, 原因={}",
+              connName, tag, sample.flags, status.error_message());
+    return;
+  }
+  if (feedback) {
+    LOG_DEBUG("ModbusRTU 已发布写后有功实测: conn_name={}, tag={}, token={}, 事务序号={}, 采样时间={}",
+              connName, tag, feedback->token(), sample.transactionOrder, sample.tsMs);
+  }
+  if (sample.publishedFlags != sample.flags) {
+    LOG_DEBUG("ModbusRTU 已发布采集品质变化: conn_name={}, tag={}, 品质位=0x{:02X}, 采样时间={}",
+              connName, tag, sample.flags, sample.tsMs);
+  }
+  sample.publishedFlags = sample.flags;
+  sample.qualityChanged = false;
+  if (sample.flags == 0) {
+    if (const auto* numeric = std::get_if<Decimal20>(&sample.value)) sample.publishedNumeric = *numeric;
+  }
+}
+
+void LinkManager::acceptSample(const std::string& connName, uint32_t connId, PollSamples& samples,
+                               const std::string& tag, PollSample::Value value, const Decimal20& deadband,
+                               int64_t tsMs, uint64_t order, std::stop_token stopToken, bool priorityRead) {
+  std::lock_guard lock(samples.mu);
+  if (stopToken.stop_requested()) return;
+  auto& sample = samples.values[tag];
+  // 先返回的抄读可能稍晚完成换算，不能让它倒灌到已发布的新样本。
+  if (order && order <= sample.transactionOrder) return;
+  sample.transactionOrder = order;
+  sample.qualityChanged |= sample.flags != 0;
+  sample.flags = 0;
+  sample.tsMs = tsMs;
+  sample.value = std::move(value);
+  const auto* numeric = std::get_if<Decimal20>(&sample.value);
+  const bool filtered = !sample.qualityChanged && sample.publishedFlags == 0 &&
+                        numeric && sample.publishedNumeric &&
+                        !mskdsp::numeric::ShouldReport(*numeric, *sample.publishedNumeric, deadband);
+  const DataCenterProto::AgcPowerFeedback* feedback = nullptr;
+  if (auto it = samples.feedbackByTag.find(tag); it != samples.feedbackByTag.end()) {
+    auto& window = it->second;
+    const auto* lastWriteOrder = samples.writeOrder(window.writeTag);
+    if (std::chrono::steady_clock::now() >= window.expires || window.superseded.stop_requested() ||
+        !lastWriteOrder || lastWriteOrder->load() != window.writeOrder) {
+      samples.feedbackByTag.erase(it);
+    } else if (order > window.writeOrder && numeric && (!filtered || priorityRead || window.remainingPolls > 0)) {
+      feedback = &window.feedback;
+      // 正常上报的爬坡量测不占额外名额，稳定后仍能采到同值确认。
+      if (filtered && !priorityRead) --window.remainingPolls;
+    }
+  }
+  if (!feedback && filtered) {
+    LOG_DEBUG("ModbusRTU 死区过滤上报: conn_name={}, tag={}, 当前值={}, 上次值={}, 死区={}",
+              connName, tag, numeric->ToString(), sample.publishedNumeric->ToString(), deadband.ToString());
+    return;
+  }
+  publishSampleLocked(connName, connId, tag, sample, feedback);
+}
+
+void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTUProto::LinkConfig& config,
+                                    const PendingWriteCommand& command, Bus& bus, PollSamples& samples,
+                                    uint64_t writeOrder, std::stop_token stopToken) {
+  const auto& read = *command.powerRead;
+  const auto& dispatch = command.update.agc_dispatch();
+  const auto ack = std::chrono::steady_clock::now();
+  auto* lastWriteOrder = samples.writeOrder(command.update.dst_tag());
+  if (!lastWriteOrder || lastWriteOrder->load() != writeOrder) return;
+  // 复用原写线程，一条连接最多挂一笔额外读。停止或更新目标均能撤销未提交的读。
+  std::stop_source cancel;
+  const auto withdraw = [&cancel] { cancel.request_stop(); };
+  std::stop_callback stopping(stopToken, withdraw);
+  std::stop_callback replacing(command.superseded.get_token(), withdraw);
+  {
+    std::lock_guard lock(samples.mu);
+    if (cancel.stop_requested() || !writeOrder) return;
+    auto& window = samples.feedbackByTag[read.point.tag];
+    window.feedback.set_token(dispatch.token());
+    window.feedback.set_group_conn_id(command.update.src_conn_id());
+    window.feedback.set_measurement_tag(dispatch.measurement_tag());
+    window.feedback.set_route_revision(dispatch.route_revision());
+    window.writeTag = command.update.dst_tag();
+    window.writeOrder = writeOrder;
+    window.expires = ack + std::chrono::seconds(30);
+    window.superseded = command.superseded.get_token();
+    window.remainingPolls = 3;
+  }
+  uint64_t order = 0;
+  BusTarget target{static_cast<uint8_t>(config.device_id()), connName, cancel.get_token(), BusPriority::AgcFeedback};
+  target.transactionOrder = &order;
+  target.lastWriteOrder = lastWriteOrder;
+  target.expectedWriteOrder = writeOrder;
+  Decimal20 value;
+  bool decodeFailed = false;
+  const auto status = readNumericRegister(bus, target, read.point, read.start, read.quantity, read.offset,
+                                          &value, decodeFailed);
+  const auto tsMs = sampleTimeMs();
+  if (cancel.stop_requested() || lastWriteOrder->load() != writeOrder) return;
+  if (!status.ok()) {
+    // 单次优先读不能代表整个采集轮次，留给正常轮询处理品质和通信状态。
+    LOG_WARNING("ModbusRTU 写后有功回读失败: conn_name={}, tag={}, token={}, 原因={}",
+                connName, read.point.tag, dispatch.token(), status.error_message());
+    return;
+  }
+  LOG_INFO("ModbusRTU 写后有功回读完成: conn_name={}, tag={}, token={}, 写序号={}, 读序号={}, 实测={}, 写应答至回读={}毫秒",
+           connName, read.point.tag, dispatch.token(), writeOrder, order, value.ToString(),
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ack).count());
+  acceptSample(connName, command.update.dst_conn_id(), samples, read.point.tag, value, read.point.deadband,
+               tsMs, order, cancel.get_token(), true);
 }
 
 void LinkManager::pollLoop(std::string connName,
@@ -2636,7 +2861,9 @@ void LinkManager::pollLoop(std::string connName,
                            std::shared_ptr<Bus> bus, PollSamples& samples,
                            std::stop_token stopToken) {
   setCommunicationState(connName, communicationGeneration, CommunicationState::Unknown);
-  const BusTarget target{static_cast<uint8_t>(config.device_id()), connName, stopToken};
+  uint64_t order = 0;
+  BusTarget target{static_cast<uint8_t>(config.device_id()), connName, stopToken};
+  target.transactionOrder = &order;
   const auto interval = std::chrono::milliseconds(config.poll_interval_ms());
   std::mutex intervalMutex;
   std::condition_variable_any intervalCv;
@@ -2645,55 +2872,22 @@ void LinkManager::pollLoop(std::string connName,
     (void)intervalCv.wait_for(lock, stopToken, interval, [] { return false; });
   };
   const auto points = pointTable.Points();
-  samples.reserve(points.size());
-  const auto publish = [&](const std::string& tag, PollSample& sample) {
-    const auto status = dataCenter_.PublishSample(makeSampleUpdate(connId, tag, sample));
-    if (!status.ok()) {
-      updateLastError(connName, status.error_message());
-      LOG_ERROR("ModbusRTU 发布采集值失败: conn_name={}, tag={}, 品质位=0x{:02X}, 原因={}",
-                connName, tag, sample.flags, status.error_message());
-      return;
-    }
-    if (sample.publishedFlags != sample.flags) {
-      LOG_DEBUG("ModbusRTU 已发布采集品质变化: conn_name={}, tag={}, 品质位=0x{:02X}, 采样时间={}",
-                connName, tag, sample.flags, sample.tsMs);
-    }
-    sample.publishedFlags = sample.flags;
-    sample.qualityChanged = false;
-    if (sample.flags == 0) {
-      if (const auto* numeric = std::get_if<Decimal20>(&sample.value)) {
-        sample.publishedNumeric = *numeric;
-      }
-    }
+  const auto acceptPoll = [&](const std::string& tag, PollSample::Value value,
+                              const Decimal20& deadband, int64_t tsMs) {
+    acceptSample(connName, connId, samples, tag, std::move(value), deadband, tsMs, order, stopToken, false);
   };
-  const auto acceptSample = [&](const std::string& tag, PollSample::Value value,
-                                const Decimal20& deadband, int64_t tsMs) {
+  const auto rejectSample = [&](const std::string& tag, uint32_t flags, uint64_t failedOrder) {
+    std::lock_guard lock(samples.mu);
     if (stopToken.stop_requested()) return;
-    auto& sample = samples[tag];
-    sample.qualityChanged |= sample.flags != 0;
-    sample.flags = 0;
-    sample.tsMs = tsMs;
-    sample.value = std::move(value);
-    const auto* numeric = std::get_if<Decimal20>(&sample.value);
-    if (!sample.qualityChanged && sample.publishedFlags == 0 &&
-        numeric && sample.publishedNumeric &&
-        !mskdsp::numeric::ShouldReport(*numeric, *sample.publishedNumeric, deadband)) {
-      LOG_DEBUG("ModbusRTU 死区过滤上报: conn_name={}, tag={}, 当前值={}, 上次值={}, 死区={}",
-                connName, tag, numeric->ToString(), sample.publishedNumeric->ToString(),
-                deadband.ToString());
-      return;
-    }
-    publish(tag, sample);
-  };
-  const auto rejectSample = [&](const std::string& tag, uint32_t flags) {
-    if (stopToken.stop_requested()) return;
-    auto it = samples.find(tag);
-    if (it == samples.end()) return;
+    auto it = samples.values.find(tag);
+    if (it == samples.values.end()) return;
     auto& sample = it->second;
+    if (failedOrder && failedOrder <= sample.transactionOrder) return;
+    if (failedOrder) sample.transactionOrder = failedOrder;
     sample.qualityChanged |= sample.flags != flags;
     sample.flags = flags;
     if (sample.qualityChanged || sample.publishedFlags != flags) {
-      publish(tag, sample);
+      publishSampleLocked(connName, connId, tag, sample, nullptr);
     }
   };
   const auto readPlanMode = config.has_read_plan() ? config.read_plan().mode() : ModbusRTUProto::READ_PLAN_MODE_POINT;
@@ -2729,7 +2923,7 @@ void LinkManager::pollLoop(std::string connName,
         uint32_t address = point.address;
         if (config.address_base() == ModbusRTUProto::ADDRESS_BASE_ONE) {
           if (address == 0) {
-            rejectSample(point.tag, kSampleInvalid);
+            rejectSample(point.tag, kSampleInvalid, 0);
             updateLastError(connName, "address_base=ONE 但 address 为 0");
             LOG_WARNING("ModbusRTU 点表地址非法: conn_name={}, tag={}, address=0", connName, point.tag);
             continue;
@@ -2739,17 +2933,12 @@ void LinkManager::pollLoop(std::string connName,
 
         grpc::Status status;
         bool pointDecodeFailed = false;
-        const auto decodeEngineering = [&](int64_t raw, Decimal20* out) {
-          const auto result = assignEngineeringFromRaw(raw, point.scale, point.offset, out);
-          pointDecodeFailed = !result.ok();
-          return result;
-        };
         if (point.function == ModbusRTUProto::FUNCTION_READ_COILS) {
           bool value = false;
           status = bus->ReadCoil(target, static_cast<uint16_t>(address), &value);
           if (status.ok()) {
             roundSuccessCount += 1;
-            acceptSample(point.tag, value, point.deadband, sampleTimeMs());
+            acceptPoll(point.tag, value, point.deadband, sampleTimeMs());
           }
         } else if (point.function == ModbusRTUProto::FUNCTION_READ_HOLDING_REGISTERS ||
                    point.function == ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS) {
@@ -2806,103 +2995,17 @@ void LinkManager::pollLoop(std::string connName,
                         bitValue);
               // 现场帧已成功接收并解析，通信健康不依赖 DataCenter 上报结果。
               roundSuccessCount += 1;
-              acceptSample(point.tag, bitValue, point.deadband, sampleTimeMs());
-            }
-          } else if (is16BitRegisterType(point.type)) {
-            uint16_t value = 0;
-            status = isInputRegisters
-                ? bus->ReadInputRegister(target,
-                                         static_cast<uint16_t>(address),
-                                         &value)
-                : bus->ReadHoldingRegister(target,
-                                           static_cast<uint16_t>(address),
-                                           &value);
-            if (status.ok()) {
-              if (point.type == ModbusRTUProto::DATA_TYPE_UINT16) {
-                if (point.byteOrder == ModbusRTUProto::BYTE_ORDER_BA) {
-                  value = swapWordBytes(value);
-                }
-                LOG_DEBUG("ModbusRTU 读取UINT16寄存器: conn_name={}, tag={}, raw={}, byte_order={}",
-                          connName,
-                          point.tag,
-                          value,
-                          static_cast<int>(point.byteOrder));
-                engValue.emplace();
-                status = decodeEngineering(value, &*engValue);
-                if (!status.ok()) {
-                  engValue.reset();
-                }
-              } else {
-                const int16_t signedValue = decodeInt16(value, point.byteOrder);
-                LOG_DEBUG("ModbusRTU 读取INT16寄存器: conn_name={}, tag={}, raw={}, byte_order={}",
-                          connName,
-                          point.tag,
-                          signedValue,
-                          static_cast<int>(point.byteOrder));
-                engValue.emplace();
-                status = decodeEngineering(signedValue, &*engValue);
-                if (!status.ok()) {
-                  engValue.reset();
-                }
-              }
-            }
-          } else if (is32BitRegisterType(point.type)) {
-            std::vector<uint16_t> values;
-            status = isInputRegisters
-                ? bus->ReadInputRegisters(target,
-                                          static_cast<uint16_t>(address),
-                                          2,
-                                          &values)
-                : bus->ReadHoldingRegisters(target,
-                                            static_cast<uint16_t>(address),
-                                            2,
-                                            &values);
-            if (status.ok()) {
-              if (values.size() != 2) {
-                status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
-                                      isInputRegisters ? "输入寄存器响应数量异常" : "保持寄存器响应数量异常");
-              } else {
-                if (point.type == ModbusRTUProto::DATA_TYPE_UINT32) {
-                  const uint32_t raw = decodeUint32(values[0], values[1], point.wordOrder, point.byteOrder);
-                  LOG_DEBUG("ModbusRTU 读取UINT32寄存器: conn_name={}, tag={}, raw={}, reg0={}, reg1={}, word_order={}, byte_order={}",
-                            connName,
-                            point.tag,
-                            raw,
-                            values[0],
-                            values[1],
-                            static_cast<int>(point.wordOrder),
-                            static_cast<int>(point.byteOrder));
-                  engValue.emplace();
-                  status = decodeEngineering(raw, &*engValue);
-                  if (!status.ok()) {
-                    engValue.reset();
-                  }
-                } else {
-                  const int32_t raw = decodeInt32(values[0], values[1], point.wordOrder, point.byteOrder);
-                  LOG_DEBUG("ModbusRTU 读取INT32寄存器: conn_name={}, tag={}, raw={}, reg0={}, reg1={}, word_order={}, byte_order={}",
-                            connName,
-                            point.tag,
-                            raw,
-                            values[0],
-                            values[1],
-                            static_cast<int>(point.wordOrder),
-                            static_cast<int>(point.byteOrder));
-                  engValue.emplace();
-                  status = decodeEngineering(raw, &*engValue);
-                  if (!status.ok()) {
-                    engValue.reset();
-                  }
-                }
-              }
+              acceptPoll(point.tag, bitValue, point.deadband, sampleTimeMs());
             }
           } else {
-            pointDecodeFailed = true;
-            status = grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "寄存器点位类型不支持");
+            engValue.emplace();
+            status = readNumericRegister(*bus, target, point, static_cast<uint16_t>(address),
+                                         static_cast<uint16_t>(point.regCount), 0, &*engValue, pointDecodeFailed);
           }
           if (status.ok() && engValue.has_value()) {
             // 工程量换算成功即视为有效抄读，死区过滤不影响通信健康统计。
             roundSuccessCount += 1;
-            acceptSample(point.tag, *engValue, point.deadband, sampleTimeMs());
+            acceptPoll(point.tag, *engValue, point.deadband, sampleTimeMs());
           }
         } else {
           pointDecodeFailed = true;
@@ -2912,7 +3015,7 @@ void LinkManager::pollLoop(std::string connName,
         // 撤销排队中的读或丢弃停止后才返回的结果，不产生采集故障。
         if (stopToken.stop_requested()) break;
         if (!status.ok()) {
-          rejectSample(point.tag, pointDecodeFailed ? kSampleInvalid : readFailureFlags(status));
+          rejectSample(point.tag, pointDecodeFailed ? kSampleInvalid : readFailureFlags(status), order);
           updateLastError(connName, status.error_message());
           LOG_WARNING("ModbusRTU 轮询点失败: conn_name={}, tag={}, 原因={}", connName, point.tag, status.error_message());
         }
@@ -3054,7 +3157,17 @@ void LinkManager::pollLoop(std::string connName,
     }
     // 本轮同一标签有成功样本时，优先使用它，避免重叠区间误发坏品质。
     std::unordered_set<std::string> successfulTags;
-    std::unordered_map<std::string, uint32_t> failures;
+    // 区间失败延后到轮末处理，必须保留实际失败事务的序号。
+    struct PollFailure {
+      uint32_t flags = 0;
+      uint64_t order = 0;
+    };
+    std::unordered_map<std::string, PollFailure> failures;
+    const auto markFailed = [&](const std::string& tag, uint32_t flags) {
+      auto& failure = failures[tag];
+      failure.flags |= flags;
+      failure.order = order;
+    };
     successfulTags.reserve(registerPoints.size());
 
     for (const auto& block : config.read_plan().blocks()) {
@@ -3093,7 +3206,7 @@ void LinkManager::pollLoop(std::string connName,
       };
       const auto markBlockFailed = [&](uint32_t flags) {
         for (const auto& point : registerPoints) {
-          if (isCovered(point)) failures[point.tag] |= flags;
+          if (isCovered(point)) markFailed(point.tag, flags);
         }
       };
       LOG_DEBUG("ModbusRTU 轮询区间抄读: conn_name={}, start={}, quantity={}",
@@ -3152,7 +3265,7 @@ void LinkManager::pollLoop(std::string connName,
           uint32_t raw = 0;
           if (point.regCount == 1) {
             if (offset >= values.size()) {
-              failures[point.tag] |= kSampleInvalid;
+              markFailed(point.tag, kSampleInvalid);
               updateLastError(connName, std::string(registerName) + "地址溢出");
               LOG_WARNING("ModbusRTU 轮询区间解码越界: conn_name={}, tag={}, offset={}",
                           connName,
@@ -3167,7 +3280,7 @@ void LinkManager::pollLoop(std::string connName,
             raw = value;
           } else if (point.regCount == 2) {
             if (offset + 1 >= values.size()) {
-              failures[point.tag] |= kSampleInvalid;
+              markFailed(point.tag, kSampleInvalid);
               updateLastError(connName, std::string(registerName) + "地址溢出");
               LOG_WARNING("ModbusRTU 轮询区间解码越界: conn_name={}, tag={}, offset={}",
                           connName,
@@ -3177,7 +3290,7 @@ void LinkManager::pollLoop(std::string connName,
             }
             raw = decodeUint32(values[offset], values[offset + 1], point.wordOrder, point.byteOrder);
           } else {
-            failures[point.tag] |= kSampleInvalid;
+            markFailed(point.tag, kSampleInvalid);
             updateLastError(connName, "寄存器 BOOL 点位 reg_count 不支持");
             LOG_WARNING("ModbusRTU 轮询区间寄存器BOOL点位 reg_count 不支持: conn_name={}, tag={}", connName, point.tag);
             continue;
@@ -3190,136 +3303,21 @@ void LinkManager::pollLoop(std::string connName,
                     point.bitIndex.has_value() ? std::to_string(point.bitIndex.value()) : "-",
                     point.enumValue.has_value() ? std::to_string(point.enumValue.value()) : "-",
                     bitValue);
-          acceptSample(point.tag, bitValue, point.deadband, tsMs);
-          successfulTags.insert(point.tag);
-          matchedPoints += 1;
-          roundSuccessCount += 1;
-          continue;
-        }
-        if (point.type == ModbusRTUProto::DATA_TYPE_UINT16) {
-          if (offset >= values.size()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, std::string(registerName) + "地址溢出");
-            LOG_WARNING("ModbusRTU 轮询区间解码越界: conn_name={}, tag={}, offset={}",
-                        connName,
-                        point.tag,
-                        offset);
-            continue;
-          }
-          uint16_t value = values[offset];
-          if (point.byteOrder == ModbusRTUProto::BYTE_ORDER_BA) {
-            value = swapWordBytes(value);
-          }
-          LOG_DEBUG("ModbusRTU 读取UINT16寄存器: conn_name={}, tag={}, raw={}, byte_order={}",
-                    connName,
-                    point.tag,
-                    value,
-                    static_cast<int>(point.byteOrder));
-          status = assignEngineeringFromRaw(
-              value, point.scale, point.offset, &engValue);
-          if (!status.ok()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, status.error_message());
-            LOG_WARNING("ModbusRTU 轮询区间工程量换算失败: conn_name={}, tag={}, 原因={}",
-                        connName, point.tag, status.error_message());
-            continue;
-          }
-        } else if (point.type == ModbusRTUProto::DATA_TYPE_INT16) {
-          if (offset >= values.size()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, std::string(registerName) + "地址溢出");
-            LOG_WARNING("ModbusRTU 轮询区间解码越界: conn_name={}, tag={}, offset={}",
-                        connName,
-                        point.tag,
-                        offset);
-            continue;
-          }
-          const int16_t value = decodeInt16(values[offset], point.byteOrder);
-          LOG_DEBUG("ModbusRTU 读取INT16寄存器: conn_name={}, tag={}, raw={}, byte_order={}",
-                    connName,
-                    point.tag,
-                    value,
-                    static_cast<int>(point.byteOrder));
-          status = assignEngineeringFromRaw(
-              value, point.scale, point.offset, &engValue);
-          if (!status.ok()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, status.error_message());
-            LOG_WARNING("ModbusRTU 轮询区间工程量换算失败: conn_name={}, tag={}, 原因={}",
-                        connName, point.tag, status.error_message());
-            continue;
-          }
-        } else if (point.type == ModbusRTUProto::DATA_TYPE_UINT32) {
-          if (offset + 1 >= values.size()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, std::string(registerName) + "地址溢出");
-            LOG_WARNING("ModbusRTU 轮询区间解码越界: conn_name={}, tag={}, offset={}",
-                        connName,
-                        point.tag,
-                        offset);
-            continue;
-          }
-          const uint16_t first = values[offset];
-          const uint16_t second = values[offset + 1];
-          const uint32_t raw = decodeUint32(first, second, point.wordOrder, point.byteOrder);
-          LOG_DEBUG("ModbusRTU 读取UINT32寄存器: conn_name={}, tag={}, raw={}, reg0={}, reg1={}, word_order={}, byte_order={}",
-                    connName,
-                    point.tag,
-                    raw,
-                    first,
-                    second,
-                    static_cast<int>(point.wordOrder),
-                    static_cast<int>(point.byteOrder));
-          status = assignEngineeringFromRaw(
-              raw, point.scale, point.offset, &engValue);
-          if (!status.ok()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, status.error_message());
-            LOG_WARNING("ModbusRTU 轮询区间工程量换算失败: conn_name={}, tag={}, 原因={}",
-                        connName, point.tag, status.error_message());
-            continue;
-          }
-        } else if (point.type == ModbusRTUProto::DATA_TYPE_INT32) {
-          if (offset + 1 >= values.size()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, std::string(registerName) + "地址溢出");
-            LOG_WARNING("ModbusRTU 轮询区间解码越界: conn_name={}, tag={}, offset={}",
-                        connName,
-                        point.tag,
-                        offset);
-            continue;
-          }
-          const uint16_t first = values[offset];
-          const uint16_t second = values[offset + 1];
-          const int32_t raw = decodeInt32(first, second, point.wordOrder, point.byteOrder);
-          LOG_DEBUG("ModbusRTU 读取INT32寄存器: conn_name={}, tag={}, raw={}, reg0={}, reg1={}, word_order={}, byte_order={}",
-                    connName,
-                    point.tag,
-                    raw,
-                    first,
-                    second,
-                    static_cast<int>(point.wordOrder),
-                    static_cast<int>(point.byteOrder));
-          status = assignEngineeringFromRaw(
-              raw, point.scale, point.offset, &engValue);
-          if (!status.ok()) {
-            failures[point.tag] |= kSampleInvalid;
-            updateLastError(connName, status.error_message());
-            LOG_WARNING("ModbusRTU 轮询区间工程量换算失败: conn_name={}, tag={}, 原因={}",
-                        connName, point.tag, status.error_message());
-            continue;
-          }
+          acceptPoll(point.tag, bitValue, point.deadband, tsMs);
         } else {
-          failures[point.tag] |= kSampleInvalid;
-          updateLastError(connName, "寄存器点位类型不支持");
-          LOG_WARNING("ModbusRTU 轮询区间点位类型不支持: conn_name={}, tag={}", connName, point.tag);
-          continue;
+          status = decodeNumericRegister(connName, point, values, offset, &engValue);
+          if (!status.ok()) {
+            markFailed(point.tag, kSampleInvalid);
+            updateLastError(connName, status.error_message());
+            LOG_WARNING("ModbusRTU 轮询区间数值解码失败: conn_name={}, tag={}, 原因={}",
+                        connName, point.tag, status.error_message());
+            continue;
+          }
+          acceptPoll(point.tag, engValue, point.deadband, tsMs);
         }
-        // 工程量已成功解析，平台上报或死区过滤不影响现场通信健康统计。
-        matchedPoints += 1;
-        roundSuccessCount += 1;
-        acceptSample(point.tag, engValue, point.deadband, tsMs);
         successfulTags.insert(point.tag);
+        ++matchedPoints;
+        ++roundSuccessCount;
       }
 
       if (matchedPoints == 0) {
@@ -3330,8 +3328,8 @@ void LinkManager::pollLoop(std::string connName,
       }
     }
 
-    for (const auto& [tag, flags] : failures) {
-      if (!successfulTags.contains(tag)) rejectSample(tag, flags);
+    for (const auto& [tag, failure] : failures) {
+      if (!successfulTags.contains(tag)) rejectSample(tag, failure.flags, failure.order);
     }
 
     for (const auto& point : coilPoints) {
@@ -3345,9 +3343,9 @@ void LinkManager::pollLoop(std::string connName,
       if (stopToken.stop_requested()) break;
       if (status.ok()) {
         roundSuccessCount += 1;
-        acceptSample(point.tag, value, point.deadband, sampleTimeMs());
+        acceptPoll(point.tag, value, point.deadband, sampleTimeMs());
       } else {
-        rejectSample(point.tag, readFailureFlags(status));
+        rejectSample(point.tag, readFailureFlags(status), order);
         updateLastError(connName, status.error_message());
         LOG_WARNING("ModbusRTU 轮询点失败: conn_name={}, tag={}, 原因={}", connName, point.tag, status.error_message());
       }

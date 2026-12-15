@@ -2,6 +2,7 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
@@ -25,6 +26,12 @@ constexpr const char* kAppName = "AGVC";
 constexpr const char* kAppTypeUart = "uartManager";
 constexpr char kHexDigits[] = "0123456789ABCDEF";
 constexpr size_t kMaxWriteMultipleRegistersQuantity = 123;
+
+std::string_view priorityName(BusPriority priority) {
+  if (priority == BusPriority::AgcControl) return "有功控制";
+  if (priority == BusPriority::AgcFeedback) return "有功反馈";
+  return "普通读写";
+}
 
 std::string statusToMessage(int32_t statusCode) {
   switch (statusCode) {
@@ -53,40 +60,40 @@ public:
   Transaction(const Transaction &) = delete;
   Transaction &operator=(const Transaction &) = delete;
 
-  grpc::Status acquire(const BusTarget *read = nullptr) {
+  grpc::Status acquire(const BusTarget &target, bool read) {
+    const auto start = std::chrono::steady_clock::now();
     std::unique_lock lock(bus_.mu_);
-    // 已经通知的队首还未拿回锁时，新请求也必须排队。
-    if (bus_.inFlight_ || !bus_.waiters_.empty()) {
-      auto &queue = bus_.waiters_;
+    // 已经通知的节点还未拿回锁时，新请求也必须排队。
+    if (bus_.inFlight_ || bus_.granted_) {
+      queued_ = &bus_.queueFor(target.priority);
+      auto &queue = queued_->waiters;
       const auto ticket = queue.emplace(queue.end());
       auto &waiting = read ? bus_.waitingReads_ : bus_.waitingWrites_;
       ++waiting;
-      const auto available = [&] { return !bus_.inFlight_ && ticket == queue.begin(); };
-      // stop_token 只通知本节点，避免停止一条连接时唤醒整条总线并打乱顺序。
+      const auto available = [&] { return bus_.granted_ == &*ticket; };
+      const auto withdraw = [&] {
+        if (available()) bus_.granted_ = nullptr;
+        --waiting;
+        queue.erase(ticket);
+      };
       try {
-        if (read) {
-          ticket->wait(lock, read->stopToken, available);
+        if (target.stopToken.stop_possible()) {
+          ticket->wait(lock, target.stopToken, available);
         } else {
           ticket->wait(lock, available);
         }
       } catch (...) {
-        --waiting;
-        queue.erase(ticket);
-        if (!bus_.inFlight_) bus_.wakeNextLocked();
+        withdraw();
+        bus_.wakeNextLocked();
         throw;
       }
-      --waiting;
-      queue.erase(ticket);
+      withdraw();
     }
-    // 停止和总线释放可能同时发生；若本次不再占用，仍需唤醒下一笔。
-    if (read && read->stopToken.stop_requested()) {
-      if (!bus_.inFlight_) bus_.wakeNextLocked();
-      const auto reads = bus_.waitingReads_;
-      const auto writes = bus_.waitingWrites_;
+    // 被选中与撤销可能同时发生。未提交的事务让出机会，不消耗额度。
+    if (target.stopToken.stop_requested()) {
+      bus_.wakeNextLocked();
       lock.unlock();
-      LOG_DEBUG("ModbusRTU MQTT 取消轮询后保留原队列: serial_port={}, 排队读={}, 排队写={}",
-                bus_.config_.serial_port(), reads, writes);
-      return bus_.cancelledRead(*read);
+      return bus_.cancelledBeforeSend(target);
     }
     auto status = bus_.ensureOpenLocked();
     if (!status.ok()) {
@@ -95,8 +102,28 @@ public:
     }
     bus_.inFlight_ = true;
     acquired_ = true;
+    waitUs_ = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     return grpc::Status::OK;
   }
+
+  // 组帧后再次检查替换或停止。此处提交后不再检查停止信号，超时也算一笔事务。
+  bool commit(const BusTarget &target) {
+    std::lock_guard lock(bus_.mu_);
+    if (target.stopToken.stop_requested()) return false;
+    if (target.expectedWriteOrder && target.lastWriteOrder &&
+        target.lastWriteOrder->load() != target.expectedWriteOrder) return false;
+    if (queued_) ++queued_->served;
+    auto& counters = bus_.queueFor(target.priority);
+    ++counters.submitted;
+    counters.longestWaitUs = std::max(counters.longestWaitUs, waitUs_);
+    order_ = ++bus_.lastTransactionOrder_;
+    if (target.transactionOrder) *target.transactionOrder = order_;
+    if (target.lastWriteOrder && !target.expectedWriteOrder) target.lastWriteOrder->store(order_);
+    return true;
+  }
+
+  int64_t waitUs() const { return waitUs_; }
+  uint64_t order() const { return order_; }
 
   ~Transaction() {
     if (!acquired_) return;
@@ -107,20 +134,45 @@ public:
 
 private:
   MqttBus &bus_;
+  WaitQueue *queued_ = nullptr;
+  int64_t waitUs_ = 0;
+  uint64_t order_ = 0;
   bool acquired_ = false;
 };
 
-void MqttBus::wakeNextLocked() {
-  if (!waiters_.empty()) {
-    waiters_.front().notify_one();
-  } else {
-    drained_.notify_all();
-  }
+MqttBus::WaitQueue &MqttBus::queueFor(BusPriority priority) {
+  if (priority == BusPriority::AgcControl) return controlQueue_;
+  if (priority == BusPriority::AgcFeedback) return feedbackQueue_;
+  return normalQueue_;
 }
 
-grpc::Status MqttBus::cancelledRead(const BusTarget &target) const {
-  LOG_DEBUG("ModbusRTU MQTT 轮询停止，撤销未发出的读请求: conn_name={}, serial_port={}, device_id={}",
-            target.connName, config_.serial_port(), target.deviceId);
+void MqttBus::wakeNextLocked() {
+  if (inFlight_ || granted_) return;
+  WaitQueue *const queues[] = {&controlQueue_, &feedbackQueue_, &normalQueue_};
+  const auto grant = [&] {
+    for (auto *queue : queues) {
+      if (queue->waiters.empty() || queue->served >= queue->quota) continue;
+      granted_ = &queue->waiters.front();
+      granted_->notify_one();
+      return true;
+    }
+    return false;
+  };
+  if (grant()) return;
+  // 所有非空队列的额度已用完，立即开启下一轮。完全空闲时也重置额度。
+  for (auto *queue : queues) queue->served = 0;
+  if (!grant()) drained_.notify_all();
+}
+
+grpc::Status MqttBus::cancelledBeforeSend(const BusTarget &target) const {
+  LOG_DEBUG("ModbusRTU MQTT 撤销未提交事务: conn_name={}, serial_port={}, device_id={}, 类别={}",
+            target.connName, config_.serial_port(), target.deviceId, priorityName(target.priority));
+  if (target.priority == BusPriority::AgcControl) {
+    return {grpc::StatusCode::CANCELLED, "旧有功设点已撤销，未发送 MQTT 串口写请求"};
+  }
+  if (target.priority == BusPriority::AgcFeedback) {
+    return {grpc::StatusCode::CANCELLED, "有功反馈已撤销，未发送 MQTT 串口读请求"};
+  }
   return {grpc::StatusCode::CANCELLED, "轮询已停止，未发送 MQTT 串口读请求"};
 }
 
@@ -135,26 +187,20 @@ grpc::Status MqttBus::Open() {
 
 void MqttBus::Close() {
   std::unique_lock lock(mu_);
-  drained_.wait(lock, [this] { return !inFlight_ && waiters_.empty(); });
+  drained_.wait(lock, [this] { return !inFlight_ && waitingReads_ == 0 && waitingWrites_ == 0; });
   if (!opened_) {
     return;
   }
   opened_ = false;
-  LOG_INFO("ModbusRTU MQTT 串口总线已关闭: conn_name={}, serial_port={}",
-           config_.conn_name(),
-           config_.serial_port());
+  LOG_INFO("ModbusRTU MQTT 串口总线已关闭: conn_name={}, serial_port={}, 有功控制={}, 关联回读={}, 普通读写={}, 最长排队微秒(控制/回读/普通)={}/{}/{}",
+           config_.conn_name(), config_.serial_port(), controlQueue_.submitted, feedbackQueue_.submitted,
+           normalQueue_.submitted, controlQueue_.longestWaitUs, feedbackQueue_.longestWaitUs, normalQueue_.longestWaitUs);
 }
 
 grpc::Status MqttBus::ReadCoil(BusTarget target, uint16_t address, bool* out) {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
-  Transaction transaction(*this);
-  auto status = transaction.acquire(&target);
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -165,8 +211,9 @@ grpc::Status MqttBus::ReadCoil(BusTarget target, uint16_t address, bool* out) {
   frame.push_back(0x01);
   SerialBus::appendCrc(&frame);
 
+  Transaction transaction(*this);
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(target, frame, &responseFrame);
+  auto status = sendFrame(transaction, target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
@@ -210,12 +257,6 @@ grpc::Status MqttBus::ReadHoldingRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "quantity 不能为空");
   }
 
-  Transaction transaction(*this);
-  auto status = transaction.acquire(&target);
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -226,8 +267,9 @@ grpc::Status MqttBus::ReadHoldingRegisters(BusTarget target,
   frame.push_back(static_cast<uint8_t>(quantity & 0xFF));
   SerialBus::appendCrc(&frame);
 
+  Transaction transaction(*this);
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(target, frame, &responseFrame);
+  auto status = sendFrame(transaction, target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
@@ -275,11 +317,6 @@ grpc::Status MqttBus::ReadInputRegister(BusTarget target, uint16_t address, uint
 }
 
 grpc::Status MqttBus::WriteSingleCoil(BusTarget target, uint16_t address, bool value) {
-  Transaction transaction(*this);
-  auto status = transaction.acquire();
-  if (!status.ok()) {
-    return status;
-  }
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -291,8 +328,9 @@ grpc::Status MqttBus::WriteSingleCoil(BusTarget target, uint16_t address, bool v
   SerialBus::appendCrc(&frame);
   LOG_INFO("ModbusRTU MQTT 写单线圈请求: conn_name={}, serial_port={}, device_id={}, 地址={}, 值={}, 报文={}",
            target.connName, config_.serial_port(), target.deviceId, address, value, bytesToHex(frame));
+  Transaction transaction(*this);
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(target, frame, &responseFrame);
+  auto status = sendFrame(transaction, target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
@@ -310,12 +348,6 @@ grpc::Status MqttBus::ReadInputRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "quantity 不能为空");
   }
 
-  Transaction transaction(*this);
-  auto status = transaction.acquire(&target);
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -326,8 +358,9 @@ grpc::Status MqttBus::ReadInputRegisters(BusTarget target,
   frame.push_back(static_cast<uint8_t>(quantity & 0xFF));
   SerialBus::appendCrc(&frame);
 
+  Transaction transaction(*this);
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(target, frame, &responseFrame);
+  auto status = sendFrame(transaction, target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
@@ -359,12 +392,6 @@ grpc::Status MqttBus::ReadInputRegisters(BusTarget target,
 }
 
 grpc::Status MqttBus::WriteSingleRegister(BusTarget target, uint16_t address, uint16_t value) {
-  Transaction transaction(*this);
-  auto status = transaction.acquire();
-  if (!status.ok()) {
-    return status;
-  }
-
   std::vector<uint8_t> frame;
   frame.reserve(8);
   frame.push_back(target.deviceId);
@@ -375,8 +402,9 @@ grpc::Status MqttBus::WriteSingleRegister(BusTarget target, uint16_t address, ui
   frame.push_back(static_cast<uint8_t>(value & 0xFF));
   SerialBus::appendCrc(&frame);
 
+  Transaction transaction(*this);
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(target, frame, &responseFrame);
+  auto status = sendFrame(transaction, target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
@@ -393,11 +421,6 @@ grpc::Status MqttBus::WriteMultipleRegisters(BusTarget target,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "写多寄存器数量不能超过 123");
   }
 
-  Transaction transaction(*this);
-  auto status = transaction.acquire();
-  if (!status.ok()) {
-    return status;
-  }
   const auto quantity = static_cast<uint16_t>(values.size());
 
   std::vector<uint8_t> frame;
@@ -415,8 +438,9 @@ grpc::Status MqttBus::WriteMultipleRegisters(BusTarget target,
   }
   SerialBus::appendCrc(&frame);
 
+  Transaction transaction(*this);
   std::vector<uint8_t> responseFrame;
-  status = sendFrame(target, frame, &responseFrame);
+  auto status = sendFrame(transaction, target, frame, &responseFrame);
   if (!status.ok()) {
     return status;
   }
@@ -444,10 +468,27 @@ grpc::Status MqttBus::ensureOpenLocked() {
   return grpc::Status::OK;
 }
 
-grpc::Status MqttBus::sendFrame(BusTarget target, const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame) {
+grpc::Status MqttBus::sendFrame(Transaction &transaction, BusTarget target,
+                               const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame) {
+  if (target.transactionOrder) *target.transactionOrder = 0;
   if (outFrame == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "outFrame 为空");
   }
+  if (frame.size() < 2) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "RTU 请求缺少设备地址或功能码");
+  }
+
+  const bool read = frame[1] == kFunctionReadCoils || frame[1] == kFunctionReadHoldingRegisters ||
+                    frame[1] == kFunctionReadInputRegisters;
+  // 优先级来自业务关联，功能码只用于校验方向。普通写即使收到停止信号也必须排空。
+  if (read) {
+    if (target.priority != BusPriority::AgcFeedback) target.priority = BusPriority::Normal;
+  } else if (target.priority != BusPriority::AgcControl) {
+    target.priority = BusPriority::Normal;
+    target.stopToken = {};
+  }
+  auto status = transaction.acquire(target, read);
+  if (!status.ok()) return status;
 
   const auto token = std::to_string(tokenCounter_.fetch_add(1, std::memory_order_relaxed) + 1);
   boost::json::object requestObj;
@@ -471,31 +512,29 @@ grpc::Status MqttBus::sendFrame(BusTarget target, const std::vector<uint8_t>& fr
   const auto requestJson = boost::json::serialize(requestObj);
   const auto reqTopic = requestTopic();
   const auto respTopic = responseTopic();
-  const auto logContext = std::format("conn_name={}, serial_port={}, device_id={}",
-                                      target.connName, config_.serial_port(), target.deviceId);
   std::string responsePayload;
   std::string error;
-  // 组帧期间也可能发生停止，提交前最后检查一次。提交后始终等到应答或原超时。
-  if (target.stopToken.stop_requested() && frame.size() >= 2 &&
-      (frame[1] == kFunctionReadCoils || frame[1] == kFunctionReadHoldingRegisters ||
-       frame[1] == kFunctionReadInputRegisters)) {
-    return cancelledRead(target);
-  }
-  LOG_INFO("ModbusRTU MQTT UART 请求发送: {}, 请求主题={}, 响应主题={}, RTU报文={}",
+  const auto logContext = std::format("conn_name={}, serial_port={}, device_id={}",
+                                      target.connName, config_.serial_port(), target.deviceId);
+  if (!transaction.commit(target)) return cancelledBeforeSend(target);
+  LOG_INFO("ModbusRTU MQTT UART 请求发送: {}, 类别={}, 串口序号={}, 排队耗时={}微秒, 请求主题={}, 响应主题={}, RTU报文={}",
            logContext,
+           priorityName(target.priority),
+           transaction.order(),
+           transaction.waitUs(),
            reqTopic,
            respTopic,
            bytesToHex(frame));
   LOG_INFO("ModbusRTU MQTT UART 请求报文: {}, payload={}", logContext, requestJson);
-  auto status = client_->RequestAndWait(reqTopic,
-                                        respTopic,
-                                        requestJson,
-                                        config_.request_timeout_ms(),
-                                        0,
-                                        0,
-                                        "token",
-                                        &responsePayload,
-                                        &error);
+  status = client_->RequestAndWait(reqTopic,
+                                   respTopic,
+                                   requestJson,
+                                   config_.request_timeout_ms(),
+                                   0,
+                                   0,
+                                   "token",
+                                   &responsePayload,
+                                   &error);
   if (!status.ok()) {
     LOG_ERROR("ModbusRTU MQTT UART 请求失败: {}, 原因={}", logContext, error);
     return status;

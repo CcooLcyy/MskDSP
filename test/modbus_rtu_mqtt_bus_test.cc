@@ -1,15 +1,26 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <stop_token>
+#include <string>
+#include <vector>
 
 #include "support/ModbusRtuMqttBus.hpp"
 
 namespace {
 using namespace std::chrono_literals;
+using ModbusRTU::BusPriority;
 using ModbusRTU::BusTarget;
 using ModbusRTU::MqttBusTestAccess;
+
+// 断言提前返回时先放行应答，再析构持有排队任务的 future。
+struct ReleaseBeforeJoin {
+  ModbusRTU::BlockingMqtt &mqtt;
+  ~ReleaseBeforeJoin() { mqtt.ReleaseAll(); }
+};
 
 ModbusRTUProto::LinkConfig MakeConfig() {
   ModbusRTUProto::LinkConfig config;
@@ -34,6 +45,29 @@ protected:
     ASSERT_TRUE(bus.Open().ok());
   }
 
+  // 单口顺序测试用不同站号标记每笔请求，方便核对真实提交顺序。
+  auto StartRequest(uint8_t id, bool write, BusPriority priority, std::stop_token stop = {}) {
+    BusTarget target{id, "调度测试", stop, priority};
+    target.transactionOrder = &orders[id];
+    return std::async(std::launch::async, [this, target, write] {
+      if (write) return bus.WriteSingleRegister(target, 10, 42);
+      uint16_t value = 0;
+      return bus.ReadInputRegister(target, 20, &value);
+    });
+  }
+
+  void ExpectOrder(const std::vector<uint8_t> &expected) {
+    const auto frames = mqtt.Frames();
+    ASSERT_EQ(frames.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(frames[i][0], expected[i]);
+      EXPECT_EQ(orders[expected[i]], i + 1);
+    }
+    EXPECT_EQ(mqtt.PeakInFlight(), 1u);
+    EXPECT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, 0));
+  }
+
+  std::array<uint64_t, 256> orders{};
   ModbusRTU::BlockingMqtt mqtt;
   ModbusRTU::MqttClient client{"ModbusRTU"};
   ModbusRTU::MqttBus bus{MakeConfig(), &client};
@@ -193,7 +227,148 @@ TEST_F(ModbusRtuMqttBusTest, CloseWaitsForCurrentWriteAndTimeoutReleasesBus) {
   mqtt.TimeoutNext();
   uint16_t value = 0;
   EXPECT_EQ(bus.ReadHoldingRegister(1, 0, &value).error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
-  EXPECT_TRUE(bus.ReadHoldingRegister(1, 0, &value).ok());
+  // 前两笔没有请求返回序号，仍须计入同口顺序，包括超时的一笔。
+  BusTarget last{1};
+  last.transactionOrder = &orders[1];
+  EXPECT_TRUE(bus.ReadHoldingRegister(last, 0, &value).ok());
+  EXPECT_EQ(orders[1], 3u);
   EXPECT_EQ(value, 1);
+}
+
+// 三类持续积压时按 8、4、2 调度，普通读写共享原顺序，空类不阻塞剩余事务。
+TEST_F(ModbusRtuMqttBusTest, AgcBurstsReserveTurnsForFeedbackAndNormalTraffic) {
+  std::vector<std::future<grpc::Status>> requests;
+  ReleaseBeforeJoin cleanup{mqtt};
+  requests.push_back(StartRequest(50, false, BusPriority::Normal));
+  ASSERT_TRUE(mqtt.WaitForCalls(1));
+  for (uint8_t i = 1; i <= 3; ++i) {
+    requests.push_back(StartRequest(40 + i, i == 2, BusPriority::Normal));
+    ASSERT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, i));
+  }
+  for (uint8_t i = 1; i <= 5; ++i) {
+    requests.push_back(StartRequest(20 + i, false, BusPriority::AgcFeedback));
+    ASSERT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, 0, i, 3));
+  }
+  for (uint8_t i = 1; i <= 10; ++i) {
+    requests.push_back(StartRequest(i, true, BusPriority::AgcControl));
+    ASSERT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, i, 5, 3));
+  }
+  EXPECT_TRUE(MqttBusTestAccess::WaitForWaiters(bus, 7, 11));
+  mqtt.ReleaseAll();
+  for (auto &request : requests) ASSERT_TRUE(request.get().ok());
+  ExpectOrder({50, 1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 41, 42, 9, 10, 25, 43});
+}
+
+// 替换旧设点可撤销未提交的控制和反馈，不能中断已提交控制或普通写，控制超时后继续放行。
+TEST_F(ModbusRtuMqttBusTest, OnlyPendingAgcTransactionsCanBeSuperseded) {
+  std::stop_source superseded;
+  const auto token = superseded.get_token();
+  orders.fill(99);
+  std::array<std::future<grpc::Status>, 8> calls;
+  ReleaseBeforeJoin cleanup{mqtt};
+  calls[1] = StartRequest(1, true, BusPriority::AgcControl, token);
+  ASSERT_TRUE(mqtt.WaitForCalls(1));
+  calls[2] = StartRequest(2, true, BusPriority::Normal, token);
+  ASSERT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, 1));
+  calls[3] = StartRequest(3, false, BusPriority::Normal);
+  calls[4] = StartRequest(4, true, BusPriority::AgcControl, token);
+  calls[6] = StartRequest(6, false, BusPriority::AgcFeedback, token);
+  ASSERT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, 1, 1, 2));
+  calls[5] = StartRequest(5, true, BusPriority::AgcControl);
+  calls[7] = StartRequest(7, false, BusPriority::AgcFeedback);
+  ASSERT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, 2, 2, 2));
+  superseded.request_stop();
+  for (auto id : {4, 6}) {
+    ASSERT_EQ(calls[id].wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(calls[id].get().error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_EQ(orders[id], 0u);
+  }
+  EXPECT_EQ(calls[1].wait_for(0ms), std::future_status::timeout);
+  EXPECT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(bus, 1, 1, 2));
+  EXPECT_EQ(mqtt.Frames().size(), 1u);
+  mqtt.TimeoutNext();
+  mqtt.ReleaseAll();
+  EXPECT_EQ(calls[5].get().error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+  for (auto id : {1, 2, 3, 7}) EXPECT_TRUE(calls[id].get().ok());
+  BusTarget old{8, "过期的多寄存器设点", token, BusPriority::AgcControl};
+  old.transactionOrder = &orders[8];
+  EXPECT_EQ(bus.WriteMultipleRegisters(old, 10, {1, 2}).error_code(), grpc::StatusCode::CANCELLED);
+  EXPECT_EQ(orders[8], 0u);
+  ExpectOrder({1, 5, 7, 2, 3});
+  EXPECT_EQ(MqttBusTestAccess::Submitted(bus, BusPriority::AgcControl), 2u);
+  EXPECT_EQ(MqttBusTestAccess::Submitted(bus, BusPriority::AgcFeedback), 1u);
+  EXPECT_EQ(MqttBusTestAccess::Submitted(bus, BusPriority::Normal), 2u);
+}
+
+// 六口共用 MQTT 客户端，每口两条任务覆盖 25 台读写；暂不放行第六口时其余五口仍能各发一笔控制。
+TEST_F(ModbusRtuMqttBusTest, SixPortsAdvanceIndependentlyWithTwentyFiveDevicesEach) {
+  constexpr size_t ports = 6;
+  constexpr uint8_t devices = 25;
+  std::array<std::unique_ptr<ModbusRTU::MqttBus>, ports> buses;
+  std::vector<std::future<grpc::Status>> workers;
+  ReleaseBeforeJoin cleanup{mqtt};
+  const auto portName = [](size_t i) { return "RS485-" + std::to_string(i + 1); };
+  for (size_t i = 0; i < ports; ++i) {
+    auto config = MakeConfig();
+    config.set_serial_port(portName(i));
+    buses[i] = std::make_unique<ModbusRTU::MqttBus>(config, &client);
+    ASSERT_TRUE(buses[i]->Open().ok());
+    workers.push_back(std::async(std::launch::async, [port = buses[i].get()] {
+      for (uint8_t id = 1; id <= devices; ++id) {
+        uint16_t sample = 0;
+        auto status = port->ReadHoldingRegister(id, 10, &sample);
+        if (!status.ok()) return status;
+      }
+      return grpc::Status::OK;
+    }));
+    ASSERT_TRUE(mqtt.WaitForCalls(i + 1));
+  }
+  for (auto &busPtr : buses) {
+    workers.push_back(std::async(std::launch::async, [port = busPtr.get()] {
+      for (uint8_t id = 1; id <= devices; ++id) {
+        auto status = port->WriteSingleRegister({id, "有功设点", {}, BusPriority::AgcControl}, 20, id);
+        if (!status.ok()) return status;
+        uint16_t measured = 0;
+        status = port->ReadInputRegister({id, "有功量测", {}, BusPriority::AgcFeedback}, 30, &measured);
+        if (!status.ok()) return status;
+      }
+      return grpc::Status::OK;
+    }));
+    ASSERT_TRUE(MqttBusTestAccess::WaitForPriorityWaiters(*busPtr, 1, 0, 0));
+  }
+  mqtt.Release(ports - 1);
+  ASSERT_TRUE(mqtt.WaitForCalls(2 * ports - 1));
+  for (size_t i = 0; i < ports; ++i) {
+    const auto frames = mqtt.Frames(portName(i));
+    ASSERT_EQ(frames.size(), i == ports - 1 ? 1u : 2u);
+    if (frames.size() == 2) EXPECT_EQ(frames[1][1], 0x06);
+  }
+  mqtt.ReleaseAll();
+  for (auto &worker : workers) ASSERT_TRUE(worker.get().ok());
+  EXPECT_EQ(mqtt.PeakInFlight(), ports);
+  EXPECT_EQ(mqtt.PeakInFlightPerPort(), 1u);
+  for (size_t i = 0; i < ports; ++i) {
+    const auto frames = mqtt.Frames(portName(i));
+    ASSERT_EQ(frames.size(), 3u * devices);
+    size_t reads = 0, writes = 0, feedback = 0;
+    for (const auto &frame : frames) {
+      if (frame[1] == 0x03) {
+        EXPECT_EQ(frame[0], ++reads);
+      } else if (frame[1] == 0x06) {
+        EXPECT_EQ(writes, feedback);
+        EXPECT_EQ(frame[0], ++writes);
+      } else {
+        EXPECT_EQ(frame[1], 0x04);
+        EXPECT_EQ(frame[0], ++feedback);
+        EXPECT_EQ(feedback, writes);
+      }
+    }
+    EXPECT_EQ(reads, devices);
+    EXPECT_EQ(writes, devices);
+    EXPECT_EQ(feedback, devices);
+    EXPECT_EQ(MqttBusTestAccess::Submitted(*buses[i], BusPriority::AgcControl), writes);
+    EXPECT_EQ(MqttBusTestAccess::Submitted(*buses[i], BusPriority::AgcFeedback), feedback);
+    EXPECT_EQ(MqttBusTestAccess::Submitted(*buses[i], BusPriority::Normal), reads);
+  }
 }
 }  // 命名空间结束

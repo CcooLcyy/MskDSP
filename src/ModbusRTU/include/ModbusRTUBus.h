@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <format>
 #include <stop_token>
@@ -24,14 +25,24 @@ inline bool IsReadExceptionStatus(const grpc::Status& status) {
          status.error_details() == kReadExceptionDetails;
 }
 
+// 仅 MQTT 透传使用业务优先级。未关联的读写共用普通队列。
+enum class BusPriority { Normal, AgcControl, AgcFeedback };
+
 struct BusTarget {
-  BusTarget(uint8_t deviceId, std::string_view connName = {}, std::stop_token stopToken = {})
-      : deviceId(deviceId), connName(connName), stopToken(std::move(stopToken)) {}
+  BusTarget(uint8_t deviceId, std::string_view connName = {}, std::stop_token stopToken = {},
+            BusPriority priority = BusPriority::Normal)
+      : deviceId(deviceId), connName(connName), stopToken(std::move(stopToken)), priority(priority) {}
 
   uint8_t deviceId;
   std::string_view connName;
-  // 仅用于撤销尚未提交的轮询读；不能中断已提交的事务或已接收的写命令。
+  // MQTT 透传允许撤销尚未提交的读和可替换的有功设点，普通写及在途事务不受影响。
   std::stop_token stopToken;
+  BusPriority priority;
+  // 仅在同步调用内写入 MQTT 串口提交顺序，未发送为 0；直连串口不填写。
+  uint64_t *transactionOrder = nullptr;
+  // 同一写点的同步和订阅写共用提交序号。回读只有在写点未被再次写入时才可提交。
+  std::atomic<uint64_t> *lastWriteOrder = nullptr;
+  uint64_t expectedWriteOrder = 0;
 };
 
 class Bus {

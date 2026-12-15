@@ -45,10 +45,20 @@ public:
 private:
   friend struct MqttBusTestAccess;
   class Transaction;
+  struct WaitQueue {
+    explicit WaitQueue(std::size_t limit) : quota(limit) {}
+    const std::size_t quota;
+    std::size_t served = 0;
+    uint64_t submitted = 0;
+    int64_t longestWaitUs = 0;
+    std::list<std::condition_variable_any> waiters;
+  };
+  WaitQueue &queueFor(BusPriority priority);
   void wakeNextLocked();
-  grpc::Status cancelledRead(const BusTarget &target) const;
+  grpc::Status cancelledBeforeSend(const BusTarget &target) const;
   grpc::Status ensureOpenLocked();
-  grpc::Status sendFrame(BusTarget target, const std::vector<uint8_t>& frame, std::vector<uint8_t>* outFrame);
+  grpc::Status sendFrame(Transaction &transaction, BusTarget target, const std::vector<uint8_t>& frame,
+                         std::vector<uint8_t>* outFrame);
   grpc::Status parseReadResponse(const std::vector<uint8_t>& frame,
                                  uint8_t expectedDeviceId,
                                  uint8_t expectedFunction,
@@ -84,13 +94,18 @@ private:
   MqttClient* client_ = nullptr;
   // 短时持锁维护占用状态，等待 MQTT 应答期间允许其他轮询读响应停止信号。
   std::mutex mu_;
-  // 读写共用一个先进先出队列，每个节点只唤醒自己的等待者。
-  std::list<std::condition_variable_any> waiters_;
+  // 每口独立分配事务额度，各类内部先进先出，普通读写共用一队。
+  WaitQueue controlQueue_{8};
+  WaitQueue feedbackQueue_{4};
+  WaitQueue normalQueue_{2};
+  // 通知到重新持锁之间保留已选节点，后来者不能抢走它的机会。
+  std::condition_variable_any *granted_ = nullptr;
   std::condition_variable drained_;
   std::size_t waitingReads_ = 0;
   std::size_t waitingWrites_ = 0;
   bool inFlight_ = false;
   bool opened_ = false;
+  uint64_t lastTransactionOrder_ = 0;
   static std::atomic<uint64_t> tokenCounter_;
 };
 
