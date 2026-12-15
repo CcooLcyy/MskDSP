@@ -520,6 +520,9 @@ public:
     update.set_src_tag(request.tag());
     update.set_dst_tag(request.tag());
     update.mutable_value()->CopyFrom(request.value());
+    // 测试保留发布方的原始关联，便于逐笔核对。目标路由由用例通过 DeliverUpdate 注入。
+    if (request.has_agc_dispatch()) *update.mutable_agc_dispatch() = request.agc_dispatch();
+    if (request.has_agc_feedback()) *update.mutable_agc_feedback() = request.agc_feedback();
     update.set_ts_ms(request.ts_ms());
     auto quality = request.quality();
     if (request.has_quality_flags()) {
@@ -769,6 +772,8 @@ public:
           }
         }
       }
+      // 快照只用于恢复已知量测，不能成为新一轮写后实测。
+      for (auto& update : subscription->queue) update.clear_agc_feedback();
       // 对齐真实 DataCenter GetLatest 的目标标签词典序，快照顺序不依赖请求或哈希表顺序。
       std::sort(subscription->queue.begin(), subscription->queue.end(),
                 [](const auto& lhs, const auto& rhs) { return lhs.dst_tag() < rhs.dst_tag(); });

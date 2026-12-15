@@ -1430,11 +1430,19 @@ grpc::Status DataCenterGrpcServiceImpl::Subscribe(grpc::ServerContext* context, 
     subscriber->cv.notify_all();
   };
 
-  for (const auto& update : snapshot) {
+  // 等待订阅投递期间路由或设点可能已变化。只复核关联数据，网络写入不持有核心锁和订阅锁。
+  const auto writeUpdate = [this, writer](DataCenterProto::PointUpdate& update) {
+    if (update.has_agc_dispatch() || update.has_agc_feedback()) {
+      std::lock_guard<std::mutex> lock(impl_->mu);
+      if (!impl_->core.PrepareAgcDelivery(update)) return true;
+    }
+    return writer->Write(update);
+  };
+  for (auto& update : snapshot) {
     if (context->IsCancelled()) {
       break;
     }
-    if (!writer->Write(update)) {
+    if (!writeUpdate(update)) {
       break;
     }
   }
@@ -1453,7 +1461,7 @@ grpc::Status DataCenterGrpcServiceImpl::Subscribe(grpc::ServerContext* context, 
       update = std::move(subscriber->queue.front());
       subscriber->queue.pop_front();
     }
-    if (!writer->Write(update)) {
+    if (!writeUpdate(update)) {
       break;
     }
   }

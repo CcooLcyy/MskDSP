@@ -6,7 +6,85 @@
 #include <utility>
 #include <vector>
 
+#include "Logger.h"
+
 namespace DataCenter {
+DataCenterCore::AgcRoute DataCenterCore::resolveAgcDispatch(
+    const DataCenterProto::PointUpdate &command) const {
+  const auto &dispatch = command.agc_dispatch();
+  if (dispatch.token().empty() || dispatch.measurement_tag().empty()) return {};
+  const auto target = agcCommandRoutes_.find({command.src_conn_id(), command.src_tag()});
+  const auto binding = agcMeasurementRoutes_.find({command.src_conn_id(), dispatch.measurement_tag()});
+  if (target == agcCommandRoutes_.end() || binding == agcMeasurementRoutes_.end()) return {};
+  const auto &write = target->second;
+  const auto &read = binding->second.source;
+  if (write.device.connId != command.dst_conn_id() || write.device.tag != command.dst_tag() ||
+      read.device.connId != write.device.connId || read.device.tag == write.device.tag) {
+    return {};
+  }
+  // 拓扑版本单调递增，任一方向失效后再恢复，配对版本都会前进。
+  return {read.device, std::max(write.revision, read.revision)};
+}
+
+bool DataCenterCore::matchesAgcDispatch(const DataCenterProto::PointUpdate &command) const {
+  const auto &dispatch = command.agc_dispatch();
+  const auto route = resolveAgcDispatch(command);
+  return route.revision != 0 && route.revision == dispatch.route_revision() &&
+         route.device.connId == dispatch.measurement_conn_id() && route.device.tag == dispatch.measurement_point();
+}
+
+void DataCenterCore::rebuildAgcPowerRoutes() {
+  // 只在拓扑变化时重建双向索引。无关路由变更时，原有端点保留各自的版本。
+  ++agcRouteRevision_;
+  decltype(agcCommandRoutes_) commands;
+  decltype(agcMeasurementRoutes_) measurements;
+  for (const auto &[src, destinations] : routes_) {
+    if (src.moduleName == "AGC" && destinations.size() == 1) {
+      const auto &dst = *destinations.begin();
+      uint32_t groupId = 0;
+      uint32_t deviceId = 0;
+      if (dst.moduleName == "ModbusRTU" && tryResolveConnId(src, &groupId) && tryResolveConnId(dst, &deviceId)) {
+        const EndpointKey key{groupId, src.tag};
+        auto &write = commands[key];
+        write = {{deviceId, dst.tag}, agcRouteRevision_};
+        const auto old = agcCommandRoutes_.find(key);
+        if (old != agcCommandRoutes_.end() && old->second.device == write.device) {
+          write.revision = old->second.revision;
+        }
+      }
+    }
+    for (const auto &dst : destinations) {
+      uint32_t groupId = 0;
+      if (dst.moduleName != "AGC" || !tryResolveConnId(dst, &groupId)) continue;
+      auto [it, unique] = measurements.try_emplace(EndpointKey{groupId, dst.tag});
+      uint32_t deviceId = 0;
+      if (unique && src.moduleName == "ModbusRTU" && tryResolveConnId(src, &deviceId)) {
+        auto &read = it->second.source;
+        read = {{deviceId, src.tag}, agcRouteRevision_};
+        const auto old = agcMeasurementRoutes_.find(it->first);
+        if (old != agcMeasurementRoutes_.end() && old->second.source.device == read.device) {
+          read.revision = old->second.source.revision;
+        }
+      } else {
+        it->second.source = {};
+      }
+    }
+  }
+  agcCommandRoutes_ = std::move(commands);
+  agcMeasurementRoutes_ = std::move(measurements);
+
+  // 配对失效时丢弃整条命令，避免重订阅把旧设点当普通写重放。
+  const auto removed = std::erase_if(latestByDst_, [this](const auto &entry) {
+    const auto &command = entry.second;
+    if (!command.has_agc_dispatch()) return false;
+    if (!matchesAgcDispatch(command)) return true;
+    agcMeasurementRoutes_.at({command.src_conn_id(), command.agc_dispatch().measurement_tag()}).command = entry.first;
+    return false;
+  });
+  LOG_DEBUG("DataCenter 已更新 AGC 有功路由索引: 版本={}, 量测端点数={}, 清除失效命令数={}",
+            agcRouteRevision_, agcMeasurementRoutes_.size(), removed);
+}
+
 grpc::Status DataCenterCore::UpsertRoutes(const DataCenterProto::UpsertRoutesRequest &request) {
   std::unordered_map<StableEndpointKey, StableEndpointKeySet, StableEndpointKeyHash> next;
   if (!request.replace()) {
@@ -35,7 +113,10 @@ grpc::Status DataCenterCore::UpsertRoutes(const DataCenterProto::UpsertRoutesReq
 
     next[std::move(src)].emplace(std::move(dst));
   }
-  routes_ = std::move(next);
+  if (routes_ != next) {
+    routes_ = std::move(next);
+    rebuildAgcPowerRoutes();
+  }
   return grpc::Status::OK;
 }
 
@@ -62,7 +143,10 @@ grpc::Status DataCenterCore::DeleteRoutes(const DataCenterProto::DeleteRoutesReq
       next.erase(srcIt);
     }
   }
-  routes_ = std::move(next);
+  if (routes_ != next) {
+    routes_ = std::move(next);
+    rebuildAgcPowerRoutes();
+  }
   return grpc::Status::OK;
 }
 
@@ -132,7 +216,10 @@ grpc::Status DataCenterCore::ReplaceRoutesConfig(const DataCenterProto::RoutesCo
     next[std::move(src)].emplace(std::move(dst));
   }
 
-  routes_ = std::move(next);
+  if (routes_ != next) {
+    routes_ = std::move(next);
+    rebuildAgcPowerRoutes();
+  }
   return grpc::Status::OK;
 }
 

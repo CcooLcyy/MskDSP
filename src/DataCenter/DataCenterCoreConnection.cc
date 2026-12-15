@@ -95,9 +95,27 @@ grpc::Status DataCenterCore::ReplaceConnectionsConfig(const DataCenterProto::Con
     nextId = computedNext;
   }
 
+  const bool changed = connIdsByKey_ != nextByKey;
+  if (changed) {
+    // 运行编号可能被另一条稳定连接复用，不能把历史设点交给新设备。
+    const auto sameConnection = [&](uint32_t id) {
+      const auto before = connections_.find(id);
+      const auto after = nextConnections.find(id);
+      return before != connections_.end() && after != nextConnections.end() &&
+             before->second.module_name() == after->second.module_name() &&
+             before->second.conn_name() == after->second.conn_name();
+    };
+    std::erase_if(agcCommandRoutes_, [&](const auto &entry) {
+      return !sameConnection(entry.first.connId) || !sameConnection(entry.second.device.connId);
+    });
+    std::erase_if(agcMeasurementRoutes_, [&](const auto &entry) {
+      return !sameConnection(entry.first.connId) || !sameConnection(entry.second.source.device.connId);
+    });
+  }
   connections_ = std::move(nextConnections);
   connIdsByKey_ = std::move(nextByKey);
   nextConnId_ = nextId;
+  if (changed) rebuildAgcPowerRoutes();
   return grpc::Status::OK;
 }
 
@@ -216,6 +234,7 @@ grpc::Status DataCenterCore::RenameConnection(const DataCenterProto::RenameConne
   rewriteConnectionKeyReferences(oldKey, newKey);
   connIt->second.set_module_name(request.new_key().module_name());
   connIt->second.set_conn_name(request.new_key().conn_name());
+  rebuildAgcPowerRoutes();
   *out = connIt->second;
   return grpc::Status::OK;
 }
@@ -276,6 +295,7 @@ grpc::Status DataCenterCore::DeleteConnection(const DataCenterProto::DeleteConne
     }
   }
 
+  rebuildAgcPowerRoutes();
   return grpc::Status::OK;
 }
 
@@ -317,6 +337,9 @@ grpc::Status DataCenterCore::UpsertConnection(const DataCenterProto::UpsertConne
   }
   rewriteConnectionKeyReferences(curKey, ConnKey{conn.module_name(), conn.conn_name()});
   existing->second = conn;
+  if (curKey.moduleName != conn.module_name() || curKey.connName != conn.conn_name()) {
+    rebuildAgcPowerRoutes();
+  }
   return grpc::Status::OK;
 }
 

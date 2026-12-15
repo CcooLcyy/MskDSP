@@ -38,6 +38,8 @@ public:
 
   grpc::Status Publish(const DataCenterProto::PublishRequest &request, std::vector<DataCenterProto::PointUpdate> *outUpdates);
   grpc::Status BatchPublish(const DataCenterProto::BatchPublishRequest &request, std::vector<DataCenterProto::PointUpdate> *outUpdates);
+  // 调用方持有核心锁。订阅投递前丢弃已解除配对的命令，失效反馈只保留普通量测。
+  bool PrepareAgcDelivery(DataCenterProto::PointUpdate &update) const;
   grpc::Status ResolveCommandRoute(const DataCenterProto::ExecuteCommandRequest &request, DataCenterProto::ExecuteCommandResponse *out);
   // 将命令源端点补全为稳定连接主键，供路由目标模块审计/匹配绑定。
   grpc::Status ResolveSourceEndpoint(const DataCenterProto::Endpoint &request,
@@ -89,6 +91,23 @@ private:
   using EndpointKeySet = std::unordered_set<EndpointKey, EndpointKeyHash>;
   using StableEndpointKeySet = std::unordered_set<StableEndpointKey, StableEndpointKeyHash>;
 
+  struct AgcRoute {
+    EndpointKey device;
+    uint64_t revision{};
+  };
+
+  struct AgcMeasurementRoute {
+    // 每个 AGC 量测端点只接受一个 RTU 来源。多源或非 RTU 来源保留空端点。
+    AgcRoute source;
+    EndpointKey command;
+  };
+
+  void rebuildAgcPowerRoutes();
+  AgcRoute resolveAgcDispatch(const DataCenterProto::PointUpdate &command) const;
+  bool matchesAgcDispatch(const DataCenterProto::PointUpdate &command) const;
+  bool matchesAgcFeedback(const DataCenterProto::PointUpdate &sample) const;
+  void cacheRoutedUpdate(DataCenterProto::PointUpdate &update);
+
   static grpc::Status validateConnKey(const DataCenterProto::ConnectionKey &key);
 
   static grpc::Status validateEndpoint(uint32_t connId, const std::string &tag);
@@ -114,6 +133,9 @@ private:
   uint32_t nextConnId_{1};
   std::unordered_map<ConnKey, std::unordered_set<std::string>, ConnKeyHash> connTagsByKey_;
   std::unordered_map<StableEndpointKey, StableEndpointKeySet, StableEndpointKeyHash> routes_;
+  std::unordered_map<EndpointKey, AgcRoute, EndpointKeyHash> agcCommandRoutes_;
+  std::unordered_map<EndpointKey, AgcMeasurementRoute, EndpointKeyHash> agcMeasurementRoutes_;
+  uint64_t agcRouteRevision_{0};
   std::unordered_map<EndpointKey, DataCenterProto::PointUpdate, EndpointKeyHash> latestByDst_;
   std::unordered_map<EndpointKey, DataCenterProto::SourcePointUpdate, EndpointKeyHash> latestBySrc_;
   uint64_t sourceUpdateSequence_{0};

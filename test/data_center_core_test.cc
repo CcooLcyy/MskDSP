@@ -67,6 +67,311 @@ void InstallRouteConnections(DataCenterCore &core, std::initializer_list<uint32_
   cfg.set_next_conn_id(maxConnId + 1);
   ASSERT_TRUE(core.ReplaceConnectionsConfig(cfg).ok());
 }
+
+class AgcPowerRoutingTest : public ::testing::TestWithParam<bool> {
+protected:
+  void SetUp() override {
+    DataCenterProto::ConnectionsConfig cfg;
+    *cfg.add_conns() = MakeConnInfo(1, "AGC", "控制组");
+    *cfg.add_conns() = MakeConnInfo(2, "ModbusRTU", "逆变器甲");
+    *cfg.add_conns() = MakeConnInfo(3, "ModbusRTU", "逆变器乙");
+    *cfg.add_conns() = MakeConnInfo(4, "IEC104", "主站");
+    *cfg.add_conns() = MakeConnInfo(5, "AVC", "无功组");
+    ASSERT_TRUE(core.ReplaceConnectionsConfig(cfg).ok());
+    DataCenterProto::UpsertRoutesRequest routes;
+    *routes.add_routes() = MakeRoute(1, "成员设点", 2, "设备写点");
+    *routes.add_routes() = MakeRoute(2, "设备实测", 1, "成员量测");
+    *routes.add_routes() = MakeRoute(2, "设备实测", 4, "遥测");
+    ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  }
+
+  static DataCenterProto::PublishRequest Command() {
+    DataCenterProto::PublishRequest request;
+    request.set_conn_id(1);
+    request.set_tag("成员设点");
+    request.mutable_value()->set_decimal_value("42.5");
+    request.set_quality(DataCenterProto::QUALITY_GOOD);
+    auto *dispatch = request.mutable_agc_dispatch();
+    dispatch->set_token("批次甲");
+    dispatch->set_measurement_tag("成员量测");
+    dispatch->set_absolute(true);
+    return request;
+  }
+
+  static DataCenterProto::PublishRequest Feedback(uint64_t revision) {
+    DataCenterProto::PublishRequest request;
+    request.set_conn_id(2);
+    request.set_tag("设备实测");
+    request.mutable_value()->set_decimal_value("42.5");
+    request.set_quality_flags(0);
+    request.set_ts_ms(12345);
+    auto *feedback = request.mutable_agc_feedback();
+    feedback->set_token("批次甲");
+    feedback->set_group_conn_id(1);
+    feedback->set_measurement_tag("成员量测");
+    feedback->set_route_revision(revision);
+    return request;
+  }
+
+  void Publish(const DataCenterProto::PublishRequest &point) {
+    if (GetParam()) {
+      DataCenterProto::BatchPublishRequest batch;
+      *batch.add_points() = point;
+      ASSERT_TRUE(core.BatchPublish(batch, &updates).ok());
+    } else {
+      ASSERT_TRUE(core.Publish(point, &updates).ok());
+    }
+  }
+
+  DataCenterProto::GetLatestResponse Latest(uint32_t connId) const {
+    DataCenterProto::GetLatestRequest request;
+    request.set_conn_id(connId);
+    DataCenterProto::GetLatestResponse response;
+    EXPECT_TRUE(core.GetLatest(request, &response).ok());
+    return response;
+  }
+
+  DataCenterCore core;
+  std::vector<DataCenterProto::PointUpdate> updates;
+};
+
+// 验证：单点和批量下发只采信当前路由，重订阅能恢复命令，反馈仅实时返回配对成员。
+TEST_P(AgcPowerRoutingTest, ResolvesMeasurementAndOnlyForwardsLiveFeedbackToItsMember) {
+  auto previous = Feedback(0);
+  previous.clear_agc_feedback();
+  previous.set_ts_ms(12000);
+  Publish(previous);
+  ASSERT_EQ(updates.size(), 2u);
+  for (const auto &update : updates) EXPECT_FALSE(update.has_agc_feedback());
+
+  auto command = Command();
+  command.mutable_agc_dispatch()->set_measurement_conn_id(3);
+  command.mutable_agc_dispatch()->set_measurement_point("错误实测");
+  command.mutable_agc_dispatch()->set_route_revision(999);
+  Publish(command);
+  ASSERT_EQ(updates.size(), 1u);
+  ASSERT_TRUE(updates.front().has_agc_dispatch());
+  const auto dispatch = updates.front().agc_dispatch();
+  EXPECT_EQ(dispatch.token(), "批次甲");
+  EXPECT_TRUE(dispatch.absolute());
+  EXPECT_EQ(dispatch.measurement_conn_id(), 2u);
+  EXPECT_EQ(dispatch.measurement_point(), "设备实测");
+  ASSERT_GT(dispatch.route_revision(), 0u);
+  EXPECT_NE(dispatch.route_revision(), 999u);
+  const auto snapshot = Latest(2);
+  ASSERT_EQ(snapshot.updates_size(), 1);
+  EXPECT_EQ(snapshot.updates(0).agc_dispatch().SerializeAsString(), dispatch.SerializeAsString());
+
+  Publish(Feedback(dispatch.route_revision()));
+  ASSERT_EQ(updates.size(), 2u);
+  for (const auto &update : updates) {
+    EXPECT_EQ(update.has_agc_feedback(), update.dst_conn_id() == 1);
+    EXPECT_FALSE(update.has_agc_dispatch());
+    EXPECT_EQ(update.value().decimal_value(), "42.5");
+    EXPECT_EQ(update.ts_ms(), 12345);
+    EXPECT_EQ(update.quality(), DataCenterProto::QUALITY_GOOD);
+    EXPECT_TRUE(update.has_quality_flags());
+    EXPECT_EQ(update.quality_flags(), 0u);
+  }
+  const auto measurement = Latest(1);
+  ASSERT_EQ(measurement.updates_size(), 1);
+  EXPECT_EQ(measurement.updates(0).value().decimal_value(), "42.5");
+  EXPECT_FALSE(measurement.updates(0).has_agc_feedback());
+}
+
+// 验证：错误来源、跨连接、多源量测和多目标命令仍按原路由投递，不携带 AGC 调度信息。
+TEST_P(AgcPowerRoutingTest, AmbiguousAndUnrelatedRoutesKeepOrdinaryValues) {
+  for (const auto &extra : {MakeRoute(3, "设备实测", 1, "成员量测"),
+                           MakeRoute(2, "另一量测", 1, "成员量测"),
+                           MakeRoute(1, "成员设点", 3, "设备写点")}) {
+    DataCenterProto::UpsertRoutesRequest add;
+    *add.add_routes() = extra;
+    ASSERT_TRUE(core.UpsertRoutes(add).ok());
+    Publish(Command());
+    ASSERT_EQ(updates.size(), extra.src().conn_id() == 1 ? 2u : 1u);
+    for (const auto &update : updates) {
+      EXPECT_FALSE(update.has_agc_dispatch());
+      EXPECT_EQ(update.value().decimal_value(), "42.5");
+    }
+    DataCenterProto::DeleteRoutesRequest remove;
+    *remove.add_routes() = extra;
+    ASSERT_TRUE(core.DeleteRoutes(remove).ok());
+  }
+  for (const auto &route : {MakeRoute(5, "成员设点", 2, "设备写点"),
+                           MakeRoute(1, "成员设点", 3, "设备写点"),
+                           MakeRoute(1, "成员设点", 4, "设备写点")}) {
+    DataCenterProto::UpsertRoutesRequest replace;
+    replace.set_replace(true);
+    *replace.add_routes() = route;
+    *replace.add_routes() = MakeRoute(route.dst().conn_id() == 4 ? 4 : 2, "设备实测", route.src().conn_id(), "成员量测");
+    ASSERT_TRUE(core.UpsertRoutes(replace).ok());
+    auto command = Command();
+    command.set_conn_id(route.src().conn_id());
+    Publish(command);
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_FALSE(updates.front().has_agc_dispatch());
+  }
+}
+
+// 验证：新控制组和设备复用旧编号、点名及路由方向时，历史命令和反馈不转移给新连接。
+TEST_P(AgcPowerRoutingTest, ReusedConnectionIdsDoNotInheritAFormerPair) {
+  auto connections = core.DumpConnectionsConfig();
+  *connections.add_conns() = MakeConnInfo(6, "AGC", "控制组乙");
+  ASSERT_TRUE(core.ReplaceConnectionsConfig(connections).ok());
+  auto config = core.DumpRoutesConfig();
+  *config.add_routes() = MakeRoute(6, "成员设点", 3, "设备写点");
+  *config.add_routes() = MakeRoute(3, "设备实测", 6, "成员量测");
+  ASSERT_TRUE(core.ReplaceRoutesConfig(config).ok());
+  Publish(Command());
+  ASSERT_EQ(updates.size(), 1u);
+  auto old = updates.front();
+  ASSERT_TRUE(old.has_agc_dispatch());
+
+  for (auto &conn : *connections.mutable_conns()) {
+    if (conn.conn_id() == 1) conn.set_conn_name("控制组乙");
+    if (conn.conn_id() == 6) conn.set_conn_name("控制组");
+    if (conn.conn_id() == 2) conn.set_conn_name("逆变器乙");
+    if (conn.conn_id() == 3) conn.set_conn_name("逆变器甲");
+  }
+  ASSERT_TRUE(core.ReplaceConnectionsConfig(connections).ok());
+  EXPECT_EQ(Latest(2).updates_size(), 0);
+  EXPECT_FALSE(core.PrepareAgcDelivery(old));
+  Publish(Command());
+  ASSERT_EQ(updates.size(), 1u);
+  ASSERT_TRUE(updates.front().has_agc_dispatch());
+  EXPECT_NE(updates.front().agc_dispatch().route_revision(), old.agc_dispatch().route_revision());
+  Publish(Feedback(old.agc_dispatch().route_revision()));
+  ASSERT_EQ(updates.size(), 1u);
+  EXPECT_FALSE(updates.front().has_agc_feedback());
+}
+
+// 验证：失效命令不降级为可重放的普通命令，删除后重绑同名路由也不能复用旧反馈。
+TEST_P(AgcPowerRoutingTest, RebindingInvalidatesOnlyAffectedCommandsAndFeedback) {
+  Publish(Command());
+  ASSERT_EQ(updates.size(), 1u);
+  const auto oldRevision = updates.front().agc_dispatch().route_revision();
+  ASSERT_GT(oldRevision, 0u);
+  DataCenterProto::UpsertRoutesRequest unrelated;
+  *unrelated.add_routes() = MakeRoute(3, "无关量测", 4, "其他遥测");
+  ASSERT_TRUE(core.UpsertRoutes(unrelated).ok());
+  const auto valid = Latest(2);
+  ASSERT_EQ(valid.updates_size(), 1);
+  EXPECT_EQ(valid.updates(0).agc_dispatch().route_revision(), oldRevision);
+  Publish(Feedback(oldRevision));
+  EXPECT_EQ(std::count_if(updates.begin(), updates.end(), [](const auto &u) { return u.has_agc_feedback(); }), 1);
+
+  DataCenterProto::DeleteRoutesRequest remove;
+  *remove.add_routes() = MakeRoute(2, "设备实测", 1, "成员量测");
+  ASSERT_TRUE(core.DeleteRoutes(remove).ok());
+  EXPECT_EQ(Latest(2).updates_size(), 0);
+  DataCenterProto::UpsertRoutesRequest restore;
+  *restore.add_routes() = remove.routes(0);
+  ASSERT_TRUE(core.UpsertRoutes(restore).ok());
+  Publish(Command());
+  ASSERT_EQ(updates.size(), 1u);
+  ASSERT_TRUE(updates.front().has_agc_dispatch());
+  EXPECT_NE(updates.front().agc_dispatch().route_revision(), oldRevision);
+  Publish(Feedback(oldRevision));
+  ASSERT_EQ(updates.size(), 2u);
+  for (const auto &update : updates) EXPECT_FALSE(update.has_agc_feedback());
+
+  DataCenterProto::UpsertConnTagsRequest tags;
+  tags.set_conn_id(2);
+  tags.set_replace(true);
+  tags.add_tags("设备实测");
+  ASSERT_TRUE(core.UpsertConnTags(tags).ok());
+  EXPECT_EQ(Latest(2).updates_size(), 0);
+}
+
+// 验证：投递前只丢弃已失效的命令，不合并同一路由排队的增量；旧反馈只保留实测值。
+TEST_P(AgcPowerRoutingTest, QueuedUpdatesRespectBothRouteVersionsAndRetainIncrementalCommands) {
+  auto command = Command();
+  command.mutable_agc_dispatch()->set_absolute(false);
+  Publish(command);
+  ASSERT_EQ(updates.size(), 1u);
+  auto first = updates.front();
+  ASSERT_TRUE(first.has_agc_dispatch());
+  const auto originalRevision = first.agc_dispatch().route_revision();
+  Publish(Feedback(originalRevision));
+  const auto sample = std::find_if(updates.begin(), updates.end(), [](const auto &u) { return u.has_agc_feedback(); });
+  ASSERT_NE(sample, updates.end());
+  auto queued = *sample;
+  ASSERT_TRUE(core.PrepareAgcDelivery(queued));
+  EXPECT_TRUE(queued.has_agc_feedback());
+
+  DataCenterProto::UpsertRoutesRequest unrelated;
+  *unrelated.add_routes() = MakeRoute(3, "无关量测", 4, "其他遥测");
+  ASSERT_TRUE(core.UpsertRoutes(unrelated).ok());
+  command.mutable_agc_dispatch()->set_token("批次乙");
+  Publish(command);
+  ASSERT_EQ(updates.size(), 1u);
+  EXPECT_EQ(updates.front().agc_dispatch().route_revision(), originalRevision);
+  EXPECT_TRUE(core.PrepareAgcDelivery(first));
+  EXPECT_TRUE(core.PrepareAgcDelivery(updates.front()));
+  EXPECT_TRUE(core.PrepareAgcDelivery(queued));
+  EXPECT_FALSE(queued.has_agc_feedback());
+  EXPECT_EQ(queued.value().decimal_value(), "42.5");
+
+  for (const auto &route : {MakeRoute(1, "成员设点", 2, "设备写点"),
+                           MakeRoute(2, "设备实测", 1, "成员量测")}) {
+    auto pending = updates.front();
+    DataCenterProto::DeleteRoutesRequest remove;
+    *remove.add_routes() = route;
+    ASSERT_TRUE(core.DeleteRoutes(remove).ok());
+    EXPECT_EQ(Latest(2).updates_size(), 0);
+    DataCenterProto::UpsertRoutesRequest restore;
+    *restore.add_routes() = route;
+    ASSERT_TRUE(core.UpsertRoutes(restore).ok());
+    Publish(command);
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_TRUE(core.PrepareAgcDelivery(updates.front()));
+    EXPECT_FALSE(core.PrepareAgcDelivery(pending));
+    EXPECT_NE(updates.front().agc_dispatch().route_revision(), pending.agc_dispatch().route_revision());
+  }
+}
+
+// 验证：新命令覆盖、无采样时标、坏品质和不匹配标识均不能产生有效反馈，普通点值仍可见。
+TEST_P(AgcPowerRoutingTest, RejectsUnmatchedOrInvalidFeedbackWithoutDroppingTelemetry) {
+  auto command = Command();
+  command.mutable_agc_dispatch()->set_absolute(false);
+  Publish(command);
+  ASSERT_EQ(updates.size(), 1u);
+  ASSERT_TRUE(updates.front().has_agc_dispatch());
+  EXPECT_FALSE(updates.front().agc_dispatch().absolute());
+  const auto original = Feedback(updates.front().agc_dispatch().route_revision());
+  const auto expectOrdinary = [&](const DataCenterProto::PublishRequest &sample) {
+    Publish(sample);
+    ASSERT_EQ(updates.size(), 2u);
+    for (const auto &update : updates) {
+      EXPECT_FALSE(update.has_agc_feedback());
+      EXPECT_EQ(update.value().decimal_value(), sample.value().decimal_value());
+    }
+  };
+  auto invalid = original;
+  invalid.set_quality_flags(DataCenterProto::QUALITY_FLAG_NOT_TOPICAL);
+  expectOrdinary(invalid);
+  invalid = original;
+  invalid.clear_ts_ms();
+  expectOrdinary(invalid);
+  invalid = original;
+  invalid.mutable_agc_feedback()->set_measurement_tag("其他成员");
+  expectOrdinary(invalid);
+  invalid = original;
+  invalid.mutable_agc_feedback()->set_group_conn_id(4);
+  expectOrdinary(invalid);
+  command.mutable_agc_dispatch()->set_token("批次乙");
+  Publish(command);
+  expectOrdinary(original);
+  command.clear_agc_dispatch();
+  Publish(command);
+  ASSERT_EQ(updates.size(), 1u);
+  EXPECT_FALSE(updates.front().has_agc_dispatch());
+  auto second = original;
+  second.mutable_agc_feedback()->set_token("批次乙");
+  expectOrdinary(second);
+}
+
+INSTANTIATE_TEST_SUITE_P(SingleAndBatch, AgcPowerRoutingTest, ::testing::Bool());
 }  // 命名空间结束
 
 // 验证：四种消息序列化区分品质位缺席和显式零，并完整保留组合位及未知高位。

@@ -8,9 +8,102 @@
 #include <vector>
 
 #include "DataCenterQuality.hpp"
+#include "Logger.h"
 #include "mskdsp/Decimal20.hpp"
 
 namespace DataCenter {
+namespace {
+DataCenterProto::PointUpdate makeRoutedUpdate(
+    const DataCenterProto::PublishRequest &point, uint32_t dstConnId, const std::string &dstTag,
+    int64_t tsMs, DataCenterProto::Quality quality) {
+  DataCenterProto::PointUpdate update;
+  update.set_src_conn_id(point.conn_id());
+  update.set_src_tag(point.tag());
+  update.set_dst_conn_id(dstConnId);
+  update.set_dst_tag(dstTag);
+  update.mutable_value()->CopyFrom(point.value());
+  update.set_ts_ms(tsMs);
+  detail::CopyQuality(point, quality, &update);
+
+  // 关联信息互斥。数据中心补写的时间不能证明写后发生了一次实际采样。
+  if (point.has_agc_dispatch() && !point.has_agc_feedback()) {
+    *update.mutable_agc_dispatch() = point.agc_dispatch();
+  } else if (point.has_agc_feedback() && !point.has_agc_dispatch() &&
+             point.ts_ms() > 0 && quality == DataCenterProto::QUALITY_GOOD &&
+             point.agc_feedback().group_conn_id() == dstConnId &&
+             point.agc_feedback().measurement_tag() == dstTag) {
+    *update.mutable_agc_feedback() = point.agc_feedback();
+  }
+  return update;
+}
+}  // 匿名命名空间结束
+
+bool DataCenterCore::matchesAgcFeedback(const DataCenterProto::PointUpdate &sample) const {
+  const auto &feedback = sample.agc_feedback();
+  const auto binding = agcMeasurementRoutes_.find({sample.dst_conn_id(), sample.dst_tag()});
+  if (binding == agcMeasurementRoutes_.end() || binding->second.source.device.connId != sample.src_conn_id() ||
+      binding->second.source.device.tag != sample.src_tag()) {
+    return false;
+  }
+  const auto current = latestByDst_.find(binding->second.command);
+  if (current == latestByDst_.end() || !current->second.has_agc_dispatch() ||
+      current->second.src_conn_id() != sample.dst_conn_id()) {
+    return false;
+  }
+  const auto &dispatch = current->second.agc_dispatch();
+  return dispatch.measurement_tag() == sample.dst_tag() && dispatch.token() == feedback.token() &&
+         dispatch.route_revision() == feedback.route_revision();
+}
+
+bool DataCenterCore::PrepareAgcDelivery(DataCenterProto::PointUpdate &update) const {
+  // 同一路由下的连续增量都要交给 RTU，不能按最新标识过滤命令。
+  if (update.has_agc_dispatch() && !matchesAgcDispatch(update)) {
+    LOG_DEBUG("DataCenter 丢弃订阅投递前已失效的 AGC 设点: 标识={}, 设备={}, 写点={}, 路由版本={}",
+              update.agc_dispatch().token(), update.dst_conn_id(), update.dst_tag(), update.agc_dispatch().route_revision());
+    return false;
+  }
+  if (update.has_agc_feedback() && !matchesAgcFeedback(update)) {
+    LOG_DEBUG("DataCenter 有功反馈未匹配当前设点，仅转发量测: 标识={}, 设备={}, 量测点={}",
+              update.agc_feedback().token(), update.src_conn_id(), update.src_tag());
+    update.clear_agc_feedback();
+  }
+  return true;
+}
+
+void DataCenterCore::cacheRoutedUpdate(DataCenterProto::PointUpdate &update) {
+  EndpointKey dst{update.dst_conn_id(), update.dst_tag()};
+  if (update.has_agc_dispatch()) {
+    if (const auto route = resolveAgcDispatch(update); route.revision != 0) {
+      auto *dispatch = update.mutable_agc_dispatch();
+      dispatch->set_measurement_conn_id(route.device.connId);
+      dispatch->set_measurement_point(route.device.tag);
+      dispatch->set_route_revision(route.revision);
+      auto &binding = agcMeasurementRoutes_.at({update.src_conn_id(), dispatch->measurement_tag()});
+      if (binding.command.connId != 0 && binding.command != dst) {
+        const auto previous = latestByDst_.find(binding.command);
+        if (previous != latestByDst_.end() && previous->second.has_agc_dispatch() &&
+            previous->second.src_conn_id() == update.src_conn_id() &&
+            previous->second.agc_dispatch().measurement_tag() == dispatch->measurement_tag()) {
+          latestByDst_.erase(previous);
+        }
+      }
+      binding.command = dst;
+      LOG_DEBUG("DataCenter 已关联 AGC 有功设点: 标识={}, 控制组={}, 设备={}, 写点={}, 量测点={}, 路由版本={}",
+                dispatch->token(), update.src_conn_id(), dst.connId, dst.tag, route.device.tag, route.revision);
+    } else {
+      LOG_DEBUG("DataCenter 有功设点没有唯一同设备量测配对，沿用普通路由: 源连接={}, 源点={}, 目的连接={}, 目的点={}",
+                update.src_conn_id(), update.src_tag(), dst.connId, dst.tag);
+      update.clear_agc_dispatch();
+    }
+  } else if (update.has_agc_feedback()) {
+    PrepareAgcDelivery(update);
+  }
+  auto &cached = latestByDst_[std::move(dst)];
+  cached = update;
+  // 断流期间的新设点仍需随快照补发，量测快照则不能再次完成一次写后反馈。
+  if (cached.has_agc_feedback()) cached.clear_agc_feedback();
+}
+
 int64_t DataCenterCore::nowMs() {
   auto now = std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now());
   return now.time_since_epoch().count();
@@ -96,17 +189,8 @@ grpc::Status DataCenterCore::Publish(const DataCenterProto::PublishRequest &requ
   for (const auto &dst : it->second) {
     uint32_t dstConnId = 0;
     (void)tryResolveConnId(dst, &dstConnId);
-    DataCenterProto::PointUpdate update;
-    update.set_src_conn_id(request.conn_id());
-    update.set_src_tag(request.tag());
-    update.set_dst_conn_id(dstConnId);
-    update.set_dst_tag(dst.tag);
-    update.mutable_value()->CopyFrom(request.value());
-    update.set_ts_ms(tsMs);
-    detail::CopyQuality(request, quality, &update);
-
-    latestByDst_[EndpointKey{dstConnId, dst.tag}] = update;
-    outUpdates->emplace_back(std::move(update));
+    auto &update = outUpdates->emplace_back(makeRoutedUpdate(request, dstConnId, dst.tag, tsMs, quality));
+    cacheRoutedUpdate(update);
   }
   recordRoutedUpdates(outUpdates->size());
   return grpc::Status::OK;
@@ -198,15 +282,7 @@ grpc::Status DataCenterCore::BatchPublish(const DataCenterProto::BatchPublishReq
       if (!tryResolveConnId(dst, &dstConnId)) {
         return grpc::Status(grpc::StatusCode::NOT_FOUND, "目的连接未在连接注册表中找到，无法生成路由更新");
       }
-      DataCenterProto::PointUpdate update;
-      update.set_src_conn_id(point.conn_id());
-      update.set_src_tag(point.tag());
-      update.set_dst_conn_id(dstConnId);
-      update.set_dst_tag(dst.tag);
-      update.mutable_value()->CopyFrom(point.value());
-      update.set_ts_ms(tsMs);
-      detail::CopyQuality(point, quality, &update);
-      outUpdates->emplace_back(std::move(update));
+      outUpdates->emplace_back(makeRoutedUpdate(point, dstConnId, dst.tag, tsMs, quality));
     }
   }
 
@@ -215,9 +291,8 @@ grpc::Status DataCenterCore::BatchPublish(const DataCenterProto::BatchPublishReq
   }
   sourceUpdateSequence_ = nextSourceSequence;
 
-  for (const auto &update : *outUpdates) {
-    EndpointKey dst{update.dst_conn_id(), update.dst_tag()};
-    latestByDst_[std::move(dst)] = update;
+  for (auto &update : *outUpdates) {
+    cacheRoutedUpdate(update);
   }
   recordRoutedUpdates(outUpdates->size());
   return grpc::Status::OK;

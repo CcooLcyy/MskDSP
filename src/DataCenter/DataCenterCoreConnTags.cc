@@ -61,6 +61,7 @@ grpc::Status DataCenterCore::UpsertConnTags(const DataCenterProto::UpsertConnTag
   if (request.replace()) {
     const auto removed = pruneRoutesRejectedByConnTags(key, table);
     if (removed > 0) {
+      rebuildAgcPowerRoutes();
       LOG_WARNING("DataCenter 覆盖连接标签注册表时删除不再匹配的路由: module_name={}, conn_name={}, conn_id={}, 删除路由数={}",
                   key.moduleName, key.connName, request.conn_id(), removed);
     }
@@ -123,6 +124,7 @@ grpc::Status DataCenterCore::ReplaceConnTagsConfig(const DataCenterProto::ConnTa
     removed += pruneRoutesRejectedByConnTags(key, tags);
   }
   if (removed > 0) {
+    rebuildAgcPowerRoutes();
     LOG_WARNING("DataCenter 替换连接标签注册表配置时删除不再匹配的路由: 删除路由数={}", removed);
   }
   return grpc::Status::OK;
