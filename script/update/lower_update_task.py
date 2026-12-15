@@ -25,6 +25,8 @@ from urllib.parse import quote
 
 STATE_ROOT = Path("/var/lib/mskdsp-update")
 HOST_ROOT = Path("/data/mskdsp")
+HELPER_ROOT = Path("/usr/local/libexec/mskdsp-update")
+HELPER_SYSTEM_DIRS = frozenset(Path(name).absolute() for name in ("/usr", "/usr/local", "/usr/local/libexec"))
 TERMINAL = {"succeeded", "rolled_back", "rollback_failed", "failed"}
 MAX_PACKAGE = 4 * 1024**3
 MANAGED_MARKER = b"MSKDSP_MANAGED_UPDATE_V1=1"
@@ -53,9 +55,159 @@ def ensure_secure(path):
             raise ValueError(f"路径不是 root 独占且不可替换: {entry}")
 
 
-def ensure_secure_existing(path, directory=True):
-    """从根开始核对完整祖先，缺失的尾部只检查、不创建。"""
+class TrustCheckError(ValueError):
+    """只使用固定诊断与受信路径，禁止携带账号记录或命令输出。"""
+
+
+def require_no_acl(path):
+    """权限位不能单独排除命名用户、组及子目录继承的 ACL。"""
+    try:
+        attributes = os.listxattr(path, follow_symlinks=False)
+    except (AttributeError, NotImplementedError, OSError):
+        raise TrustCheckError(f"无法核验目录 ACL: {path}") from None
+    if {"system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"}.intersection(attributes):
+        raise TrustCheckError(f"目录存在扩展或默认 ACL: {path}")
+
+
+def check_identity_sources():
+    """远程身份源可能不支持完整枚举，只信任已知的本机来源。"""
+    etc = Path("/etc")
+    info = etc.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o002
+            or (info.st_mode & 0o020 and info.st_gid != 0)):
+        raise TrustCheckError("本机账号目录 /etc 权限异常")
+    require_no_acl(etc)
+    signatures = {}
+    for name in ("nsswitch.conf", "passwd", "group"):
+        path = etc / name
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise TrustCheckError(f"本机账号配置 /etc/{name} 权限异常")
+        signatures[path] = source_signature(info)
+    seen = set()
+    for line in (etc / "nsswitch.conf").read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("#")[0].partition(":")
+        key = key.strip().lower()
+        if key not in ("passwd", "group", "initgroups"):
+            continue
+        if key in seen or value.split() not in (["files"], ["files", "systemd"]):
+            raise TrustCheckError("本机账号来源重复或不受支持")
+        seen.add(key)
+    if not {"passwd", "group"} <= seen:
+        raise TrustCheckError("本机账号来源配置不完整")
+    return signatures
+
+
+def verify_root_group():
+    """核验全部 GID 0 组与账号，查询结果只在本轮目录遍历中复用。"""
+    signatures = check_identity_sources()
+    deadline = time.monotonic() + 5
+
+    def query(database, *names):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TrustCheckError("账号查询超时")
+        return subprocess.run(
+            ["/usr/bin/getent", database, *names], check=True, timeout=remaining,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="utf-8", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        ).stdout.splitlines()
+
+    def numeric_id(value):
+        if not re.fullmatch(r"[0-9]+", value):
+            raise TrustCheckError("账号或组编号异常")
+        return int(value)
+
+    users = {}
+    for line in query("passwd"):
+        name, _, uid, gid, _, _, _ = line.split(":")
+        if not name or name.startswith("-") or name in users or any(char.isspace() for char in name):
+            raise TrustCheckError("账号记录异常")
+        users[name] = numeric_id(uid)
+        if numeric_id(gid) == 0 and users[name] != 0:
+            raise TrustCheckError("普通账号的主组为 0")
+    if 0 not in users.values():
+        raise TrustCheckError("缺少特权账号")
+
+    found = False
+    for line in query("group"):
+        name, _, gid, members = line.split(":")
+        if not name:
+            raise TrustCheckError("组记录异常")
+        if numeric_id(gid) == 0:
+            found = True
+            if members and any(users.get(member) != 0 for member in members.split(",")):
+                raise TrustCheckError("组内存在普通或未知账号")
+    if not found:
+        raise TrustCheckError("缺少特权组")
+
+    # 逐个核对批量查询的返回身份。部分设备无附加组时仅返回用户名。
+    ordinary = [name for name, uid in users.items() if uid != 0]
+    if ordinary:
+        rows = query("initgroups", *ordinary)
+        if len(rows) != len(ordinary):
+            raise TrustCheckError("附加组查询不完整")
+        for name, row in zip(ordinary, rows):
+            fields = row.split()
+            if not fields or fields[0] != name or any(numeric_id(gid) == 0 for gid in fields[1:]):
+                raise TrustCheckError("附加组异常或包含特权组")
+    if any(source_signature(path.lstat()) != before for path, before in signatures.items()):
+        raise TrustCheckError("核验期间本机账号配置发生变化")
+
+
+def ensure_helper_directories(*, allow_missing=False, create=False):
+    """只在固定助手路径上兼容受信系统祖先。逐层核验后才允许创建下一级。"""
+    root = HELPER_ROOT.absolute()
+    verified = False
+    for entry in [*reversed(root.parents), root]:
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                break
+            if not create:
+                raise
+            try:
+                entry.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            info = entry.lstat()
+        group_write = info.st_mode & 0o020
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o002
+                or (group_write and (entry not in HELPER_SYSTEM_DIRS or info.st_gid != 0))):
+            raise ValueError(f"更新助手目录属主、类型或写权限不安全: {entry}，权限 {stat.S_IMODE(info.st_mode):04o}")
+        require_no_acl(entry)
+        if group_write and not verified:
+            try:
+                verify_root_group()
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                reason = "无法读取本机账号配置或查询结果无效"
+                if isinstance(error, TrustCheckError):
+                    reason = str(error)
+                elif isinstance(error, subprocess.TimeoutExpired):
+                    reason = "账号查询超时"
+                raise ValueError(f"{entry} 允许组写，无法确认 root 组仅包含特权账号（{reason}）") from None
+            verified = True
+    return verified
+
+
+def ensure_running_helper(path):
+    """已安装助手复核系统祖先，任务私有副本仍须全路径独占。"""
     path = Path(path).absolute()
+    if path.parent != HELPER_ROOT.absolute():
+        ensure_secure(path)
+        return
+    ensure_helper_directories()
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError(f"更新助手文件属主或权限无效: {path}")
+
+
+def ensure_secure_existing(path, directory=True):
+    """只读核对已有路径，仅固定助手目录会返回是否使用了受信组写例外。"""
+    path = Path(path).absolute()
+    if directory and path == HELPER_ROOT.absolute():
+        return ensure_helper_directories(allow_missing=True)
     for entry in [*reversed(path.parents), path]:
         try:
             info = entry.lstat()
@@ -70,9 +222,12 @@ def ensure_secure_existing(path, directory=True):
 def preflight_environment():
     """安装前的纯只读环境检查，sudo 已由 SSH 根命令入口验证。"""
     errors = []
-    for path in (Path('/usr/local/libexec/mskdsp-update'), STATE_ROOT):
+    trusted_root_group = False
+    for path in (HELPER_ROOT, STATE_ROOT):
         try:
-            ensure_secure_existing(path)
+            checked = ensure_secure_existing(path)
+            if path == HELPER_ROOT:
+                trusted_root_group = bool(checked)
         except (ValueError, OSError) as error:
             errors.append(str(error))
     try:
@@ -82,10 +237,11 @@ def preflight_environment():
     errors.extend(scan_business_sources())
     if errors:
         raise ValueError("更新环境检查发现问题：\n" + "\n".join(errors))
+    return trusted_root_group
 
 
 def source_signature(info):
-    """不比较读取产生的 atime，检查对象身份和复制期间的内容变化。"""
+    """忽略读取产生的 atime，检查对象身份以及查询或复制期间的内容变化。"""
     return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
@@ -1130,8 +1286,7 @@ def readonly_main(command, operation=None):
             raise ValueError('独立更新任务必须由 root 执行')
         os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
         if command == 'preflight':
-            preflight_environment()
-            result = {'ok': True}
+            result = {'ok': True, 'trusted_root_group': preflight_environment()}
         elif command == 'query':
             result = ReadOnlyTaskManager().query(operation)
         else:
@@ -1177,7 +1332,7 @@ def main():
             raise ValueError("独立更新任务必须由 root 执行")
         os.umask(0o077)
         os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
-        ensure_secure(Path(__file__).absolute())
+        ensure_running_helper(Path(__file__))
         manager = TaskManager()
         if args.command == "submit":
             result = manager.submit(args.operation_id, Path(args.package_path), args.package_sha256, args.expected_image_id)

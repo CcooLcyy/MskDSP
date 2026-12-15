@@ -7,7 +7,9 @@ import json
 import os
 import sqlite3
 import gzip
+import stat
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import tarfile
 import sys
@@ -711,6 +713,222 @@ class BackendContractTest(unittest.TestCase):
         killpg.assert_called_once_with(123, task.signal.SIGTERM)
 
 
+class HelperDirectoryTest(unittest.TestCase):
+    """模拟系统目录与本机账号库，所有阶段都执行生产权限判定。"""
+
+    def setUp(self):
+        self.root = Path("/usr/local/libexec/mskdsp-update").absolute()
+        self.script = self.root / ("lower_update_task-" + "a" * 64 + ".py")
+        self.usr = Path("/usr").absolute()
+        self.entries = {path: self.info(0o775) for path in self.root.parents if path != self.usr.parent}
+        self.entries[self.root] = self.info(0o700)
+        self.entries[self.script] = self.info(0o500, kind=stat.S_IFREG)
+        self.entries[Path("/etc").absolute()] = self.info(0o775)
+        for name in ("nsswitch.conf", "passwd", "group"):
+            self.entries[Path("/etc", name).absolute()] = self.info(0o644, kind=stat.S_IFREG)
+        self.config = "passwd: files systemd\ngroup: files\ninitgroups: files systemd\n"
+        self.ordinary = ["operator"]
+        self.answers = {
+            "passwd": "root:x:0:0::/root:/bin/sh\noperator:x:1000:100::/home/operator:/bin/sh\n",
+            "group": "root:x:0:root\nusers:x:100:operator\n",
+            "initgroups": "operator    100 27\n",
+        }
+        self.attributes = {}
+        self.stub(Path, "lstat", new=lambda path: self.lookup(path))
+        self.stub(Path, "read_text", new=lambda path, **kwargs: self.config)
+        self.xattrs = self.stub(os, "listxattr", create=True,
+                               side_effect=lambda path, *, follow_symlinks: self.attributes.get(Path(path).absolute(), []))
+        self.query = self.stub(task.subprocess, "run", side_effect=self.getent)
+        self.mkdir = self.stub(Path, "mkdir", side_effect=AssertionError("只读预检不能创建目录"))
+        self.stub(task.Backend, "environment_preflight", return_value=None)
+        self.stub(task, "scan_business_sources", return_value=[])
+
+    def stub(self, obj, name, **kwargs):
+        mocked = patch.object(obj, name, **kwargs)
+        self.addCleanup(mocked.stop)
+        return mocked.start()
+
+    @staticmethod
+    def info(mode, uid=0, gid=0, kind=stat.S_IFDIR, inode=1):
+        return SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=kind | mode, st_dev=1, st_ino=inode,
+                               st_nlink=1, st_size=100, st_mtime_ns=1, st_ctime_ns=1)
+
+    def lookup(self, path):
+        info = self.entries.get(path.absolute(), self.info(0o755))
+        if info is None:
+            raise FileNotFoundError()
+        return info
+
+    def getent(self, command, **options):
+        self.assertEqual(command[0], "/usr/bin/getent")
+        self.assertTrue(options["check"])
+        self.assertGreater(options["timeout"], 0)
+        if command[1] == "initgroups":
+            self.assertEqual(command[2:], self.ordinary)
+        return SimpleNamespace(stdout=self.answers[command[1]])
+
+    # 现场三个系统祖先同时为 0775，每轮只查一次身份，预检与执行之间必须重查。
+    def test_trusted_system_ancestors_are_checked_once_per_stage(self):
+        self.assertTrue(task.preflight_environment())
+        self.assertEqual(self.query.call_count, 3)
+        argv = ["helper", "submit", "--operation-id", str(uuid.uuid4()), "--package-path", "/home/test/package",
+                "--package-sha256", "a" * 64, "--expected-image-id", "sha256:" + "b" * 64]
+        with patch.object(task, "__file__", str(self.script)), patch.object(sys, "argv", argv), \
+                patch.object(os, "geteuid", return_value=0, create=True), patch.object(os, "umask"), \
+                patch.dict(os.environ), patch.object(task, "TaskManager") as manager, \
+                patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", io.StringIO()) as stderr:
+            manager.return_value.submit.return_value = {"phase": "accepted"}
+            self.assertEqual(task.main(), 0)
+            self.assertEqual(self.query.call_count, 6)
+            self.answers["initgroups"] = "operator 100 0\n"
+            self.assertEqual(task.main(), 1)
+            self.assertIn("root 组", stderr.getvalue())
+            manager.assert_called_once()
+            manager.return_value.submit.assert_called_once()
+        self.mkdir.assert_not_called()
+        self.assertTrue(all(call.kwargs["follow_symlinks"] is False for call in self.xattrs.call_args_list))
+
+    # 附加组一次查询多个账号，缺行、错序或任一账号具有组 0 权限都必须拒绝。
+    def test_each_account_requires_a_matching_supplementary_group_record(self):
+        self.ordinary.append("service")
+        self.answers["passwd"] += "service:x:2000:200::/:/bin/false\n"
+        self.answers["initgroups"] = "operator   \nservice 200 27\n"
+        self.assertTrue(task.preflight_environment())
+        self.assertEqual(self.query.call_count, 3)
+        for response in ("operator\n", "service 200\noperator\n", "operator\nservice 200 0\n"):
+            self.answers["initgroups"] = response
+            with self.subTest(response=response), self.assertRaisesRegex(ValueError, "root 组"):
+                task.preflight_environment()
+
+    # 本机 files 来源与空附加组合法，缺失的尾部只有安装阶段可以创建。
+    def test_missing_tail_is_read_only_and_empty_supplementary_groups_are_valid(self):
+        self.config = "# 本机身份\n passwd : files # 本地\ngroup: files\n"
+        self.answers["initgroups"] = "operator   \n"
+        self.entries[self.root] = None
+        self.assertTrue(task.preflight_environment())
+        self.mkdir.assert_not_called()
+        with self.assertRaises(FileNotFoundError):
+            task.ensure_running_helper(self.script)
+
+    # 预检时缺失的目录若在安装时被替换为链接，必须在写入助手前拒绝。
+    def test_installation_rechecks_concurrently_created_directory(self):
+        self.entries[self.root] = None
+
+        def replace_directory(**kwargs):
+            self.entries[self.root] = self.info(0o755, kind=stat.S_IFLNK)
+            raise FileExistsError()
+
+        self.mkdir.side_effect = replace_directory
+        with self.assertRaisesRegex(ValueError, "mskdsp-update"):
+            task.ensure_helper_directories(create=True)
+        self.mkdir.assert_called_once_with(mode=0o700)
+
+    # 普通 0755 不依赖 NSS，安全上下文标签不是扩展 ACL。
+    def test_strict_ancestors_need_no_identity_lookup(self):
+        for entry in self.root.parents:
+            self.entries[entry] = self.info(0o755)
+        self.attributes[self.usr] = ["security.selinux"]
+        self.config = ""
+        self.assertFalse(task.preflight_environment())
+        task.ensure_running_helper(self.script)
+        self.query.assert_not_called()
+
+    # 非 root 所有、非 root 可写组、其他用户可写和伪装目录不得触发例外。
+    def test_untrusted_system_ancestor_rejected_before_identity_lookup(self):
+        for info in (self.info(0o775, uid=1000), self.info(0o775, gid=100),
+                     self.info(0o777), self.info(0o775, kind=stat.S_IFLNK), self.info(0o755, kind=stat.S_IFREG)):
+            with self.subTest(info=info), self.assertRaisesRegex(ValueError, "usr"):
+                self.entries[self.usr] = info
+                task.preflight_environment()
+        self.query.assert_not_called()
+
+    # 访问 ACL、默认 ACL 和无法读取 ACL 均拒绝，不凭权限位推断可写主体。
+    def test_extended_or_unknown_acl_rejected(self):
+        for mode in (0o755, 0o775):
+            self.entries[self.usr] = self.info(mode)
+            for attribute in ("system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"):
+                with self.subTest(mode=mode, attribute=attribute), self.assertRaisesRegex(ValueError, "ACL"):
+                    self.attributes[self.usr] = [attribute]
+                    task.preflight_environment()
+        self.xattrs.side_effect = OSError("读取失败")
+        with self.assertRaisesRegex(ValueError, "ACL"):
+            task.preflight_environment()
+        self.query.assert_not_called()
+
+    # root 组例外不得延伸至根目录、助手目录、状态目录、任务副本及助手文件。
+    def test_writable_private_and_non_helper_paths_stay_forbidden(self):
+        for entry in (self.usr.parent, self.root, task.STATE_ROOT.absolute()):
+            with self.subTest(entry=entry), patch.dict(self.entries, {entry: self.info(0o775)}):
+                with self.assertRaises(ValueError):
+                    task.preflight_environment()
+        for path in (self.script, task.STATE_ROOT.absolute() / "task/helper.py"):
+            with self.subTest(path=path), patch.dict(self.entries, {path: self.info(0o775, kind=stat.S_IFREG)}):
+                with self.assertRaises(ValueError):
+                    task.ensure_running_helper(path)
+        with self.assertRaises(ValueError):
+            task.ensure_secure(self.usr / "local/unrelated")
+
+    # 来源不受信、缺失、重复或使用复杂动作时，不能依据局部枚举通过检查。
+    def test_incomplete_or_nonlocal_identity_sources_rejected(self):
+        for config in ("passwd: files\n", "group: files\n", self.config + "group: files\n",
+                       "passwd: files sss\ngroup: files\n", "passwd: files\ngroup: files\ninitgroups: ldap\n",
+                       "passwd: files [NOTFOUND=return]\ngroup: files\n"):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "root 组"):
+                self.config = config
+                task.preflight_environment()
+        self.config = "passwd: files\ngroup: files\n"
+        for info in (None, self.info(0o644, uid=100, kind=stat.S_IFREG), self.info(0o664, kind=stat.S_IFREG),
+                     self.info(0o644, kind=stat.S_IFLNK)):
+            with self.subTest(info=info), self.assertRaisesRegex(ValueError, "root 组"):
+                self.entries[Path("/etc/nsswitch.conf").absolute()] = info
+                task.preflight_environment()
+        self.query.assert_not_called()
+
+    # 即使账号查询本身能成功，也不能信任允许普通用户改写的本机账号库。
+    def test_untrusted_account_files_are_rejected_before_query(self):
+        for path, info in (("/etc", self.info(0o775, gid=100)), ("/etc", self.info(0o777)),
+                           ("/etc/passwd", self.info(0o664, kind=stat.S_IFREG)),
+                           ("/etc/group", self.info(0o644, kind=stat.S_IFLNK))):
+            with self.subTest(path=path), patch.dict(self.entries, {Path(path).absolute(): info}):
+                with self.assertRaisesRegex(ValueError, "账号.*权限"):
+                    task.preflight_environment()
+        self.query.assert_not_called()
+
+    # 多次身份查询之间账号文件被替换时，不可合并两个版本的查询结果。
+    def test_identity_file_replaced_during_group_check(self):
+        def changed(command, **options):
+            result = self.getent(command, **options)
+            if command[1] == "group":
+                self.entries[Path("/etc/group").absolute()] = self.info(0o644, kind=stat.S_IFREG, inode=2)
+            return result
+
+        self.query.side_effect = changed
+        with self.assertRaisesRegex(ValueError, "账号配置发生变化"):
+            task.preflight_environment()
+
+    # 主组、显式成员、别名和动态附加组都能赋予组写权限，异常记录也不得放行。
+    def test_untrusted_or_unknown_group_membership_rejected_without_disclosing_records(self):
+        for database, response in (
+            ("passwd", self.answers["passwd"].replace("1000:100", "1000:0")),
+            ("passwd", "operator:x:1000:100::/:/bin/sh\n"), ("passwd", "broken"),
+            ("group", "root:x:0:operator\n"), ("group", "root:x:0:\nalias:x:0:operator\n"),
+            ("group", "root:x:0:missing\n"), ("group", "users:x:100:\n"),
+            ("initgroups", "operator 100 0"), ("initgroups", "operator 10 invalid"),
+            ("initgroups", "unexpected 100"), ("initgroups", ""), ("initgroups", "operator\noperator 0"),
+        ):
+            with self.subTest(database=database, response=response), patch.dict(self.answers, {database: response}):
+                with self.assertRaisesRegex(ValueError, "root 组") as error:
+                    task.preflight_environment()
+                self.assertNotIn("operator", str(error.exception))
+        for error in (OSError("operator"), task.subprocess.TimeoutExpired("operator", 1),
+                      task.subprocess.CalledProcessError(1, "operator")):
+            with self.subTest(error=error):
+                self.query.side_effect = error
+                with self.assertRaisesRegex(ValueError, "root 组") as caught:
+                    task.preflight_environment()
+                self.assertNotIn("operator", str(caught.exception))
+
+
 class ReadOnlyRecoveryTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -806,15 +1024,14 @@ class ReadOnlyRecoveryTest(unittest.TestCase):
         self.assertTrue(any(call.args[0] == Path("/usr/local/libexec/mskdsp-update") for call in secure.call_args_list))
         self.assertTrue(any(call.args[0] == Path("/var/lib/mskdsp-update") for call in secure.call_args_list))
 
-    # 目录检查覆盖根目录，拒绝任一已有祖先组可写。
+    # 目录检查覆盖根目录，普通组可写的已有祖先必须拒绝。
     def test_existing_ancestor_group_write_rejected(self):
-        import stat
         info = MagicMock(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
-        unsafe = MagicMock(st_uid=0, st_mode=stat.S_IFDIR | 0o775)
+        unsafe = MagicMock(st_uid=0, st_gid=100, st_mode=stat.S_IFDIR | 0o775)
         def lookup(path):
             return unsafe if path == Path("/usr").absolute() else info
-        with patch.object(Path, "lstat", lookup):
-            with self.assertRaises(ValueError):
+        with patch.object(Path, "lstat", lookup), patch.object(os, "listxattr", return_value=[], create=True):
+            with self.assertRaisesRegex(ValueError, "usr"):
                 task.ensure_secure_existing(Path("/usr/local/libexec/mskdsp-update"))
 
     # 显式关闭持久记录后，迟到的旧安装提交必须在受理前拒绝。
@@ -864,11 +1081,11 @@ class ReadOnlyRecoveryTest(unittest.TestCase):
 
     # 完整祖先中的符号链接即使 root 所有也必须拒绝。
     def test_secure_ancestor_symlink_rejected(self):
-        import stat
         info = MagicMock(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
         link = MagicMock(st_uid=0, st_mode=stat.S_IFLNK | 0o755)
-        with patch.object(Path, 'lstat', lambda path: link if path == Path('/usr').absolute() else info):
-            with self.assertRaises(ValueError):
+        with patch.object(Path, 'lstat', lambda path: link if path == Path('/usr').absolute() else info), \
+                patch.object(os, "listxattr", return_value=[], create=True):
+            with self.assertRaisesRegex(ValueError, "usr"):
                 task.ensure_secure_existing(Path('/usr/local/libexec/mskdsp-update'))
 
     # 原任务已存在、容器停止或镜像不合法时禁止结束。
