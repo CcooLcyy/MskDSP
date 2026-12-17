@@ -75,6 +75,8 @@ DataCenter 对外提供一组面向“连接/连接标签注册表/路由/转发
 - `PointUpdate`：路由后的更新，包含 `src/dst` 端点信息与 `value/ts_ms/quality` 以及可选 `quality_flags`。
 
 ### 连接/连接标签注册表（用于展示与校验，可选）
+`ListConnections`、`GetConnTags`、`ListRoutes` 复用界面只读响应的 gzip 协商。客户端支持 gzip 并带上元数据 `x-msk-accept-gzip: 1` 时，服务端对 4096 字节至 4 MiB 的响应请求压缩。未协商时沿用原传输方式。摘要使用压缩前的查询结果，解压后的消息应与普通查询一致。
+
 - `GetOrCreateConnection(GetOrCreateConnectionRequest) -> ConnectionInfo`
   - connId 分配器：按 `(module_name, conn_name)` 分配/查询 `conn_id`（若已存在则返回既有 `conn_id`；否则分配新 ID 并落盘持久化）。
 - `RenameConnection(RenameConnectionRequest) -> ConnectionInfo`
@@ -85,6 +87,8 @@ DataCenter 对外提供一组面向“连接/连接标签注册表/路由/转发
   - 兼容接口：更新已分配 `conn_id` 的连接信息（不负责分配 `conn_id`；若 `conn_id` 未在注册表中会返回 `NOT_FOUND`）。
 - `ListConnections(Empty) -> ListConnectionsResponse`
   - 列出已注册连接信息（用于 UI/配置工具展示）。
+  - 每个连接的可选字段 `tag_count` 返回当前注册表内去重后的标签数。未注册标签或注册表为空时显式返回 0。上位机可直接展示数量，选中连接时再调 `GetConnTags`。旧下位机缺少该字段时，仍可通过 `GetConnTags` 获取数量。
+  - 计数只用于本次查询，连接更新和配置恢复忽略传入的计数，连接配置落盘时不包含该字段。
 - `UpsertConnTags(UpsertConnTagsRequest) -> Empty`
   - 注册/更新某连接的连接标签注册表（`replace=true` 全量覆盖；否则增量追加）。
   - 说明：请求仍使用当前 `conn_id`，DataCenter 会先通过连接注册表解析成 `(module_name, conn_name)`，再按稳定连接主键保存 tags。
@@ -107,6 +111,9 @@ DataCenter 对外提供一组面向“连接/连接标签注册表/路由/转发
   - 说明：该 RPC 成功后会触发完整状态落盘；若落盘失败会返回 `INTERNAL`（内存中的路由不会回滚）。
 - `ListRoutes(ListRoutesRequest) -> ListRoutesResponse`
   - 查询路由；支持按 `src/dst` 的 `conn_id/tag` 进行可选过滤，响应会同时返回稳定字段与当前 `conn_id`。
+  - 上位机保存路由后，可在 `known_routes_sha256` 中携带预期查询结果的 SHA-256 摘要（32 字节原始值）。下位机在锁内取得正常查询快照，释放锁后比较摘要。只有匹配时才返回 `not_modified=true` 并省略路由，供上位机复用计算摘要时的完整列表。查询不改配置、不触发落盘。
+  - 摘要输入为只含 `routes` 的 `ListRoutesResponse` 的 Protobuf 二进制编码，包括过滤后的全部端点字段和当前连接编号。按源模块名、源连接名、源标签、目标模块名、目标连接名、目标标签依次比较 UTF-8 字节升序排列。空表的编码为空字节串。
+  - 未提供摘要或长度错误时跳过计算。摘要不匹配、计算失败或下位机不支持时，按原接口返回本次查询的全部结果。上位机仅当 `not_modified=true` 时可复用列表，否则应采用实际结果，包括空表。验收时应覆盖同条数但端点有变化、过滤结果、空表和旧客户端查询。
 
 ### 数据转发（核心）
 - `Publish(PublishRequest) -> Empty`

@@ -388,6 +388,7 @@ target_include_directories(dataCenterGrpcService_test PRIVATE
 
 target_link_libraries(dataCenterGrpcService_test PRIVATE
   GTest::gtest_main
+  OpenSSL::Crypto
   dspProto
   moduleManager
   mskdspConfigStore

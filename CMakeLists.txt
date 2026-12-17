@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
 
 find_package(gRPC CONFIG REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(Protobuf CONFIG REQUIRED)
 # Config 模式的 protobuf_generate 默认执行 protobuf::protoc，交叉编译时明确替换为主机工具。
 if(CMAKE_CROSSCOMPILING)

@@ -1587,6 +1587,39 @@ TEST(DataCenterCoreTest, UpsertConnectionReturnsNotFoundWhenConnIdNotAllocated) 
   EXPECT_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
 }
 
+// 验证：恢复和更新连接时忽略外来标签数，目录实时读取去重后的注册表，持久化配置不携带计数。
+TEST(DataCenterCoreTest, ConnectionTagCountsAreDerivedOnlyForListing) {
+  DataCenterCore core;
+  DataCenterProto::ConnectionsConfig config;
+  *config.add_conns() = MakeConnInfo(1, "M", "old");
+  config.mutable_conns(0)->set_tag_count(999);
+  ASSERT_TRUE(core.ReplaceConnectionsConfig(config).ok());
+  EXPECT_FALSE(core.DumpConnectionsConfig().conns(0).has_tag_count());
+
+  DataCenterProto::UpsertConnTagsRequest tags;
+  tags.set_conn_id(1);
+  tags.add_tags("甲");
+  tags.add_tags("乙");
+  tags.add_tags("甲");
+  ASSERT_TRUE(core.UpsertConnTags(tags).ok());
+  DataCenterProto::UpsertConnectionRequest update;
+  *update.mutable_conn() = MakeConnInfo(1, "M", "new");
+  update.mutable_conn()->set_tag_count(888);
+  ASSERT_TRUE(core.UpsertConnection(update).ok());
+  const auto listed = core.ListConnections();
+  ASSERT_EQ(listed.conns_size(), 1);
+  EXPECT_EQ(listed.conns(0).tag_count(), 2u);
+  EXPECT_FALSE(core.DumpConnectionsConfig().conns(0).has_tag_count());
+
+  tags.set_replace(true);
+  tags.clear_tags();
+  ASSERT_TRUE(core.UpsertConnTags(tags).ok());
+  const auto cleared = core.ListConnections();
+  ASSERT_EQ(cleared.conns_size(), 1);
+  EXPECT_TRUE(cleared.conns(0).has_tag_count());
+  EXPECT_EQ(cleared.conns(0).tag_count(), 0u);
+}
+
 // 验证：UpsertConnection 会更新 key 映射，旧 key 不再可查询。
 TEST(DataCenterCoreTest, UpsertConnectionUpdatesKeyMappingAndAllowsLookupByNewKey) {
   DataCenterCore core;

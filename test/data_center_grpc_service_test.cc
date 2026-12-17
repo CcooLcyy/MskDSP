@@ -20,6 +20,7 @@
 #include <grpcpp/security/credentials.h>
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
+#include <openssl/sha.h>
 
 #include "DataCenterGrpcService.h"
 #include "DataCenterStateStore.h"
@@ -665,13 +666,13 @@ TEST_F(DataCenterGrpcServiceTest, NewConnectionsPersistAcrossServiceRecreation) 
   DataCenterProto::ListConnectionsResponse response;
   ASSERT_TRUE(restored.ListConnections(&context, &request, &response).ok());
   ASSERT_EQ(response.conns_size(), 2);
-  for (const auto &connection : response.conns()) {
-    if (connection.conn_name() == first.conn_name()) {
-      EXPECT_EQ(connection.SerializeAsString(), first.SerializeAsString());
-    } else {
-      EXPECT_EQ(connection.SerializeAsString(), second.SerializeAsString());
-    }
-  }
+  // 连接目录额外返回未注册标签的显式零，原始连接信息保持不变。
+  auto expectedFirst = first;
+  auto expectedSecond = second;
+  expectedFirst.set_tag_count(0);
+  expectedSecond.set_tag_count(0);
+  EXPECT_EQ(response.conns(0).SerializeAsString(), expectedFirst.SerializeAsString());
+  EXPECT_EQ(response.conns(1).SerializeAsString(), expectedSecond.SerializeAsString());
 
   ScopedDatabaseBlocker blocker;
   grpc::ServerContext lookupContext;
@@ -817,6 +818,119 @@ TEST_F(DataCenterGrpcServiceTest, ConnectionLifecycleAndUpsertConnectionValidati
     ASSERT_TRUE(stub_->ListConnections(&ctx, req, &resp).ok());
     EXPECT_EQ(resp.conns_size(), 1);
   }
+}
+
+// 验证：标签数与重启后实际注册表一致，目录读取不依赖数据库，连接落盘不包含派生字段。
+TEST_F(DataCenterGrpcServiceTest, ListConnectionsReportsRegisteredTagCountsWithoutPersistingThem) {
+  const auto connection = GetOrCreateConnection("IEC104", "主站");
+  UpsertConnTags(connection.conn_id(), {"甲", "乙", "甲"});
+  DataCenter::DataCenterStateStore store;
+  DataCenterProto::DataCenterState persisted;
+  ASSERT_TRUE(store.Load(&persisted).ok());
+  ASSERT_EQ(persisted.connections().conns_size(), 1);
+  EXPECT_FALSE(persisted.connections().conns(0).has_tag_count());
+
+  DataCenter::DataCenterGrpcServiceImpl restored;
+  ScopedDatabaseBlocker blocker;
+  grpc::ServerContext context;
+  DataCenterProto::Empty request;
+  DataCenterProto::ListConnectionsResponse listed;
+  ASSERT_TRUE(restored.ListConnections(&context, &request, &listed).ok());
+  ASSERT_EQ(listed.conns_size(), 1);
+  EXPECT_EQ(listed.conns(0).conn_id(), connection.conn_id());
+  EXPECT_EQ(listed.conns(0).tag_count(), 2u);
+}
+
+// 验证：按实际查询结果比对跨端固定样本，命中只返回标志，过滤、长度错误和同条数改点都不会误用旧路由。
+TEST_F(DataCenterGrpcServiceTest, ListRoutesChecksDigestOfExactFilteredResponse) {
+  const auto src = GetOrCreateConnection("A", "a");
+  const auto dst = GetOrCreateConnection("B", "b");
+  ASSERT_EQ(src.conn_id(), 1u);
+  ASSERT_EQ(dst.conn_id(), 2u);
+  UpsertRoutes({{1, "x", 2, "y"}});
+  // 与上位机共用的单条路由响应编码，包含两个连接编号、稳定主键和标签。
+  const std::string wire = "\x0a\x1a\x0a\x0b\x08\x01\x12\x01\x78\x1a\x01\x41\x22\x01\x61"
+                           "\x12\x0b\x08\x02\x12\x01\x79\x1a\x01\x42\x22\x01\x62";
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  ASSERT_NE(SHA256(reinterpret_cast<const unsigned char*>(wire.data()), wire.size(), digest), nullptr);
+  const std::string known(reinterpret_cast<const char*>(digest), sizeof(digest));
+  const auto query = [&](const std::string& hash, const std::string& srcTag = "") {
+    grpc::ClientContext context;
+    DataCenterProto::ListRoutesRequest request;
+    request.set_known_routes_sha256(hash);
+    request.set_src_tag(srcTag);
+    DataCenterProto::ListRoutesResponse result;
+    const auto status = stub_->ListRoutes(&context, request, &result);
+    EXPECT_TRUE(status.ok()) << status.error_message();
+    return result;
+  };
+  {
+    ScopedDatabaseBlocker blocker;
+    const auto matched = query(known);
+    EXPECT_TRUE(matched.not_modified());
+    EXPECT_TRUE(matched.routes().empty());
+    EXPECT_EQ(query("").SerializeAsString(), wire);
+    EXPECT_EQ(query(known.substr(0, 31)).SerializeAsString(), wire);
+    EXPECT_EQ(query(known + "x").SerializeAsString(), wire);
+  }
+
+  UpsertRoutes({{1, "z", 2, "y"}, {1, "x", 2, "y"}});
+  EXPECT_TRUE(query(known, "x").not_modified());
+  const auto full = query(known);
+  EXPECT_FALSE(full.not_modified());
+  ASSERT_EQ(full.routes_size(), 2);
+  EXPECT_EQ(full.routes(0).src().tag(), "x");
+  EXPECT_EQ(full.routes(1).src().tag(), "z");
+  const auto changed = query(known, "z");
+  EXPECT_FALSE(changed.not_modified());
+  ASSERT_EQ(changed.routes_size(), 1);
+  EXPECT_EQ(changed.routes(0).src().tag(), "z");
+}
+
+// 验证：空路由表只有收到空字节串的正确摘要时才省略回读，旧请求仍按正常空表处理。
+TEST_F(DataCenterGrpcServiceTest, ListRoutesDistinguishesEmptyTableFromDigestMatch) {
+  DataCenterProto::ListRoutesRequest request;
+  DataCenterProto::ListRoutesResponse response;
+  grpc::ClientContext emptyContext;
+  ASSERT_TRUE(stub_->ListRoutes(&emptyContext, request, &response).ok());
+  EXPECT_FALSE(response.not_modified());
+  EXPECT_TRUE(response.routes().empty());
+
+  request.set_known_routes_sha256("\xe3\xb0\xc4\x42\x98\xfc\x1c\x14\x9a\xfb\xf4\xc8\x99\x6f\xb9\x24"
+                                  "\x27\xae\x41\xe4\x64\x9b\x93\x4c\xa4\x95\x99\x1b\x78\x52\xb8\x55", 32);
+  grpc::ClientContext matchedContext;
+  ASSERT_TRUE(stub_->ListRoutes(&matchedContext, request, &response).ok());
+  EXPECT_TRUE(response.not_modified());
+  EXPECT_TRUE(response.routes().empty());
+}
+
+// 验证：三个路由配置查询均可在客户端声明 gzip 能力后读取大响应，解码后的内容与原查询相同。
+TEST_F(DataCenterGrpcServiceTest, RouteEditorReadsPreserveLargeResponsesWithGzipOptIn) {
+  const auto src = GetOrCreateConnection("AGC", std::string(4096, 'a'));
+  const auto dst = GetOrCreateConnection("IEC104", "主站");
+  UpsertConnTags(src.conn_id(), {"源点"});
+  UpsertRoutes({{src.conn_id(), "源点", dst.conn_id(), "目标点"}});
+  const auto compare = [](auto plain, auto read) {
+    grpc::ClientContext plainContext;
+    ASSERT_TRUE(read(&plainContext, &plain).ok());
+    ASSERT_GE(plain.ByteSizeLong(), 4096u);
+    grpc::ClientContext gzipContext;
+    gzipContext.AddMetadata("x-msk-accept-gzip", "1");
+    decltype(plain) compressed;
+    ASSERT_TRUE(read(&gzipContext, &compressed).ok());
+    EXPECT_EQ(compressed.SerializeAsString(), plain.SerializeAsString());
+  };
+  compare(DataCenterProto::ListConnectionsResponse{}, [&](auto* context, auto* result) {
+    return stub_->ListConnections(context, {}, result);
+  });
+  DataCenterProto::GetConnTagsRequest tags;
+  tags.set_conn_id(src.conn_id());
+  compare(DataCenterProto::ConnTags{}, [&](auto* context, auto* result) {
+    return stub_->GetConnTags(context, tags, result);
+  });
+  compare(DataCenterProto::ListRoutesResponse{}, [&](auto* context, auto* result) {
+    return stub_->ListRoutes(context, {}, result);
+  });
 }
 
 // 验证：Subscribe(snapshot=true) 会先推送快照；并按 tags 过滤实时更新；DeleteConnection 会关闭订阅流（best-effort）。

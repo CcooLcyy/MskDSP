@@ -69,9 +69,12 @@ grpc::Status DataCenterCore::ReplaceConnectionsConfig(const DataCenterProto::Con
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "conns 包含空 conn_name");
     }
 
-    if (!nextConnections.emplace(conn.conn_id(), conn).second) {
+    const auto [inserted, unique] = nextConnections.emplace(conn.conn_id(), conn);
+    if (!unique) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "conns 包含重复的 conn_id");
     }
+    // 标签数仅供目录展示，恢复时以标签注册表为准。
+    inserted->second.clear_tag_count();
 
     ConnKey key{conn.module_name(), conn.conn_name()};
     if (!nextByKey.emplace(std::move(key), conn.conn_id()).second) {
@@ -337,6 +340,7 @@ grpc::Status DataCenterCore::UpsertConnection(const DataCenterProto::UpsertConne
   }
   rewriteConnectionKeyReferences(curKey, ConnKey{conn.module_name(), conn.conn_name()});
   existing->second = conn;
+  existing->second.clear_tag_count();
   if (curKey.moduleName != conn.module_name() || curKey.connName != conn.conn_name()) {
     rebuildAgcPowerRoutes();
   }
@@ -352,7 +356,10 @@ DataCenterProto::ListConnectionsResponse DataCenterCore::ListConnections() const
   }
   std::sort(tmp.begin(), tmp.end(), [](const auto &a, const auto &b) { return a.conn_id() < b.conn_id(); });
   for (const auto &conn : tmp) {
-    *resp.add_conns() = conn;
+    auto *item = resp.add_conns();
+    *item = conn;
+    const auto tags = connTagsByKey_.find(ConnKey{conn.module_name(), conn.conn_name()});
+    item->set_tag_count(tags == connTagsByKey_.end() ? 0u : static_cast<uint32_t>(tags->second.size()));
   }
   return resp;
 }

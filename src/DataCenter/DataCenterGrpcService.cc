@@ -14,6 +14,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -23,6 +24,7 @@
 
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
+#include <openssl/sha.h>
 
 #include "DataCenterCore.h"
 #include "DataCenterQuality.hpp"
@@ -36,6 +38,23 @@ namespace {
 constexpr size_t kRouteSampleLimit = 3;
 constexpr uint64_t kFnvOffset = 14695981039346656037ull;
 constexpr uint64_t kFnvPrime = 1099511628211ull;
+
+// 仅比较本次查询快照，避免在总线锁内序列化和计算摘要。比对失败时保留原响应。
+void checkKnownRoutes(std::string_view known, DataCenterProto::ListRoutesResponse& response) {
+  if (known.size() != SHA256_DIGEST_LENGTH) return;
+  std::string wire;
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  if (!response.SerializeToString(&wire) || SHA256(reinterpret_cast<const unsigned char*>(wire.data()), wire.size(), digest) == nullptr) {
+    LOG_WARNING("DataCenter 路由摘要计算失败，返回完整查询结果，路由数={}", response.routes_size());
+    return;
+  }
+  const bool matched = known == std::string_view(reinterpret_cast<const char*>(digest), sizeof(digest));
+  LOG_DEBUG("DataCenter 路由回读校验完成，路由数={}，摘要一致={}", response.routes_size(), matched);
+  if (matched) {
+    response.clear_routes();
+    response.set_not_modified(true);
+  }
+}
 
 std::string formatBytesHexPreview(const std::string& bytes, size_t maxLen = 32) {
   std::ostringstream oss;
@@ -668,13 +687,17 @@ grpc::Status DataCenterGrpcServiceImpl::UpsertConnection(grpc::ServerContext* co
   return grpc::Status::OK;
 }
 
-grpc::Status DataCenterGrpcServiceImpl::ListConnections(grpc::ServerContext*, const DataCenterProto::Empty*, DataCenterProto::ListConnectionsResponse* response) {
+grpc::Status DataCenterGrpcServiceImpl::ListConnections(grpc::ServerContext* context, const DataCenterProto::Empty*, DataCenterProto::ListConnectionsResponse* response) {
   if (response == nullptr) {
     LOG_ERROR("DataCenter ListConnections 响应为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "响应为空");
   }
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  *response = impl_->core.ListConnections();
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    *response = impl_->core.ListConnections();
+  }
+  LOG_DEBUG("DataCenter 已返回连接目录和标签数，连接数={}", response->conns_size());
+  mskdsp::display::PrepareResponse(context, *response, "DataCenter.ListConnections");
   return grpc::Status::OK;
 }
 
@@ -822,13 +845,18 @@ grpc::Status DataCenterGrpcServiceImpl::UpsertConnTags(grpc::ServerContext* cont
   return grpc::Status::OK;
 }
 
-grpc::Status DataCenterGrpcServiceImpl::GetConnTags(grpc::ServerContext*, const DataCenterProto::GetConnTagsRequest* request, DataCenterProto::ConnTags* response) {
+grpc::Status DataCenterGrpcServiceImpl::GetConnTags(grpc::ServerContext* context, const DataCenterProto::GetConnTagsRequest* request, DataCenterProto::ConnTags* response) {
   if (request == nullptr || response == nullptr) {
     LOG_ERROR("DataCenter GetConnTags 请求为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  return impl_->core.GetConnTags(request->conn_id(), response);
+  grpc::Status status;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    status = impl_->core.GetConnTags(request->conn_id(), response);
+  }
+  if (status.ok()) mskdsp::display::PrepareResponse(context, *response, "DataCenter.GetConnTags");
+  return status;
 }
 
 grpc::Status DataCenterGrpcServiceImpl::UpsertRoutes(grpc::ServerContext* context, const DataCenterProto::UpsertRoutesRequest* request, DataCenterProto::Empty*) {
@@ -916,13 +944,17 @@ grpc::Status DataCenterGrpcServiceImpl::DeleteRoutes(grpc::ServerContext* contex
   return grpc::Status::OK;
 }
 
-grpc::Status DataCenterGrpcServiceImpl::ListRoutes(grpc::ServerContext*, const DataCenterProto::ListRoutesRequest* request, DataCenterProto::ListRoutesResponse* response) {
+grpc::Status DataCenterGrpcServiceImpl::ListRoutes(grpc::ServerContext* context, const DataCenterProto::ListRoutesRequest* request, DataCenterProto::ListRoutesResponse* response) {
   if (request == nullptr || response == nullptr) {
     LOG_ERROR("DataCenter ListRoutes 请求为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  *response = impl_->core.ListRoutes(*request);
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    *response = impl_->core.ListRoutes(*request);
+  }
+  checkKnownRoutes(request->known_routes_sha256(), *response);
+  mskdsp::display::PrepareResponse(context, *response, "DataCenter.ListRoutes");
   return grpc::Status::OK;
 }
 

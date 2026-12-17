@@ -7,6 +7,7 @@
     "boost-multiprecision",
     "gtest",
     "lua",
+    "openssl",
     "paho-mqttpp3",
     "pugixml",
     "protobuf",
