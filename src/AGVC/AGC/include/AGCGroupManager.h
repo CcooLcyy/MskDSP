@@ -54,6 +54,8 @@ public:
   void TryAutoStartReadyGroups(std::string_view trigger);
 
 private:
+  friend struct GroupManagerTestAccess;
+
   using Decimal = mskdsp::numeric::Decimal20;
 
   struct ControlTrigger {

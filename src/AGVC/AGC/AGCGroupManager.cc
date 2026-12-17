@@ -48,8 +48,6 @@ const char *groupStateToString(AGCProto::GroupState state) {
   }
 }
 
-constexpr auto kMemberSetpointRefreshInterval = std::chrono::seconds(30);
-
 int64_t measurementNowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
@@ -155,6 +153,9 @@ grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime &g, AGCProto::
   }
   out->Clear();
   *out->mutable_config() = g.config;
+  // 只在返回副本补齐旧配置的默认值，保留原始持久化内容和调试配置快照。
+  out->mutable_config()->set_setpoint_refresh_interval_seconds(g.config.setpoint_refresh_interval_seconds());
+  out->set_supports_setpoint_refresh_interval(true);
   out->set_conn_id(g.connId);
   out->set_state(g.state);
   out->set_last_error(g.lastError);
@@ -2331,6 +2332,7 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
   const auto &memberPublish = output.memberPublish;
   const auto &memberTargetKw = output.memberTargetKw;
   const auto &memberPublishKw = feedbackAdjustment ? memberTargetKw : output.memberPublishKw;
+  const auto refreshInterval = std::chrono::seconds(config.setpoint_refresh_interval_seconds());
   if (publishedAny != nullptr) {
     *publishedAny = false;
   }
@@ -2406,8 +2408,9 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
       const bool valueChanged = !hasPublished || (delta
           ? !sameValue(runtime.publishedMemberTargetKw[i], memberTargetKw[i])
           : !sameValue(runtime.lastPublishedMemberSetpointKw[i], publishKw));
-      refreshPublish = !delta && !feedbackAdjustment && hasPublished &&
-                       now - runtime.lastMemberSetpointPublishedAt[i] >= kMemberSetpointRefreshInterval;
+      // 只在正常发布时检查同值刷新，间隔与写后反馈观察期相互独立。
+      refreshPublish = !valueChanged && !delta && !feedbackAdjustment && refreshInterval.count() > 0 &&
+                       now - runtime.lastMemberSetpointPublishedAt[i] >= refreshInterval;
       shouldPublish = valueChanged || refreshPublish;
       if (shouldPublish && delta && member.p_set().delta_base() == AGCProto::DELTA_BASE_LAST_TARGET) {
         // 发布失败时计算缓存可能已前移，重试仍从上次发布成功的绝对目标计算。
@@ -2524,13 +2527,14 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     if (publishedAny != nullptr) {
       *publishedAny = true;
     }
-    LOG_DEBUG("AGC 已发布成员设点: group_name={}, member_name={}, tag={}, value_kw={}, trigger={}, 低频刷新={}, 标识={}",
+    LOG_DEBUG("AGC 已发布成员设点: group_name={}, member_name={}, tag={}, value_kw={}, trigger={}, 低频刷新={}, 刷新间隔秒={}, 标识={}",
               groupName,
               member.member_name(),
               tag,
               publishKw.ToFixedString(),
               trigger,
               refreshPublish,
+              refreshInterval.count(),
               dispatch.token());
   }
 

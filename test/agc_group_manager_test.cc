@@ -27,6 +27,20 @@
 #include "support/AgvcSetpoint.hpp"
 #include "support/FakeDataCenter.hpp"
 
+namespace AGC {
+
+// 只平移本轮和成员发布的单调时钟记录，仍由正常控制路径处理到期和去重。
+struct GroupManagerTestAccess {
+  static void AdvanceSetpointTime(GroupManager &manager, const char *name, std::chrono::seconds elapsed) {
+    std::lock_guard lock(manager.mu_);
+    auto &group = manager.groupsByName_.at(name);
+    group.powerFeedback.startedAt -= elapsed;
+    for (auto &publishedAt : group.lastMemberSetpointPublishedAt) publishedAt -= elapsed;
+  }
+};
+
+}  // AGC 命名空间结束
+
 // 通信输入使用源采集时间，不能把旧快照当成新心跳。
 static void PublishCommunication(FakeDataCenterState *state, uint32_t connId,
                                  const char *tag, int value,
@@ -1133,6 +1147,67 @@ TEST(AgcGroupManagerTest, RepeatedAbsoluteTargetKeepsOriginalFeedbackAndIntegral
   EXPECT_NE(state.GetPublishedUpdates(connId, "INV1_P_SET").back().agc_dispatch().token(),
             first.front().agc_dispatch().token());
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：同值刷新默认关闭，可配置短于或长于反馈观察期，不能打断观察或重放增量。
+TEST(AgcGroupManagerTest, AbsoluteSetpointRefreshRespectsGroupIntervalAndFeedbackObservation) {
+  using namespace std::chrono_literals;
+  for (const auto interval : {0u, 5u, 90u}) {
+    SCOPED_TRACE(interval);
+    ScopedTempDir dir;
+    FakeDataCenterState state;
+    GroupManager manager("AGC", dir.path() / "config.db");
+    manager.setDataCenterStub(MakeStub(&state));
+    constexpr auto kGroup = "g-setpoint-refresh";
+    auto request = MakeGroupReq(kGroup);
+    if (interval != 0) request.mutable_config()->set_setpoint_refresh_interval_seconds(interval);
+    auto *delta = request.mutable_config()->mutable_members(1)->mutable_p_set();
+    delta->set_mode(AGCProto::VALUE_MODE_DELTA);
+    delta->set_delta_base(AGCProto::DELTA_BASE_LAST_TARGET);
+    AGCProto::GroupInfo info;
+    ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+    EXPECT_TRUE(info.supports_setpoint_refresh_interval());
+    EXPECT_TRUE(info.config().has_setpoint_refresh_interval_seconds());
+    ASSERT_EQ(info.config().setpoint_refresh_interval_seconds(), interval);
+    const auto connId = info.conn_id();
+    ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+    const auto command = [&](double value) {
+      return ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", value).status();
+    };
+    ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
+    const auto initial = state.GetPublishedUpdates(connId, "INV1_P_SET");
+    ASSERT_EQ(initial.size(), 1u);
+    int64_t stamp = 0;
+    DeliverPowerSample(state, initial.front(), 25, &stamp);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 25));
+
+    AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 10s);
+    ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
+    EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+    AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 25s);
+    ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
+    EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), interval == 5 ? 2u : 1u);
+    if (interval == 90) {
+      AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 55s);
+      ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
+      ASSERT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 2u);
+      // 刷新成功后，下一轮观察结束时距上次发布只有 35 秒。
+      AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 35s);
+      ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
+      EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 2u);
+    }
+    const auto writes = state.GetPublishedUpdates(connId, "INV1_P_SET");
+    ASSERT_EQ(writes.size(), interval == 0 ? 1u : 2u);
+    if (interval != 0) {
+      EXPECT_EQ(writes.back().value().decimal_value(), initial.front().value().decimal_value());
+      EXPECT_NE(writes.back().agc_dispatch().token(), initial.front().agc_dispatch().token());
+    }
+    EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+    ASSERT_EQ(command(90), DataCenterProto::COMMAND_ACCEPTED);
+    EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), writes.size() + 1);
+    EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 2u);
+    ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  }
 }
 
 // 验证：新总目标先行，迟到的旧标识只更新总实测，不触发增量成员重发。
@@ -2354,6 +2429,7 @@ TEST(AgcGroupManagerTest, RestorePersistedGroupsLoadsGroupConfigFromLocalStore) 
     writer.setDataCenterStub(stub);
 
     auto req = MakeGroupReq("g-persist");
+    req.mutable_config()->set_setpoint_refresh_interval_seconds(90);
     AGCProto::GroupInfo info;
     ASSERT_TRUE(writer.UpsertGroup(req, &info).ok());
     ASSERT_NE(info.conn_id(), 0u);
@@ -2366,13 +2442,15 @@ TEST(AgcGroupManagerTest, RestorePersistedGroupsLoadsGroupConfigFromLocalStore) 
   AGCProto::GroupInfo got;
   ASSERT_TRUE(reader.GetGroup("g-persist", &got).ok());
   EXPECT_EQ(got.config().group_name(), "g-persist");
+  EXPECT_TRUE(got.supports_setpoint_refresh_interval());
+  EXPECT_EQ(got.config().setpoint_refresh_interval_seconds(), 90u);
   EXPECT_EQ(got.state(), AGCProto::GROUP_STATE_RUNNING);
   EXPECT_TRUE(got.last_error().empty());
   EXPECT_NE(got.conn_id(), 0u);
   ASSERT_TRUE(reader.StopGroup("g-persist").ok());
 }
 
-// 验证：RestorePersistedGroups 恢复出可运行控制组后，会自动启动控制组内功能。
+// 验证：恢复旧配置后自动启动控制组内功能，回读显式返回刷新能力和 0，保留原落盘配置。
 TEST(AgcGroupManagerTest, RestorePersistedGroupsAutoStartsReadyGroup) {
   ScopedTempDir dir;
   FakeDataCenterState state;
@@ -2385,6 +2463,7 @@ TEST(AgcGroupManagerTest, RestorePersistedGroupsAutoStartsReadyGroup) {
     writer.setDataCenterStub(stub);
 
     auto req = MakeGroupReq("g-auto-restore");
+    ASSERT_FALSE(req.config().has_setpoint_refresh_interval_seconds());
     AGCProto::GroupInfo info;
     ASSERT_TRUE(writer.UpsertGroup(req, &info).ok());
     restoredConnId = info.conn_id();
@@ -2397,6 +2476,19 @@ TEST(AgcGroupManagerTest, RestorePersistedGroupsAutoStartsReadyGroup) {
 
   AGCProto::GroupInfo got;
   ASSERT_TRUE(reader.GetGroup("g-auto-restore", &got).ok());
+  EXPECT_TRUE(got.supports_setpoint_refresh_interval());
+  EXPECT_TRUE(got.config().has_setpoint_refresh_interval_seconds());
+  EXPECT_EQ(got.config().setpoint_refresh_interval_seconds(), 0u);
+  AGCProto::ListGroupsResponse listed;
+  ASSERT_TRUE(reader.ListGroups(&listed).ok());
+  ASSERT_EQ(listed.groups_size(), 1);
+  EXPECT_TRUE(listed.groups(0).supports_setpoint_refresh_interval());
+  EXPECT_TRUE(listed.groups(0).config().has_setpoint_refresh_interval_seconds());
+  EXPECT_EQ(listed.groups(0).config().setpoint_refresh_interval_seconds(), 0u);
+  AGCProto::GroupsConfig persisted;
+  ASSERT_TRUE(AGC::AGCGroupStore(configDbPath).Load(&persisted).ok());
+  ASSERT_EQ(persisted.persisted_groups_size(), 1);
+  EXPECT_FALSE(persisted.persisted_groups(0).config().has_setpoint_refresh_interval_seconds());
   EXPECT_EQ(got.state(), AGCProto::GROUP_STATE_RUNNING);
   EXPECT_TRUE(got.last_error().empty());
   EXPECT_EQ(got.conn_id(), restoredConnId);
