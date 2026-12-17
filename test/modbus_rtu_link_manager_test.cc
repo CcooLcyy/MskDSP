@@ -954,7 +954,7 @@ TEST(ModbusRtuLinkManagerTest, GetConfigReturnsPersistedMqttAfterReload) {
   EXPECT_EQ(resp.mqtt().client_id(), "modbus-persisted");
 }
 
-// 验证：MQTT UART 链路会补齐默认远端串口超时参数。
+// 验证：MQTT UART 链路补齐默认超时，保留已有连接显式指定的请求超时。
 TEST(ModbusRtuLinkManagerTest, UpsertLinkNormalizesMqttDefaults) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
@@ -970,10 +970,14 @@ TEST(ModbusRtuLinkManagerTest, UpsertLinkNormalizesMqttDefaults) {
   const auto& cfg = info.config();
   EXPECT_EQ(cfg.transport_type(), ModbusRTUProto::TRANSPORT_MQTT_UART);
   EXPECT_EQ(cfg.serial_port(), "RS485-1");
-  EXPECT_EQ(cfg.request_timeout_ms(), 3000u);
+  EXPECT_EQ(cfg.request_timeout_ms(), 2000u);
   EXPECT_EQ(cfg.serial_byte_timeout_ms(), 100u);
   EXPECT_EQ(cfg.serial_frame_timeout_ms(), 100u);
   EXPECT_EQ(cfg.serial_est_size(), 256u);
+
+  req.mutable_config()->set_request_timeout_ms(3000);
+  ASSERT_TRUE(mgr.UpsertLink(req, &info).ok());
+  EXPECT_EQ(info.config().request_timeout_ms(), 3000u);
 }
 
 // 验证：未下发 MQTT 全局参数时，MQTT UART 链路不能启动连接功能。
@@ -1026,6 +1030,8 @@ TEST(ModbusRtuLinkManagerTest, SharedMqttBusLogsCurrentCommandLink) {
         // 写单寄存器的成功响应回显请求中的 RTU 帧。
         const auto requestJson = boost::json::parse(request.payload());
         const auto& fields = requestJson.as_object();
+        EXPECT_EQ(request.timeout_ms(), 2000u);
+        EXPECT_EQ(fields.at("taskTimeout").to_number<uint32_t>(), request.timeout_ms());
         response->set_ok(true);
         response->set_payload(boost::json::serialize(boost::json::object{
             {"token", fields.at("token")}, {"status", 0}, {"data", fields.at("data")}}));
@@ -1221,10 +1227,11 @@ protected:
   }
 
   void CheckPowerReadback(bool block);
+  void CheckRetryAndFollowupReads(bool timeoutSecondRead);
   void CheckRejectedFeedback();
   void CheckReplacedAbsoluteWrite();
   void CheckQueuedFeedbackWithdrawal();
-  void CheckManualWriteSupersedesFeedback();
+  void CheckManualWriteSupersedesFeedback(bool retryQueued = false);
 };
 
 using AgcMqttLinkTest = AgcRtuLinkTest<SharedMqttLinkTest>;
@@ -1313,6 +1320,137 @@ TEST_P(AgcSerialReadbackTest, PairsFreshMeasurementOnlyAfterWriteAck) {
 INSTANTIATE_TEST_SUITE_P(PointAndBlock, AgcSerialReadbackTest, ::testing::Bool());
 
 INSTANTIATE_TEST_SUITE_P(PointAndBlock, AgcMqttReadbackTest, ::testing::Bool());
+
+template <class Fixture>
+void AgcRtuLinkTest<Fixture>::CheckRetryAndFollowupReads(bool timeoutSecondRead) {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink(false, 500));
+  port.TimeoutNext();
+  const auto firstWrite = Clock::now();
+  state.DeliverUpdate(Command("retry", 50));
+  ASSERT_TRUE(port.WaitForCalls(2));
+  port.Release();
+  ASSERT_TRUE(port.WaitForCalls(3, 5s));
+  EXPECT_GE(Clock::now() - firstWrite, 1s);
+  const auto writes = port.Frames();
+  ASSERT_EQ(writes.size(), 3u);
+  EXPECT_EQ(writes[1][1], 6);
+  EXPECT_EQ(writes[1][5], 50);
+  EXPECT_EQ(writes[2], writes[1]);
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  port.Release();
+  ASSERT_TRUE(port.WaitForCalls(4));
+  if (timeoutSecondRead) port.TimeoutNext();
+  const auto firstRead = Clock::now();
+  port.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  ASSERT_TRUE(port.WaitForCalls(5, 5s));
+  EXPECT_GE(Clock::now() - firstRead, 2s);
+  // 实测只变动 1 kW，未超过普通轮询的 10 kW 死区。
+  port.SetReadRegisters({133});
+  const auto secondRead = Clock::now();
+  port.Release();
+  ASSERT_TRUE(port.WaitForCalls(6, 7s));
+  EXPECT_GE(Clock::now() - secondRead, 4s);
+  const auto beforeLast = timeoutSecondRead ? 2u : 3u;
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), beforeLast);
+  port.SetReadRegisters({143});
+  port.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", beforeLast + 1, 2s));
+  const auto frames = port.Frames();
+  ASSERT_EQ(frames.size(), 6u);
+  for (size_t i = 3; i < frames.size(); ++i) EXPECT_EQ(frames[i], frames.front());
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(updates.size(), beforeLast + 1);
+  for (size_t i = 1; i < updates.size(); ++i) {
+    EXPECT_EQ(updates[i].agc_feedback().token(), "retry");
+    EXPECT_EQ(updates[i].agc_feedback().write_grid().setpoint_decimal(), "50.00000000000000000000");
+  }
+  EXPECT_EQ(updates[1].value().decimal_value(), "13.30000000000000000000");
+  if (!timeoutSecondRead) EXPECT_EQ(updates[2].value().decimal_value(), "14.30000000000000000000");
+  EXPECT_EQ(updates.back().value().decimal_value(), "15.30000000000000000000");
+  auto bus = ModbusRTULinkManagerTestPeer::GetScheduledBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcControl), 2u);
+  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcFeedback), 3u);
+  if (timeoutSecondRead) EXPECT_FALSE(port.WaitForCalls(7, 4600ms));
+}
+
+// 验证：直连绝对写超时后以原值、原标识重试，实测持续变化时按 2 秒、4 秒依次补读。
+TEST_F(AgcSerialLinkTest, RetriesAbsoluteWriteAndFollowsChangingPower) {
+  CheckRetryAndFollowupReads(false);
+}
+
+// 验证：透传绝对写重试成功后，补读超时仍只补读一次，不重写、不虚构样本且最多三次读。
+TEST_F(AgcMqttLinkTest, ReadTimeoutConsumesOneOfThreeReadsWithoutAnotherWrite) {
+  CheckRetryAndFollowupReads(true);
+}
+
+// 验证：一台绝对写连续两次超时后结束，等待时让其他设备正常抄读，增量超时也不重放。
+TEST_F(AgcMqttLinkTest, LimitsRetryToOneAbsoluteWriteWithoutBlockingOtherDevices) {
+  using namespace std::chrono_literals;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  ASSERT_TRUE(Configure("B", 8, MakeHoldingRegisterPoint("voltage", 10)).ok());
+  auto bus = ModbusRTULinkManagerTestPeer::GetScheduledBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  port.TimeoutNext();
+  state.DeliverUpdate(Command("twice", 40));
+  ASSERT_TRUE(port.WaitForCalls(2));
+  ASSERT_TRUE(mgr->StartLink("B").ok());
+  ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForPriorityWaiters(*bus, 0, 0, 1));
+  port.Release();
+  // B 的普通读已提交，说明 A 的首次写超时已被消耗，可独立设置重试超时。
+  ASSERT_TRUE(port.WaitForCalls(3));
+  ASSERT_EQ(port.Frames().at(2)[0], 8);
+  port.TimeoutNext();
+  port.Release();
+  ASSERT_TRUE(port.WaitForCalls(4, 4s));
+  const auto frames = port.Frames();
+  EXPECT_EQ(frames.at(3), frames.at(1));
+  port.Release();
+  ASSERT_FALSE(port.WaitForCalls(5, 1800ms));
+  port.TimeoutNext();
+  state.DeliverUpdate(Command("delta", 5, false));
+  ASSERT_TRUE(port.WaitForCalls(5));
+  EXPECT_EQ(port.Frames().at(4)[5], 5);
+  port.Release();
+  EXPECT_FALSE(port.WaitForCalls(6, 1800ms));
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcControl), 3u);
+}
+
+// 验证：新设点优先于等待中的补读，重复快照不取消补读，两笔有效同值实测上送后停止追加。
+TEST_F(AgcMqttLinkTest, NewTargetPreemptsFollowupAndTwoEqualSamplesEndReads) {
+  using namespace std::chrono_literals;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  state.DeliverUpdate(Command("old", 40));
+  port.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  auto next = Command("new", 50);
+  // 跨来源的命令不能与旧设点合并，但仍要让等待中的旧补读退出。
+  next.set_src_conn_id(100);
+  state.DeliverUpdate(next);
+  ASSERT_TRUE(port.WaitForCalls(4, 1500ms));
+  EXPECT_EQ(port.Frames().at(3)[1], 6);
+  EXPECT_EQ(port.Frames().at(3)[5], 50);
+  port.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 3, 2s));
+  state.DeliverUpdate(next);
+  ASSERT_TRUE(port.WaitForCalls(6, 5s));
+  const auto frames = port.Frames();
+  EXPECT_EQ(frames.at(5), frames.front());
+  port.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 4, 2s));
+  const auto samples = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(samples.size(), 4u);
+  EXPECT_EQ(samples[1].agc_feedback().token(), "old");
+  EXPECT_EQ(samples[2].agc_feedback().token(), "new");
+  EXPECT_EQ(samples[3].agc_feedback().token(), "new");
+  EXPECT_EQ(samples[3].agc_feedback().group_conn_id(), 100u);
+  EXPECT_EQ(samples[3].value().decimal_value(), samples[2].value().decimal_value());
+  EXPECT_FALSE(port.WaitForCalls(7, 4600ms));
+}
 
 struct AgcWriteGridCase {
   ModbusRTUProto::DataType type;
@@ -1595,12 +1733,25 @@ TEST_F(AgcSerialLinkTest, StopWithdrawsQueuedReadbackWithoutWaitingForAnotherDev
 }
 
 template <class Fixture>
-void AgcRtuLinkTest<Fixture>::CheckManualWriteSupersedesFeedback() {
+void AgcRtuLinkTest<Fixture>::CheckManualWriteSupersedesFeedback(bool retryQueued) {
   ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  if (retryQueued) {
+    ASSERT_TRUE(this->Configure("B", 8, MakeHoldingRegisterPoint("voltage", 10)).ok());
+    port.TimeoutNext();
+  }
   state.DeliverUpdate(Command("first", 40));
   ASSERT_TRUE(port.WaitForCalls(2));
   auto bus = ModbusRTULinkManagerTestPeer::GetScheduledBus(*mgr, "A");
   ASSERT_NE(bus, nullptr);
+  if (retryQueued) {
+    // B 占用串口，等 A 的旧重试实际进入优先队列后再提交手动命令。
+    ASSERT_TRUE(mgr->StartLink("B").ok());
+    ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForPriorityWaiters(*bus, 0, 0, 1));
+    port.Release();
+    ASSERT_TRUE(port.WaitForCalls(3));
+    ASSERT_EQ(port.Frames().at(2)[0], 8);
+    ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForPriorityWaiters(*bus, 1, 0, 0));
+  }
   DataCenterProto::ExecuteCommandRequest manual;
   manual.mutable_dst()->set_conn_id(connId);
   manual.mutable_dst()->set_tag("setpoint");
@@ -1609,19 +1760,26 @@ void AgcRtuLinkTest<Fixture>::CheckManualWriteSupersedesFeedback() {
   DataCenterProto::ExecuteCommandResponse result;
   auto writing = std::async(std::launch::async, [&] { return mgr->ExecuteCommand(manual, &result); });
   ASSERT_TRUE(ReleaseOnFailure(ModbusRTU::ScheduledBusTestAccess::WaitForPriorityWaiters(*bus, 0, 0, 1)));
+  const size_t manualIndex = retryQueued ? 3 : 2;
   port.Release();
-  ASSERT_TRUE(ReleaseOnFailure(port.WaitForCalls(3)));
-  EXPECT_EQ(port.Frames().at(2)[5], 45);
+  ASSERT_TRUE(ReleaseOnFailure(port.WaitForCalls(manualIndex + 1)));
+  EXPECT_EQ(port.Frames().at(manualIndex)[5], 45);
   port.Release();
   ASSERT_TRUE(WaitForResult(writing));
   EXPECT_TRUE(writing.get().ok());
   EXPECT_EQ(result.status(), DataCenterProto::COMMAND_ACCEPTED);
   state.DeliverUpdate(MakeDeliveredUpdate(92, connId, "setpoint", 46));
-  ASSERT_TRUE(port.WaitForCalls(4));
-  EXPECT_EQ(port.Frames().at(3)[1], 6);
-  EXPECT_EQ(port.Frames().at(3)[5], 46);
+  ASSERT_TRUE(port.WaitForCalls(manualIndex + 2));
+  EXPECT_EQ(port.Frames().at(manualIndex + 1)[1], 6);
+  EXPECT_EQ(port.Frames().at(manualIndex + 1)[5], 46);
   EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcControl), 1u);
   EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcFeedback), 0u);
+}
+
+// 验证：同一串口被其他站占用时，已排队的旧重试也必须让位于后到的同步手动写。
+TEST_F(AgcMqttLinkTest, ManualWriteCancelsQueuedAgcRetryBeforeBusIsFree) {
+  CheckManualWriteSupersedesFeedback(true);
 }
 
 // 验证：同步手动写若先于回读真正发送，不能把手动改变的功率关联到旧 AGC。

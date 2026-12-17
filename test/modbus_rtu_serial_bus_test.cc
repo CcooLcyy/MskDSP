@@ -47,7 +47,7 @@ TEST_F(ModbusRtuScheduledPtyTest, CloseWaitsForCurrentWriteAndTimeoutReleasesBus
   cases.CloseWaitsForCurrentWriteAndTimeoutReleasesBus();
 }
 
-// 三类持续积压时按 8、4、2 调度，普通读写共享原顺序，空类不阻塞剩余事务。
+// 三类持续积压时按 8、8、2 调度，普通读写共享原顺序，空类不阻塞剩余事务。
 TEST_F(ModbusRtuScheduledPtyTest, AgcBurstsReserveTurnsForFeedbackAndNormalTraffic) {
   cases.AgcBurstsReserveTurnsForFeedbackAndNormalTraffic();
 }
@@ -57,7 +57,12 @@ TEST_F(ModbusRtuScheduledPtyTest, OnlyPendingAgcTransactionsCanBeSuperseded) {
   cases.OnlyPendingAgcTransactionsCanBeSuperseded();
 }
 
-// 验证：优先写和普通手动写均在实际发送时更新写点序号，旧回读不能发帧或冒用新序号。
+// 验证直连串口排队中的重试和补读到期撤销，在途事务与普通读写照常完成。
+TEST_F(ModbusRtuScheduledPtyTest, AgcDeadlinesWithdrawQueuedRequestsOnly) {
+  cases.AgcDeadlinesWithdrawQueuedRequestsOnly();
+}
+
+// 验证新写使旧回读和重试失效，重试提交后仅允许关联新写序号的回读。
 TEST_F(ModbusRtuScheduledPtyTest, NewControlAndManualWriteInvalidateObsoleteFeedback) {
   cases.NewControlAndManualWriteInvalidateObsoleteFeedback();
 }

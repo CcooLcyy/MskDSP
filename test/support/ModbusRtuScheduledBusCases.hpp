@@ -193,21 +193,27 @@ public:
       requests.push_back(StartRequest(40 + i, i == 2, BusPriority::Normal));
       ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, i));
     }
-    for (uint8_t i = 1; i <= 5; ++i) {
+    for (uint8_t i = 1; i <= 9; ++i) {
       requests.push_back(StartRequest(20 + i, false, BusPriority::AgcFeedback));
       ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, i, 3));
     }
     for (uint8_t i = 1; i <= 10; ++i) {
       requests.push_back(StartRequest(i, true, BusPriority::AgcControl));
-      ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, i, 5, 3));
+      ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, i, 9, 3));
     }
-    EXPECT_TRUE(ScheduledBusTestAccess::WaitForWaiters(bus, 7, 11));
+    EXPECT_TRUE(ScheduledBusTestAccess::WaitForWaiters(bus, 11, 11));
+    // 站号 50 已在途，不占排队额度。阻塞首轮最后一笔普通写，核对进入下一轮前的实际提交数。
+    wire.Release(18);
+    ASSERT_TRUE(wire.WaitForCalls(19));
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcControl), 8u);
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcFeedback), 8u);
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::Normal), 3u);
     wire.ReleaseAll();
     for (auto &request : requests) {
       ASSERT_TRUE(Completed(request));
       ASSERT_TRUE(request.get().ok());
     }
-    ExpectOrder({50, 1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 41, 42, 9, 10, 25, 43});
+    ExpectOrder({50, 1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 41, 42, 9, 10, 29, 43});
   }
 
   void OnlyPendingAgcTransactionsCanBeSuperseded() {
@@ -221,8 +227,9 @@ public:
     calls[2] = StartRequest(2, true, BusPriority::Normal, token);
     ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, 1));
     calls[3] = StartRequest(3, false, BusPriority::Normal);
-    calls[4] = StartRequest(4, true, BusPriority::AgcControl, token);
-    calls[6] = StartRequest(6, false, BusPriority::AgcFeedback, token);
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    calls[4] = StartRequest(4, true, BusPriority::AgcControl, token, deadline);
+    calls[6] = StartRequest(6, false, BusPriority::AgcFeedback, token, deadline);
     ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 1, 1, 2));
     calls[5] = StartRequest(5, true, BusPriority::AgcControl);
     calls[7] = StartRequest(7, false, BusPriority::AgcFeedback);
@@ -251,6 +258,43 @@ public:
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::Normal), 2u);
   }
 
+  void AgcDeadlinesWithdrawQueuedRequestsOnly() {
+    std::stop_source stop;
+    orders.fill(99);
+    std::array<std::future<grpc::Status>, 5> calls;
+    ReleaseBeforeJoin cleanup{wire};
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    calls[1] = StartRequest(1, true, BusPriority::AgcControl, {}, deadline);
+    ASSERT_TRUE(wire.WaitForCalls(1));
+    calls[2] = StartRequest(2, true, BusPriority::AgcControl, stop.get_token(), deadline);
+    calls[3] = StartRequest(3, false, BusPriority::AgcFeedback, {}, deadline);
+    calls[4] = StartRequest(4, false, BusPriority::Normal, {}, deadline);
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 1, 1, 1));
+    // 保持首笔应答阻塞，带或不带停止令牌的后续有功事务均须自行到期。
+    for (auto id : {2, 3}) {
+      ASSERT_EQ(calls[id].wait_until(deadline + 1s), std::future_status::ready);
+      EXPECT_EQ(calls[id].get().error_code(), grpc::StatusCode::CANCELLED);
+      EXPECT_EQ(orders[id], 0u);
+    }
+    EXPECT_GE(std::chrono::steady_clock::now(), deadline);
+    EXPECT_EQ(calls[1].wait_for(0ms), std::future_status::timeout);
+    EXPECT_EQ(calls[4].wait_for(0ms), std::future_status::timeout);
+    EXPECT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, 1));
+    wire.ReleaseAll();
+    for (auto id : {1, 4}) {
+      ASSERT_TRUE(Completed(calls[id]));
+      ASSERT_TRUE(calls[id].get().ok());
+    }
+    // 无需排队时，已经过期的补读也不能发帧或取得序号。
+    auto expired = StartRequest(5, false, BusPriority::AgcFeedback, {}, deadline);
+    EXPECT_EQ(expired.get().error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_EQ(orders[5], 0u);
+    ExpectOrder({1, 4});
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcControl), 1u);
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcFeedback), 0u);
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::Normal), 1u);
+  }
+
   void NewControlAndManualWriteInvalidateObsoleteFeedback() {
     std::atomic<uint64_t> lastWrite{0};
     uint64_t writeOrder = 0;
@@ -268,9 +312,14 @@ public:
     ASSERT_EQ(writeOrder, 1u);
     ASSERT_EQ(lastWrite.load(), 1u);
     feedback.expectedWriteOrder = writeOrder;
+    uint64_t retryOrder = 99;
+    auto retry = control;
+    retry.transactionOrder = &retryOrder;
+    retry.expectedWriteOrder = writeOrder;
+    retry.deadline = std::chrono::steady_clock::now() + 30s;
 
-    // 回读排队时仍有效，新控制先取到串口，旧回读必须在提交前再核对一次。
-    std::array<std::future<grpc::Status>, 3> calls;
+    // 入队时原写序号仍有效，新控制先取到串口，旧回读与重试都要在提交前重新核对。
+    std::array<std::future<grpc::Status>, 4> calls;
     ReleaseBeforeJoin cleanup{wire};
     calls[0] = StartRequest(3, false, BusPriority::Normal);
     ASSERT_TRUE(wire.WaitForCalls(2));
@@ -278,6 +327,8 @@ public:
     ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, 1, 0));
     calls[2] = std::async(std::launch::async, [&] { return bus.WriteSingleRegister(control, 10, 45); });
     ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 1, 1, 0));
+    calls[3] = std::async(std::launch::async, [&] { return bus.WriteSingleRegister(retry, 10, 40); });
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 2, 1, 0));
     EXPECT_EQ(lastWrite.load(), 1u);
     wire.Release();
     ASSERT_TRUE(wire.WaitForCalls(3));
@@ -288,6 +339,8 @@ public:
     EXPECT_EQ(orders[3], 2u);
     EXPECT_EQ(calls[1].get().error_code(), grpc::StatusCode::CANCELLED);
     ASSERT_TRUE(calls[2].get().ok());
+    EXPECT_EQ(calls[3].get().error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_EQ(retryOrder, 0u);
     EXPECT_EQ(writeOrder, 3u);
     EXPECT_EQ(readOrder, 0u);
     EXPECT_EQ(sample, 777);
@@ -299,6 +352,7 @@ public:
     stopped.request_stop();
     BusTarget manual{7, "手动写", stopped.get_token()};
     manual.lastWriteOrder = &lastWrite;
+    manual.deadline = std::chrono::steady_clock::now();
     ASSERT_TRUE(bus.WriteSingleRegister(manual, 10, 46).ok());
     ASSERT_EQ(lastWrite.load(), 4u);
     readOrder = 99;
@@ -321,6 +375,19 @@ public:
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcControl), 3u);
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcFeedback), 1u);
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::Normal), 2u);
+
+    // 同点序号未变时可以重试，提交后必须切换到重试的新序号才能继续回读。
+    retry.expectedWriteOrder = writeOrder;
+    ASSERT_TRUE(bus.WriteSingleRegister(retry, 10, 50).ok());
+    ASSERT_EQ(retryOrder, 7u);
+    ASSERT_EQ(lastWrite.load(), retryOrder);
+    EXPECT_EQ(bus.ReadHoldingRegister(feedback, 20, &sample).error_code(), grpc::StatusCode::CANCELLED);
+    EXPECT_EQ(readOrder, 0u);
+    feedback.expectedWriteOrder = retryOrder;
+    ASSERT_TRUE(bus.ReadHoldingRegister(feedback, 20, &sample).ok());
+    EXPECT_EQ(readOrder, 8u);
+    EXPECT_EQ(lastWrite.load(), retryOrder);
+    EXPECT_EQ(wire.Frames().size(), 8u);
   }
 
   void MismatchedPriorityStaysInNormalQueue() {
@@ -348,9 +415,11 @@ private:
   }
 
   // 单口顺序测试用不同站号标记每笔请求，方便核对真实提交顺序。
-  std::future<grpc::Status> StartRequest(uint8_t id, bool write, BusPriority priority, std::stop_token stop = {}) {
+  std::future<grpc::Status> StartRequest(uint8_t id, bool write, BusPriority priority, std::stop_token stop = {},
+                                         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) {
     BusTarget target{id, "调度测试", stop, priority};
     target.transactionOrder = &orders[id];
+    target.deadline = deadline;
     return std::async(std::launch::async, [this, target, write] {
       if (write) return bus.WriteSingleRegister(target, 10, 42);
       uint16_t value = 0;

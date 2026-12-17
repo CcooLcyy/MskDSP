@@ -123,6 +123,8 @@ private:
     std::optional<PowerRead> powerRead;
     // 仅同一来源的新绝对设点可以撤销尚未提交的事务。
     std::stop_source superseded{std::nostopstate};
+    // 重试和补读必须让位于该连接的下一条命令，不能用此信号取消首次增量写。
+    std::stop_source followUps{std::nostopstate};
     std::chrono::steady_clock::time_point received = std::chrono::steady_clock::now();
   };
 
@@ -135,6 +137,7 @@ private:
     bool Push(PendingWriteCommand command);
     bool WaitPop(std::stop_token stopToken, PendingWriteCommand* out);
     void Close(bool discardPending);
+    std::stop_source CurrentFollowUps() const;
     uint64_t replacedCount() const;
 
   private:
@@ -149,6 +152,7 @@ private:
     };
     std::deque<PendingWriteCommand> pending_;
     std::optional<ActiveAbsolute> active_;
+    std::stop_source followUps_{std::nostopstate};
     std::shared_ptr<TokenHistory> latestTokenByTag_;
     bool closed_{false};
     uint64_t replacedCount_{0};
@@ -207,7 +211,16 @@ private:
     uint64_t writeOrder = 0;
     std::chrono::steady_clock::time_point expires;
     std::stop_token superseded;
+    std::stop_source followUps{std::nostopstate};
+    std::optional<mskdsp::numeric::Decimal20> lastReportedPower;
     unsigned remainingPolls = 3;
+  };
+  struct WriteAttempt {
+    std::stop_token stopToken{};
+    FeedbackWindow* window = nullptr;
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+    // 同步命令只撤销接收时已有的追加任务。参数校验失败时不打断正在进行的观察。
+    std::stop_source previousFollowUps{std::nostopstate};
   };
   struct PollSamples {
     // 只在处理和发布已完成的采样时持有，等待总线期间必须释放。
@@ -284,19 +297,21 @@ private:
                                            bool& reused);
   std::shared_ptr<Bus> releaseMqttBusLocked(const MqttKey& key);
   void startCommandSubscribeLocked(const std::string& connName, LinkRuntime* link);
+  grpc::Status executeSubscribedWrite(const std::string& connName, const ModbusRTUProto::LinkConfig& config,
+                                      const PendingWriteCommand& command, const std::shared_ptr<Bus>& bus,
+                                      PollSamples& samples, FeedbackWindow& window);
   grpc::Status executeWriteCommand(const std::string& connName,
                                    const ModbusRTUProto::LinkConfig& config,
                                    const PointTable::Point& point,
                                    std::shared_ptr<Bus> bus,
                                    const DataCenterProto::PointUpdate& update,
-                                   PollSamples& samples, std::stop_token superseded = {},
-                                   FeedbackWindow* pendingFeedback = nullptr);
+                                   PollSamples& samples, const WriteAttempt& attempt);
 
   grpc::Status stopLink(const std::string& connName, bool markSamplesNotTopical,
                         std::unique_lock<std::mutex>& mutationLock);
   static DataCenterProto::PublishRequest makeSampleUpdate(uint32_t connId, const std::string& tag,
                                                          const PollSample& sample);
-  void publishSampleLocked(const std::string& connName, uint32_t connId, const std::string& tag,
+  bool publishSampleLocked(const std::string& connName, uint32_t connId, const std::string& tag,
                            PollSample& sample, const DataCenterProto::AgcPowerFeedback* feedback);
   void acceptSample(const std::string& connName, uint32_t connId, PollSamples& samples,
                     const std::string& tag, PollSample::Value value, const mskdsp::numeric::Decimal20& deadband,

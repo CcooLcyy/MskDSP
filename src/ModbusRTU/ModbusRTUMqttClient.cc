@@ -102,14 +102,14 @@ grpc::Status MqttClient::RequestAndWait(const std::string& requestTopic,
   req.set_payload(payload);
   req.set_qos(1);
   req.set_retain(false);
-  req.set_timeout_ms(timeoutMs);
+  const uint32_t effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : kDefaultRequestTimeoutMs;
+  req.set_timeout_ms(effectiveTimeoutMs);
   req.set_retry_times(retryTimes);
   req.set_retry_interval_ms(retryIntervalMs);
   req.set_match_field(matchField);
 
   MQTTManagerProto::RequestAndWaitResponse resp;
   grpc::ClientContext ctx;
-  const uint32_t effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : 3000;
   const uint32_t effectiveRetryIntervalMs = retryIntervalMs > 0 ? retryIntervalMs : 500;
   const int64_t totalMs = static_cast<int64_t>(effectiveTimeoutMs) * (retryTimes + 1) +
                           static_cast<int64_t>(effectiveRetryIntervalMs) * retryTimes + 1000;

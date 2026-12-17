@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <format>
 #include <stop_token>
@@ -42,9 +43,11 @@ struct BusTarget {
   uint64_t *transactionOrder = nullptr;
   // 取得总线时最后一笔已提交序号。发帧前失败也能据此辨别后续成功的回读。
   uint64_t *precedingOrder = nullptr;
-  // 同一写点的同步和订阅写共用提交序号。回读只有在写点未被再次写入时才可提交。
+  // 同一写点的同步和订阅写共用提交序号。重试和回读仅在原写序号仍有效时提交，重试写再更新序号。
   std::atomic<uint64_t> *lastWriteOrder = nullptr;
   uint64_t expectedWriteOrder = 0;
+  // 仅限制有功事务的提交时刻。普通读写及已经发出的事务仍使用原传输超时。
+  std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
 };
 
 class Bus {

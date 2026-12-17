@@ -169,7 +169,7 @@ ModbusRTU MQTT 配置示例：
               "stop_bits": "STOP_BITS_ONE"
             },
             "serial_port": "RS485-1",
-            "request_timeout_ms": 3000,
+            "request_timeout_ms": 2000,
             "serial_byte_timeout_ms": 100,
             "serial_frame_timeout_ms": 100,
             "serial_est_size": 256,

@@ -3,6 +3,7 @@
 #include <grpcpp/channel.h>
 #include <grpcpp/support/status.h>
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -15,6 +16,8 @@ namespace ModbusRTU {
 
 class MqttClient {
 public:
+  static constexpr uint32_t kDefaultRequestTimeoutMs = 2000;
+
   explicit MqttClient(std::string moduleName);
 
   void setConfig(const ModbusRTUProto::MqttConfig& config);

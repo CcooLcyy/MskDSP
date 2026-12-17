@@ -6,6 +6,20 @@
 #include "Logger.h"
 
 namespace ModbusRTU {
+namespace {
+
+bool expired(const BusTarget& target) {
+  return target.deadline != std::chrono::steady_clock::time_point::max() &&
+         std::chrono::steady_clock::now() >= target.deadline;
+}
+
+bool cancelled(const BusTarget& target) {
+  return target.stopToken.stop_requested() || expired(target) ||
+         (target.expectedWriteOrder && target.lastWriteOrder &&
+          target.lastWriteOrder->load() != target.expectedWriteOrder);
+}
+
+}  // 匿名命名空间结束
 
 std::string_view ScheduledBus::priorityName(BusPriority priority) {
   if (priority == BusPriority::AgcControl) return "有功控制";
@@ -44,13 +58,21 @@ grpc::Status ScheduledBus::Transaction::acquire(BusTarget& target, uint8_t funct
   const bool read = function == 0x01 || function == 0x03 || function == 0x04;
   // 优先级来自业务关联，功能码只用于校验方向。普通写即使收到停止信号也必须排空。
   if (read) {
-    if (target.priority != BusPriority::AgcFeedback) target.priority = BusPriority::Normal;
+    if (target.priority != BusPriority::AgcFeedback) {
+      target.priority = BusPriority::Normal;
+      target.lastWriteOrder = nullptr;
+    }
   } else if (target.priority != BusPriority::AgcControl) {
     target.priority = BusPriority::Normal;
     target.stopToken = {};
   }
+  if (target.priority == BusPriority::Normal) target.deadline = std::chrono::steady_clock::time_point::max();
   const auto start = std::chrono::steady_clock::now();
   std::unique_lock lock(bus_.mu_);
+  if (cancelled(target)) {
+    lock.unlock();
+    return bus_.cancelledBeforeSend(target);
+  }
   // 已经通知的节点还未拿回锁时，新请求也必须排队。
   if (bus_.inFlight_ || bus_.granted_) {
     queued_ = &bus_.queueFor(target.priority);
@@ -65,7 +87,9 @@ grpc::Status ScheduledBus::Transaction::acquire(BusTarget& target, uint8_t funct
       queue.erase(ticket);
     };
     try {
-      if (target.stopToken.stop_possible()) {
+      if (target.deadline != std::chrono::steady_clock::time_point::max()) {
+        ticket->wait_until(lock, target.stopToken, target.deadline, available);
+      } else if (target.stopToken.stop_possible()) {
         ticket->wait(lock, target.stopToken, available);
       } else {
         ticket->wait(lock, available);
@@ -75,13 +99,14 @@ grpc::Status ScheduledBus::Transaction::acquire(BusTarget& target, uint8_t funct
       bus_.wakeNextLocked();
       throw;
     }
+    // 被选中、到期与撤销可能同时发生。未获准或已失效的事务让出机会，不消耗额度。
+    const bool granted = available();
     withdraw();
-  }
-  // 被选中与撤销可能同时发生。未提交的事务让出机会，不消耗额度。
-  if (target.stopToken.stop_requested()) {
-    bus_.wakeNextLocked();
-    lock.unlock();
-    return bus_.cancelledBeforeSend(target);
+    if (!granted || cancelled(target)) {
+      bus_.wakeNextLocked();
+      lock.unlock();
+      return bus_.cancelledBeforeSend(target);
+    }
   }
   if (target.precedingOrder) *target.precedingOrder = bus_.lastTransactionOrder_;
   bus_.inFlight_ = true;
@@ -93,10 +118,8 @@ grpc::Status ScheduledBus::Transaction::acquire(BusTarget& target, uint8_t funct
 
 grpc::Status ScheduledBus::Transaction::commit(const BusTarget& target) {
   std::unique_lock lock(bus_.mu_);
-  // 等待线路静默或封装透传请求期间，旧目标仍可能被替换，手动写也会使原回读失效。
-  if (target.stopToken.stop_requested() ||
-      (target.expectedWriteOrder && target.lastWriteOrder &&
-       target.lastWriteOrder->load() != target.expectedWriteOrder)) {
+  // 等待线路静默或封装透传请求期间，重试和补读仍可能到期或被新命令撤销。
+  if (cancelled(target)) {
     lock.unlock();
     return bus_.cancelledBeforeSend(target);
   }
@@ -106,7 +129,7 @@ grpc::Status ScheduledBus::Transaction::commit(const BusTarget& target) {
   counters.longestWaitUs = std::max(counters.longestWaitUs, waitUs_);
   order_ = ++bus_.lastTransactionOrder_;
   if (target.transactionOrder) *target.transactionOrder = order_;
-  if (target.lastWriteOrder && !target.expectedWriteOrder) target.lastWriteOrder->store(order_);
+  if (target.lastWriteOrder && target.priority != BusPriority::AgcFeedback) target.lastWriteOrder->store(order_);
   return grpc::Status::OK;
 }
 
@@ -142,8 +165,8 @@ void ScheduledBus::wakeNextLocked() {
 }
 
 grpc::Status ScheduledBus::cancelledBeforeSend(const BusTarget& target) const {
-  LOG_DEBUG("ModbusRTU 撤销未提交事务: {}, conn_name={}, device_id={}, 类别={}",
-            context_, target.connName, target.deviceId, priorityName(target.priority));
+  LOG_DEBUG("ModbusRTU 撤销未提交事务: {}, conn_name={}, device_id={}, 类别={}, 已到期={}, 预期写序号={}",
+            context_, target.connName, target.deviceId, priorityName(target.priority), expired(target), target.expectedWriteOrder);
   if (target.priority == BusPriority::AgcControl) {
     return {grpc::StatusCode::CANCELLED, "旧有功设点已撤销，未发送串口写请求"};
   }

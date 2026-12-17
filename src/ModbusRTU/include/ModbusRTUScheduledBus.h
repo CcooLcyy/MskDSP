@@ -68,7 +68,7 @@ private:
 
   const std::string context_;
   WaitQueue controlQueue_{8};
-  WaitQueue feedbackQueue_{4};
+  WaitQueue feedbackQueue_{8};
   WaitQueue normalQueue_{2};
   // 通知到重新持锁之间保留已选节点，后来者不能抢走它的机会。
   std::condition_variable_any* granted_ = nullptr;

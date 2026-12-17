@@ -31,6 +31,21 @@ constexpr std::string_view kAlarmModule = "ModbusRTU";
 constexpr uint32_t kAcquisitionAlarmThreshold = 3;
 constexpr uint32_t kSampleNotTopical = DataCenterProto::QUALITY_FLAG_NOT_TOPICAL;
 constexpr uint32_t kSampleInvalid = DataCenterProto::QUALITY_FLAG_INVALID | kSampleNotTopical;
+constexpr auto kFeedbackLifetime = std::chrono::seconds(30);
+constexpr auto kWriteRetryDelay = std::chrono::seconds(1);
+constexpr std::array kPowerReadDelays{std::chrono::seconds(0), std::chrono::seconds(2), std::chrono::seconds(4)};
+
+// 只等待本连接的写线程，不持有总线或采样锁。下一条命令、停链或实测稳定可立即唤醒。
+bool waitForFollowUp(std::stop_token token, std::chrono::seconds delay,
+                     std::chrono::steady_clock::time_point deadline) {
+  const auto due = std::chrono::steady_clock::now() + delay;
+  if (!token.stop_possible() || token.stop_requested() || due >= deadline) return false;
+  std::mutex mu;
+  std::condition_variable_any cv;
+  std::unique_lock lock(mu);
+  cv.wait_until(lock, token, due, [] { return false; });
+  return !token.stop_requested() && std::chrono::steady_clock::now() < deadline;
+}
 
 uint32_t readFailureFlags(const grpc::Status& status) {
   return IsReadExceptionStatus(status) ? kSampleInvalid : kSampleNotTopical;
@@ -50,7 +65,6 @@ constexpr uint32_t kDefaultBaudRate = 9600;
 constexpr uint32_t kDefaultDataBits = 8;
 constexpr uint32_t kDefaultReadTimeoutMs = 1000;
 constexpr uint32_t kDefaultPollIntervalMs = 1000;
-constexpr uint32_t kDefaultRequestTimeoutMs = 3000;
 constexpr uint32_t kDefaultSerialByteTimeoutMs = 100;
 constexpr uint32_t kDefaultSerialFrameTimeoutMs = 100;
 constexpr uint32_t kDefaultSerialEstSize = 256;
@@ -849,7 +863,9 @@ grpc::Status LinkManager::normalizeLinkConfig(const ModbusRTUProto::LinkConfig& 
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "TRANSPORT_MQTT_UART 要求 serial_port 不能为空");
     }
     if (out->request_timeout_ms() == 0) {
-      out->set_request_timeout_ms(kDefaultRequestTimeoutMs);
+      out->set_request_timeout_ms(MqttClient::kDefaultRequestTimeoutMs);
+      LOG_INFO("ModbusRTU MQTT UART 使用默认请求超时: conn_name={}, serial_port={}, 超时={}毫秒",
+               out->conn_name(), out->serial_port(), out->request_timeout_ms());
     }
     if (out->serial_byte_timeout_ms() == 0) {
       out->set_serial_byte_timeout_ms(kDefaultSerialByteTimeoutMs);
@@ -1321,6 +1337,13 @@ bool LinkManager::LatestCommandQueue::Push(PendingWriteCommand command) {
     last = update.agc_dispatch().token();
   }
 
+  // 重复快照已在上面过滤。任何待处理的新命令都优先于旧命令的重试或补读。
+  followUps_.request_stop();
+  if (command.powerRead) {
+    // 入队时就建立标记，稍后到达的同步手动写也能阻止尚未出队的旧命令追加事务。
+    followUps_ = std::stop_source{};
+    command.followUps = followUps_;
+  }
   bool replaced = false;
   const auto sameSource = [&](uint32_t source, const std::string& sourceTag) {
     return marked && update.agc_dispatch().absolute() && update.src_conn_id() == source &&
@@ -1370,6 +1393,7 @@ bool LinkManager::LatestCommandQueue::WaitPop(std::stop_token stopToken, Pending
   *out = std::move(pending_.front());
   pending_.pop_front();
   const auto& update = out->update;
+  if (!pending_.empty() || closed_) out->followUps.request_stop();
   if (update.has_agc_dispatch() && update.agc_dispatch().absolute()) {
     out->superseded = std::stop_source{};
     active_.emplace(ActiveAbsolute{update.src_conn_id(), update.src_tag(), update.dst_tag(), out->superseded});
@@ -1383,12 +1407,18 @@ void LinkManager::LatestCommandQueue::Close(bool discardPending) {
   {
     std::lock_guard lock(mu_);
     closed_ = true;
+    followUps_.request_stop();
     if (discardPending) {
       pending_.clear();
       if (active_) active_->superseded.request_stop();
     }
   }
   cv_.notify_all();
+}
+
+std::stop_source LinkManager::LatestCommandQueue::CurrentFollowUps() const {
+  std::lock_guard lock(mu_);
+  return followUps_;
 }
 
 uint64_t LinkManager::LatestCommandQueue::replacedCount() const {
@@ -1446,17 +1476,8 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
         PendingWriteCommand command;
         while (commandQueue->WaitPop(st, &command)) {
           FeedbackWindow window;
-          const auto& update = command.update;
-          const auto& dispatch = update.agc_dispatch();
-          auto status = executeWriteCommand(connName, config, command.point, bus, update, *samples,
-                                            command.superseded.get_token(), command.powerRead ? &window : nullptr);
-          if (command.powerRead) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - command.received).count();
-            LOG_INFO("ModbusRTU AGC 有功写结束: conn_name={}, token={}, 事务序号={}, 成功={}, 收到设点至写结束={}毫秒, 原因={}",
-                     connName, dispatch.token(), window.writeOrder, status.ok(), elapsed, status.error_message());
-          }
-          if (status.error_code() == grpc::StatusCode::CANCELLED && command.superseded.stop_requested()) {
+          const auto status = executeSubscribedWrite(connName, config, command, bus, *samples, window);
+          if (status.error_code() == grpc::StatusCode::CANCELLED && command.powerRead && !window.writeOrder) {
             continue;
           }
           if (!status.ok()) {
@@ -1582,13 +1603,55 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
       });
 }
 
+grpc::Status LinkManager::executeSubscribedWrite(const std::string& connName,
+                                                 const ModbusRTUProto::LinkConfig& config,
+                                                 const PendingWriteCommand& command,
+                                                 const std::shared_ptr<Bus>& bus, PollSamples& samples,
+                                                 FeedbackWindow& window) {
+  const auto& update = command.update;
+  if (!command.powerRead) return executeWriteCommand(connName, config, command.point, bus, update, samples, {});
+
+  const auto& dispatch = update.agc_dispatch();
+  const auto deadline = command.received + kFeedbackLifetime;
+  const auto write = [&](bool retry) {
+    WriteAttempt attempt{.stopToken = retry ? command.followUps.get_token() : command.superseded.get_token(),
+                         .window = &window};
+    if (retry) attempt.deadline = deadline;
+    auto status = executeWriteCommand(connName, config, command.point, bus, update, samples, attempt);
+    if (status.ok()) window.expires = std::chrono::steady_clock::now() + kFeedbackLifetime;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - command.received).count();
+    LOG_INFO("ModbusRTU AGC 有功写结束: conn_name={}, token={}, 事务序号={}, 成功={}, 收到设点至写结束={}毫秒, 重试={}, 原因={}",
+             connName, dispatch.token(), window.writeOrder, status.ok(), elapsed, retry, status.error_message());
+    return status;
+  };
+  auto status = write(false);
+  // 仅允许对已提交、结果不确定的绝对设点补发一次。不能重放增量或重试设备明确拒绝的写入。
+  if (!dispatch.absolute() || !window.writeOrder ||
+      (status.error_code() != grpc::StatusCode::DEADLINE_EXCEEDED &&
+       status.error_code() != grpc::StatusCode::UNAVAILABLE)) return status;
+  auto* lastWrite = samples.writeOrder(command.point.tag);
+  if (!lastWrite || lastWrite->load() != window.writeOrder ||
+      !waitForFollowUp(command.followUps.get_token(), kWriteRetryDelay, deadline) ||
+      lastWrite->load() != window.writeOrder) return status;
+  LOG_INFO("ModbusRTU 重试单台有功设点: conn_name={}, tag={}, token={}, 原写序号={}",
+           connName, command.point.tag, dispatch.token(), window.writeOrder);
+  auto retry = write(true);
+  if (retry.error_code() == grpc::StatusCode::CANCELLED && !window.writeOrder &&
+      !command.followUps.stop_requested() && std::chrono::steady_clock::now() >= deadline) {
+    LOG_WARNING("ModbusRTU 单台有功重试排队过期，保留首次写失败: conn_name={}, token={}, 原因={}",
+                connName, dispatch.token(), status.error_message());
+    return status;
+  }
+  return retry;
+}
+
 grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
                                               const ModbusRTUProto::LinkConfig& config,
                                               const PointTable::Point& point,
                                               std::shared_ptr<Bus> bus,
                                               const DataCenterProto::PointUpdate& update,
-                                              PollSamples& samples, std::stop_token superseded,
-                                              FeedbackWindow* pendingFeedback) {
+                                              PollSamples& samples, const WriteAttempt& attempt) {
   if (!bus) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "总线未就绪");
   }
@@ -1620,12 +1683,19 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
 
   std::vector<uint16_t> values;
   auto status = grpc::Status::OK;
-  BusTarget target{static_cast<uint8_t>(config.device_id()), connName, superseded,
+  BusTarget target{static_cast<uint8_t>(config.device_id()), connName, attempt.stopToken,
                    update.has_agc_dispatch() ? BusPriority::AgcControl : BusPriority::Normal};
-  if (pendingFeedback) target.transactionOrder = &pendingFeedback->writeOrder;
+  auto* pendingFeedback = attempt.window;
+  if (pendingFeedback) {
+    // 首写预期序号为 0。重试先保存首写序号，再由串口把本次提交序号写回窗口。
+    target.expectedWriteOrder = pendingFeedback->writeOrder;
+    target.transactionOrder = &pendingFeedback->writeOrder;
+    target.deadline = attempt.deadline;
+  }
   target.lastWriteOrder = samples.writeOrder(point.tag);
   if (isWriteSingleCoilFunction(point.function)) {
     const bool coilValue = !engValue->IsZero();
+    attempt.previousFollowUps.request_stop();
     LOG_INFO("ModbusRTU 触发写单线圈: conn_name={}, tag={}, device_id={}, address={}, value={}",
              connName, point.tag, config.device_id(), address, coilValue);
     status = bus->WriteSingleCoil(target, static_cast<uint16_t>(address), coilValue);
@@ -1648,10 +1718,12 @@ grpc::Status LinkManager::executeWriteCommand(const std::string& connName,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "写多寄存器数量不能超过 123");
   }
 
+  if (point.function == ModbusRTUProto::FUNCTION_WRITE_SINGLE_REGISTER && values.size() != 1) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "写单寄存器编码数量异常");
+  }
+  // 在手动写排入普通队列之前撤销旧追加事务，防止旧重试借控制优先级超车。
+  attempt.previousFollowUps.request_stop();
   if (point.function == ModbusRTUProto::FUNCTION_WRITE_SINGLE_REGISTER) {
-    if (values.size() != 1) {
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "写单寄存器编码数量异常");
-    }
     LOG_INFO("ModbusRTU 触发写单寄存器: conn_name={}, tag={}, device_id={}, address={}, value={}, raw={}",
              connName,
              point.tag,
@@ -1737,6 +1809,7 @@ grpc::Status LinkManager::ExecuteCommand(
   std::shared_ptr<Bus> bus;
   std::shared_ptr<CommandGate> commandGate;
   std::shared_ptr<PollSamples> samples;
+  WriteAttempt attempt;
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto linkIt = linksByName_.end();
@@ -1789,6 +1862,7 @@ grpc::Status LinkManager::ExecuteCommand(
     }
     link.commandGate->active += 1;
     commandGate = link.commandGate;
+    if (link.dcCommandQueue) attempt.previousFollowUps = link.dcCommandQueue->CurrentFollowUps();
   }
 
   struct CommandCompletion {
@@ -1822,7 +1896,7 @@ grpc::Status LinkManager::ExecuteCommand(
            point.tag,
            requestedDecimal->ToString(),
            request.request_id());
-  auto status = executeWriteCommand(connName, config, point, bus, update, *samples);
+  auto status = executeWriteCommand(connName, config, point, bus, update, *samples, attempt);
   if (!status.ok()) {
     updateLastError(connName, status.error_message(), LastErrorSource::kCommand);
     if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
@@ -2767,7 +2841,7 @@ void LinkManager::publishStoppedSamples(const std::string& connName, uint32_t co
            connName, request.points_size());
 }
 
-void LinkManager::publishSampleLocked(const std::string& connName, uint32_t connId, const std::string& tag,
+bool LinkManager::publishSampleLocked(const std::string& connName, uint32_t connId, const std::string& tag,
                                       PollSample& sample, const DataCenterProto::AgcPowerFeedback* feedback) {
   auto request = makeSampleUpdate(connId, tag, sample);
   if (feedback) *request.mutable_agc_feedback() = *feedback;
@@ -2776,7 +2850,7 @@ void LinkManager::publishSampleLocked(const std::string& connName, uint32_t conn
     updateLastError(connName, status.error_message());
     LOG_ERROR("ModbusRTU 发布采集值失败: conn_name={}, tag={}, 品质位=0x{:02X}, 原因={}",
               connName, tag, sample.flags, status.error_message());
-    return;
+    return false;
   }
   if (feedback) {
     LOG_DEBUG("ModbusRTU 已发布写后有功实测: conn_name={}, tag={}, token={}, 事务序号={}, 采样时间={}",
@@ -2791,6 +2865,7 @@ void LinkManager::publishSampleLocked(const std::string& connName, uint32_t conn
   if (sample.flags == 0) {
     if (const auto* numeric = std::get_if<Decimal20>(&sample.value)) sample.publishedNumeric = *numeric;
   }
+  return true;
 }
 
 void LinkManager::acceptSample(const std::string& connName, uint32_t connId, PollSamples& samples,
@@ -2810,7 +2885,7 @@ void LinkManager::acceptSample(const std::string& connName, uint32_t connId, Pol
   const bool filtered = !sample.qualityChanged && sample.publishedFlags == 0 &&
                         numeric && sample.publishedNumeric &&
                         !mskdsp::numeric::ShouldReport(*numeric, *sample.publishedNumeric, deadband);
-  const DataCenterProto::AgcPowerFeedback* feedback = nullptr;
+  FeedbackWindow* matched = nullptr;
   if (auto it = samples.feedbackByTag.find(tag); it != samples.feedbackByTag.end()) {
     auto& window = it->second;
     const auto* lastWriteOrder = samples.writeOrder(window.writeTag);
@@ -2818,17 +2893,28 @@ void LinkManager::acceptSample(const std::string& connName, uint32_t connId, Pol
         !lastWriteOrder || lastWriteOrder->load() != window.writeOrder) {
       samples.feedbackByTag.erase(it);
     } else if (order > window.writeOrder && numeric && (!filtered || priorityRead || window.remainingPolls > 0)) {
-      feedback = &window.feedback;
+      matched = &window;
       // 正常上报的爬坡量测不占额外名额，稳定后仍能采到同值确认。
       if (filtered && !priorityRead) --window.remainingPolls;
     }
   }
-  if (!feedback && filtered) {
+  if (!matched && filtered) {
     LOG_DEBUG("ModbusRTU 死区过滤上报: conn_name={}, tag={}, 当前值={}, 上次值={}, 死区={}",
               connName, tag, numeric->ToString(), sample.publishedNumeric->ToString(), deadband.ToString());
     return;
   }
-  publishSampleLocked(connName, connId, tag, sample, feedback);
+  const bool published = publishSampleLocked(connName, connId, tag, sample, matched ? &matched->feedback : nullptr);
+  if (!matched || !matched->followUps.stop_possible() || matched->followUps.stop_requested()) return;
+  // 普通轮询也可提供新实测。串口层只判断是否还要补读，不推断设点与量测的单位或达标状态。
+  if (!published) {
+    matched->lastReportedPower.reset();
+  } else if (matched->lastReportedPower && *matched->lastReportedPower == *numeric) {
+    matched->followUps.request_stop();
+    LOG_DEBUG("ModbusRTU 两次关联实测相同，停止补读: conn_name={}, tag={}, token={}, 实测={}",
+              connName, tag, matched->feedback.token(), numeric->ToString());
+  } else {
+    matched->lastReportedPower = *numeric;
+  }
 }
 
 void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTUProto::LinkConfig& config,
@@ -2836,7 +2922,8 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
                                     FeedbackWindow window, std::stop_token stopToken) {
   const auto& read = *command.powerRead;
   const auto& dispatch = command.update.agc_dispatch();
-  const auto ack = std::chrono::steady_clock::now();
+  const auto deadline = window.expires;
+  const auto ack = deadline - kFeedbackLifetime;
   const auto writeOrder = window.writeOrder;
   auto* lastWriteOrder = samples.writeOrder(command.update.dst_tag());
   if (!lastWriteOrder || lastWriteOrder->load() != writeOrder) return;
@@ -2850,8 +2937,8 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
   window.feedback.set_measurement_tag(dispatch.measurement_tag());
   window.feedback.set_route_revision(dispatch.route_revision());
   window.writeTag = command.update.dst_tag();
-  window.expires = ack + std::chrono::seconds(30);
   window.superseded = command.superseded.get_token();
+  window.followUps = command.followUps;
   if (window.feedback.has_write_grid()) {
     const auto& grid = window.feedback.write_grid();
     LOG_DEBUG("ModbusRTU 有功写点参数: conn_name={}, tag={}, token={}, 设点={}, 步长={}, 可上调步数={}, 可下调步数={}",
@@ -2864,28 +2951,44 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
     // 同一量测点可能紧接着收到增量指令，整窗替换确保不继承旧绝对设点的参数和名额。
     samples.feedbackByTag.insert_or_assign(read.point.tag, std::move(window));
   }
-  uint64_t order = 0;
-  BusTarget target{static_cast<uint8_t>(config.device_id()), connName, cancel.get_token(), BusPriority::AgcFeedback};
-  target.transactionOrder = &order;
-  target.lastWriteOrder = lastWriteOrder;
-  target.expectedWriteOrder = writeOrder;
-  Decimal20 value;
-  bool decodeFailed = false;
-  const auto status = readNumericRegister(bus, target, read.point, read.start, read.quantity, read.offset,
-                                          &value, decodeFailed);
-  const auto tsMs = sampleTimeMs();
-  if (cancel.stop_requested() || lastWriteOrder->load() != writeOrder) return;
-  if (!status.ok()) {
-    // 单次优先读不能代表整个采集轮次，留给正常轮询处理品质和通信状态。
-    LOG_WARNING("ModbusRTU 写后有功回读失败: conn_name={}, tag={}, token={}, 原因={}",
-                connName, read.point.tag, dispatch.token(), status.error_message());
-    return;
+  for (size_t i = 0; i < kPowerReadDelays.size(); ++i) {
+    // 只有首次回读沿用写命令的替换规则。补读还须让位于下一条命令或已上送的同值实测。
+    const auto token = i == 0 ? cancel.get_token() : command.followUps.get_token();
+    if (i != 0 && !waitForFollowUp(token, kPowerReadDelays[i], deadline)) return;
+    if (cancel.stop_requested() || lastWriteOrder->load() != writeOrder) return;
+    PollOrder order;
+    BusTarget target{static_cast<uint8_t>(config.device_id()), connName, token, BusPriority::AgcFeedback};
+    target.transactionOrder = &order.submitted;
+    target.precedingOrder = &order.preceding;
+    target.lastWriteOrder = lastWriteOrder;
+    target.expectedWriteOrder = writeOrder;
+    target.deadline = deadline;
+    Decimal20 value;
+    bool decodeFailed = false;
+    const auto status = readNumericRegister(bus, target, read.point, read.start, read.quantity, read.offset,
+                                            &value, decodeFailed);
+    const auto tsMs = sampleTimeMs();
+    if (cancel.stop_requested() || lastWriteOrder->load() != writeOrder || token.stop_requested() ||
+        std::chrono::steady_clock::now() >= deadline) return;
+    if (!status.ok()) {
+      // 优先读不改变整轮采集品质，也不允许用失败前后的两个相同值提前结束观察。
+      LOG_WARNING("ModbusRTU 写后有功回读失败: conn_name={}, tag={}, token={}, 第{}次, 原因={}",
+                  connName, read.point.tag, dispatch.token(), i + 1, status.error_message());
+      std::lock_guard lock(samples.mu);
+      const auto it = samples.feedbackByTag.find(read.point.tag);
+      const auto sample = samples.values.find(read.point.tag);
+      if (it != samples.feedbackByTag.end() && it->second.writeOrder == writeOrder &&
+          (sample == samples.values.end() || !order.supersededBy(sample->second.transactionOrder))) {
+        it->second.lastReportedPower.reset();
+      }
+      continue;
+    }
+    LOG_INFO("ModbusRTU 写后有功回读完成: conn_name={}, tag={}, token={}, 写序号={}, 读序号={}, 实测={}, 写应答至回读={}毫秒, 第{}次",
+             connName, read.point.tag, dispatch.token(), writeOrder, order.submitted, value.ToString(),
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ack).count(), i + 1);
+    acceptSample(connName, command.update.dst_conn_id(), samples, read.point.tag, value, read.point.deadband,
+                 tsMs, order.submitted, token, true);
   }
-  LOG_INFO("ModbusRTU 写后有功回读完成: conn_name={}, tag={}, token={}, 写序号={}, 读序号={}, 实测={}, 写应答至回读={}毫秒",
-           connName, read.point.tag, dispatch.token(), writeOrder, order, value.ToString(),
-           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ack).count());
-  acceptSample(connName, command.update.dst_conn_id(), samples, read.point.tag, value, read.point.deadband,
-               tsMs, order, cancel.get_token(), true);
 }
 
 void LinkManager::pollLoop(std::string connName,
@@ -2918,6 +3021,9 @@ void LinkManager::pollLoop(std::string connName,
     if (it == samples.values.end()) return;
     auto& sample = it->second;
     if (failedOrder.supersededBy(sample.transactionOrder)) return;
+    if (auto window = samples.feedbackByTag.find(tag); window != samples.feedbackByTag.end()) {
+      window->second.lastReportedPower.reset();
+    }
     if (failedOrder.submitted) sample.transactionOrder = failedOrder.submitted;
     sample.qualityChanged |= sample.flags != flags;
     sample.flags = flags;
