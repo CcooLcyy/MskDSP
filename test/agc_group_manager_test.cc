@@ -24,6 +24,7 @@
 #include "AGCGroupManager.h"
 #include "DataCenter_mock.grpc.pb.h"
 #include "mskdsp/AgvcControlMode.hpp"
+#include "support/AgvcSetpoint.hpp"
 #include "support/FakeDataCenter.hpp"
 
 // 通信输入使用源采集时间，不能把旧快照当成新心跳。
@@ -518,6 +519,64 @@ TEST(AgcGroupManagerTest, DecimalExecuteCommandReturnsExactAndCompatibilityField
   ASSERT_TRUE(manager.StopGroup("g-decimal-command").ok());
 }
 
+// 验证：过期的上位机参数不改变设点，匹配的数值命令与普通远方命令共用回显和增减闭锁。
+TEST(AgcGroupManagerTest, UpperSetpointChecksBindingAndSharesRemoteDirectionBlocks) {
+  constexpr auto kGroup = "g-upper-power";
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  auto group = MakeGroupReq(kGroup);
+  auto *signal = group.mutable_config()->mutable_p_cmd()->mutable_signal();
+  signal->set_scale_decimal("0.5");
+  signal->set_offset_decimal("5");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(group, &info).ok());
+  const auto id = info.conn_id();
+  auto request = MakeUpperSetpoint(DataCenterProto::AgvcSetpointSpec::ACTIVE_POWER, kGroup, id, "P_CMD", "kW", "290");
+  auto *spec = request.mutable_agvc_setpoint_spec();
+  spec->set_control_mode(info.config().control_mode());
+  spec->set_scale_decimal("0.50");
+  spec->set_offset_decimal("5");
+  DataCenterProto::ExecuteCommandResponse response;
+  const auto expectRejected = [&](auto change) {
+    auto stale = request;
+    change(stale);
+    ASSERT_TRUE(manager.ExecuteCommand(stale, &response).ok());
+    EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+  };
+  expectRejected([&](auto &r) { r.mutable_dst()->set_conn_id(id + 1); });
+  expectRejected([](auto &r) { r.mutable_agvc_setpoint_spec()->set_delta(true); });
+  expectRejected([](auto &r) { r.mutable_agvc_setpoint_spec()->set_scale_decimal("0.50000000000000000001"); });
+  expectRejected([](auto &r) { r.mutable_agvc_setpoint_spec()->set_offset_decimal("0"); });
+  expectRejected([](auto &r) { r.mutable_agvc_setpoint_spec()->set_unit("MW"); });
+  expectRejected([](auto &r) { r.mutable_agvc_setpoint_spec()->set_control_mode(2); });
+  expectRejected([](auto &r) {
+    r.mutable_dst()->set_tag("AGC远方操作");
+    r.mutable_value()->set_bool_value(false);
+  });
+  EXPECT_EQ(state.GetPublishCount(id, "INV1_P_SET"), 0u);
+  EXPECT_EQ(state.GetPublishCount(id, "调节返回值"), 0u);
+
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED) << response.reason();
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "调节返回值", 150));
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "INV1_P_SET", 50));
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "INV2_P_SET", 100));
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, id, "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ASSERT_EQ(ExecuteDecimalCommand(&manager, kGroup, id, "P_CMD", "110").status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, id, "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
+  request.mutable_value()->set_decimal_value("-10");
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, id, "AGC减闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ASSERT_EQ(ExecuteBoolCommand(&manager, kGroup, id, "AGC远方操作", false).status(), DataCenterProto::COMMAND_ACCEPTED);
+  request.mutable_value()->set_decimal_value("110");
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "调节返回值", 0));
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
 // 验证：create_only UpsertGroup 会向 DataCenter 取/建 conn_id，并在配置合法时自动启动控制组内功能。
 TEST(AgcGroupManagerTest, UpsertGroupCreateOnlyReturnsConnIdAndAutoStartsReadyGroup) {
   FakeDataCenterState state;
@@ -717,6 +776,19 @@ TEST(AgcGroupManagerTest, DirectionBlocksIgnoreComputedTargetsUntilCommandPeriod
   EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV1_P_SET", 50));
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 100));
+
+  // 同一限频窗口内由上位机更新目标，回显可改变，成员尚未下发时不能提前解除增闭锁。
+  auto upper = MakeUpperSetpoint(DataCenterProto::AgvcSetpointSpec::ACTIVE_POWER,
+                                "g-block-period", info.conn_id(), "P_CMD", "kW", "60");
+  upper.mutable_agvc_setpoint_spec()->set_control_mode(info.config().control_mode());
+  DataCenterProto::ExecuteCommandResponse response;
+  ASSERT_TRUE(manager.ExecuteCommand(upper, &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED) << response.reason();
+  EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "调节返回值", 60));
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TARGET", 60));
+  EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV1_P_SET"), memberOneCount);
+  EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV2_P_SET"), memberTwoCount);
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
   ASSERT_TRUE(manager.StopGroup("g-block-period").ok());
 }
 
@@ -2468,6 +2540,46 @@ TEST(AgcGroupManagerTest, ExternalIncreaseBlockKeepsLatestAcceptedTotalInBothMod
     EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 75));
     ASSERT_TRUE(manager.StopGroup(kGroup).ok());
   }
+}
+
+// 验证：上位机增量必须匹配已选基准，成员禁止增出力时仍由其他有余量的成员承担增量。
+TEST(AgcGroupManagerTest, UpperDeltaSetpointRespectsMemberIncreaseBlock) {
+  constexpr auto kGroup = "g-upper-delta";
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  auto group = MakeGroupReq(kGroup);
+  auto *config = group.mutable_config();
+  config->mutable_p_cmd()->set_mode(AGCProto::VALUE_MODE_DELTA);
+  config->mutable_p_cmd()->set_delta_base(AGCProto::DELTA_BASE_CURRENT_MEAS);
+  config->mutable_members(0)->set_weight(1);
+  config->mutable_members(1)->set_weight(1);
+  config->mutable_members(0)->mutable_increase_block_input()->set_tag("BLOCK_UP");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(group, &info).ok());
+  const auto id = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, id, 1));
+  PublishBoolPoint(&state, id, "BLOCK_UP", true);
+  PublishDoublePoint(&state, id, "INV1_P_MEAS", 20);
+  PublishDoublePoint(&state, id, "INV2_P_MEAS", 20);
+  ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TOTAL", 40));
+
+  auto request = MakeUpperSetpoint(DataCenterProto::AgvcSetpointSpec::ACTIVE_POWER, kGroup, id, "P_CMD", "kW", "10");
+  auto *spec = request.mutable_agvc_setpoint_spec();
+  spec->set_control_mode(info.config().control_mode());
+  spec->set_delta(true);
+  spec->set_delta_base(AGCProto::DELTA_BASE_LAST_TARGET);
+  DataCenterProto::ExecuteCommandResponse response;
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+  spec->set_delta_base(AGCProto::DELTA_BASE_CURRENT_MEAS);
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED) << response.reason();
+  EXPECT_DOUBLE_EQ(response.requested_value(), 50.0);
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "INV1_P_SET", 20));
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "INV2_P_SET", 30));
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, id, "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
 }
 
 // 验证：数值 0 不是解除遥信，收到有效 BOOL 解除后增量总目标不会重复叠加。

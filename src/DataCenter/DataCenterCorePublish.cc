@@ -1,9 +1,12 @@
 #include "DataCenterCore.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <format>
 #include <limits>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -13,6 +16,30 @@
 
 namespace DataCenter {
 namespace {
+// 与 IEC104 设点同步命令的目标超时一致，上游截止时间更早时仍以其为准。
+constexpr uint32_t kAgvcSetpointTimeoutMs = 8000;
+
+// Decimal20::Parse 已完成语法、指数和范围校验。调节指令还必须排除解析时会被舍弃的非零尾数。
+bool hasExactSetpointPrecision(std::string_view text) {
+  int exponent = 0;
+  const auto exp = text.find_first_of("eE");
+  if (exp != std::string_view::npos) {
+    auto power = text.substr(exp + 1);
+    if (power.starts_with('+')) power.remove_prefix(1);
+    if (std::from_chars(power.data(), power.data() + power.size(), exponent).ec != std::errc{}) return false;
+    text = text.substr(0, exp);
+  }
+  const auto dot = text.find('.');
+  const int fraction = dot == std::string_view::npos ? 0 : static_cast<int>(text.size() - dot - 1);
+  int discarded = fraction - exponent - static_cast<int>(mskdsp::numeric::Decimal20::kFractionalDigits);
+  for (auto it = text.rbegin(); it != text.rend() && discarded > 0; ++it) {
+    if (*it == '.') continue;
+    if (*it >= '1' && *it <= '9') return false;
+    --discarded;
+  }
+  return true;
+}
+
 DataCenterProto::PointUpdate makeRoutedUpdate(
     const DataCenterProto::PublishRequest &point, uint32_t dstConnId, const std::string &dstTag,
     int64_t tsMs, DataCenterProto::Quality quality) {
@@ -298,6 +325,65 @@ grpc::Status DataCenterCore::BatchPublish(const DataCenterProto::BatchPublishReq
   return grpc::Status::OK;
 }
 
+grpc::Status DataCenterCore::PrepareAgvcSetpoint(
+    const DataCenterProto::AgvcSetpointRequest &request, DataCenterProto::ExecuteCommandRequest *out) {
+  using Spec = DataCenterProto::AgvcSetpointSpec;
+  using mskdsp::numeric::Decimal20;
+  const auto &dst = request.dst();
+  const auto &spec = request.spec();
+  if (!out || dst.conn_id() == 0 || dst.conn_name().empty() || dst.tag().empty() || request.request_id().empty()) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "上位机调节缺少控制组名称、连接编号、命令点或请求标识"};
+  }
+  const bool active = dst.module_name() == "AGC" && spec.kind() == Spec::ACTIVE_POWER;
+  const bool reactive = dst.module_name() == "AVC" && spec.kind() == Spec::REACTIVE_POWER;
+  const bool voltage = dst.module_name() == "AVC" && spec.kind() == Spec::VOLTAGE && !spec.delta();
+  if (!active && !reactive && !voltage) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "上位机调节只允许 AGC 总有功、AVC 总无功或 AVC 绝对目标电压"};
+  }
+  const auto engineering = Decimal20::Parse(request.engineering_value_decimal());
+  if (!engineering || !hasExactSetpointPrecision(request.engineering_value_decimal())) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "上位机调节值不能用 Decimal20 精确表示"};
+  }
+  // 既有配置与控制组使用相同的 Decimal20 解析规则，严格禁止舍入的是本次确认的工程量。
+  const auto scale = Decimal20::Parse(spec.scale_decimal());
+  const auto offset = Decimal20::Parse(spec.offset_decimal());
+  if (!scale || !offset) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "上位机调节命令点的倍率或偏移无效"};
+  }
+  const auto effectiveOffset = spec.delta() ? Decimal20{} : *offset;
+  const auto raw = mskdsp::numeric::ReverseEngineering(*engineering, *scale, effectiveOffset);
+  if (!raw) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "上位机调节值反算超出 Decimal20 范围"};
+  }
+  const auto restored = mskdsp::numeric::ApplyEngineering(*raw, *scale, effectiveOffset);
+  if (!restored || *restored != *engineering) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "当前命令点的倍率和偏移无法精确表达该调节值"};
+  }
+
+  out->Clear();
+  auto *src = out->mutable_src();
+  src->set_module_name("MskDSPUpper");
+  src->set_conn_name("手动调节");
+  src->set_tag("上位机调节");
+  *out->mutable_dst() = dst;
+  *out->mutable_agvc_setpoint_spec() = spec;
+  out->mutable_value()->set_decimal_value(raw->ToFixedString());
+  out->set_request_id(request.request_id());
+  out->set_timeout_ms(kAgvcSetpointTimeoutMs);
+  out->set_quality(DataCenterProto::QUALITY_GOOD);
+  out->set_ts_ms(nowMs());
+  return grpc::Status::OK;
+}
+
+bool DataCenterCore::IsAgvcSetpointTargetCurrent(const DataCenterProto::Endpoint &dst) const {
+  // 常规路由可按稳定名称纠正旧编号，手工确认的目标必须严格匹配，不能跟到同名新组。
+  const ConnKey key{dst.module_name(), dst.conn_name()};
+  const auto conn = connIdsByKey_.find(key);
+  const auto tags = connTagsByKey_.find(key);
+  return conn != connIdsByKey_.end() && conn->second == dst.conn_id() &&
+         tags != connTagsByKey_.end() && tags->second.contains(dst.tag());
+}
+
 grpc::Status DataCenterCore::ResolveCommandRoute(
     const DataCenterProto::ExecuteCommandRequest &request,
     DataCenterProto::ExecuteCommandResponse *out) {
@@ -419,11 +505,18 @@ grpc::Status DataCenterCore::StoreAcceptedCommand(
   if (!status.ok()) {
     return status;
   }
-  StableEndpointKey src;
   uint32_t srcConnId = 0;
-  status = resolveEndpoint(request.src(), &src, &srcConnId);
-  if (!status.ok()) {
-    return status;
+  if (request.has_agvc_setpoint_spec()) {
+    // 仅上位机受限入口使用无注册连接的运行时来源。执行期间若目标变化，不得覆盖新组缓存。
+    if (!IsAgvcSetpointTargetCurrent(dst)) {
+      return {grpc::StatusCode::FAILED_PRECONDITION, "上位机调节目标在执行期间已变化，结果未确认"};
+    }
+  } else {
+    StableEndpointKey src;
+    status = resolveEndpoint(request.src(), &src, &srcConnId);
+    if (!status.ok()) {
+      return status;
+    }
   }
   int64_t tsMs = request.ts_ms();
   if (tsMs <= 0) {
@@ -432,7 +525,7 @@ grpc::Status DataCenterCore::StoreAcceptedCommand(
 
   DataCenterProto::PointUpdate update;
   update.set_src_conn_id(srcConnId);
-  update.set_src_tag(src.tag);
+  update.set_src_tag(request.src().tag());
   update.set_dst_conn_id(dst.conn_id());
   update.set_dst_tag(dst.tag());
   update.mutable_value()->CopyFrom(request.value());

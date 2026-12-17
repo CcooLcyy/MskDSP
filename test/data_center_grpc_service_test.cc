@@ -152,7 +152,7 @@ private:
       std::chrono::system_clock::time_point::max();
 };
 
-class OrderedCommandExecutor final : public DataCenterProto::CommandExecutor::Service {
+class OrderedCommandExecutor : public DataCenterProto::CommandExecutor::Service {
 public:
   grpc::Status ExecuteCommand(
       grpc::ServerContext* context,
@@ -308,6 +308,52 @@ protected:
     ASSERT_TRUE(status.ok()) << status.error_message();
   }
 
+  std::unique_ptr<grpc::Server> StartExecutor(const std::string& module, grpc::Service& executor) {
+    std::filesystem::create_directories("socket");
+    const auto socket = std::filesystem::absolute("socket/" + module + ".sock").string();
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&executor);
+    builder.AddListeningPort("unix:" + socket, grpc::InsecureServerCredentials());
+    return builder.BuildAndStart();
+  }
+
+  static DataCenterProto::AgvcSetpointRequest MakeSetpoint(const DataCenterProto::ConnectionInfo& group) {
+    DataCenterProto::AgvcSetpointRequest request;
+    request.mutable_dst()->set_module_name(group.module_name());
+    request.mutable_dst()->set_conn_name(group.conn_name());
+    request.mutable_dst()->set_conn_id(group.conn_id());
+    request.mutable_dst()->set_tag("调节");
+    request.set_request_id("上位机甲");
+    request.set_engineering_value_decimal("32.5");
+    auto* spec = request.mutable_spec();
+    const bool active = group.module_name() == "AGC";
+    spec->set_kind(active ? DataCenterProto::AgvcSetpointSpec::ACTIVE_POWER : DataCenterProto::AgvcSetpointSpec::REACTIVE_POWER);
+    spec->set_scale_decimal("2");
+    spec->set_offset_decimal("2");
+    spec->set_unit(active ? "kW" : "kvar");
+    spec->set_control_mode(1);
+    return request;
+  }
+
+  DataCenterProto::ExecuteCommandResponse ExecuteSetpoint(
+      const DataCenterProto::AgvcSetpointRequest& request, grpc::StatusCode expected = grpc::StatusCode::OK) {
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    DataCenterProto::ExecuteCommandResponse response;
+    const auto status = stub_->ExecuteAgvcSetpoint(&context, request, &response);
+    EXPECT_EQ(status.error_code(), expected) << status.error_message();
+    return response;
+  }
+
+  DataCenterProto::GetLatestResponse CommandCache(uint32_t groupId) {
+    grpc::ClientContext context;
+    DataCenterProto::GetLatestRequest query;
+    query.set_conn_id(groupId);
+    DataCenterProto::GetLatestResponse latest;
+    EXPECT_TRUE(stub_->GetLatest(&context, query, &latest).ok());
+    return latest;
+  }
+
   void PublishVisible(uint32_t connId, const char* tag, int64_t value, int64_t timestamp,
                       std::optional<uint32_t> flags = std::nullopt) {
     DataCenterProto::PublishRequest request;
@@ -343,15 +389,20 @@ protected:
 }  // 命名空间结束
 
 namespace {
-class QualityRecordingCommandExecutor final : public DataCenterProto::CommandExecutor::Service {
+class QualityRecordingCommandExecutor : public DataCenterProto::CommandExecutor::Service {
 public:
   grpc::Status ExecuteCommand(grpc::ServerContext *,
                               const DataCenterProto::ExecuteCommandRequest *request,
                               DataCenterProto::ExecuteCommandResponse *response) override {
     std::lock_guard<std::mutex> lock(mu_);
     requests_.push_back(*request);
-    response->set_status(DataCenterProto::COMMAND_ACCEPTED);
-    *response->mutable_dst() = request->dst();
+    if (nextReply_) {
+      *response = std::move(*nextReply_);
+      nextReply_.reset();
+    } else {
+      response->set_status(DataCenterProto::COMMAND_ACCEPTED);
+      *response->mutable_dst() = request->dst();
+    }
     return grpc::Status::OK;
   }
 
@@ -360,9 +411,29 @@ public:
     return requests_;
   }
 
+  void ReplyNext(DataCenterProto::ExecuteCommandResponse reply) {
+    std::lock_guard<std::mutex> lock(mu_);
+    nextReply_ = std::move(reply);
+  }
+
 private:
   mutable std::mutex mu_;
   std::vector<DataCenterProto::ExecuteCommandRequest> requests_;
+  std::optional<DataCenterProto::ExecuteCommandResponse> nextReply_;
+};
+
+// 复用现有执行器的记录或阻塞逻辑，只有新版替身支持带绑定校验的调节接口。
+template <typename Executor>
+class BoundAgvcExecutor final : public Executor {
+public:
+  grpc::Status ExecuteBoundAgvcSetpoint(grpc::ServerContext* context,
+                                        const DataCenterProto::ExecuteCommandRequest* request,
+                                        DataCenterProto::ExecuteCommandResponse* response) override {
+    if (!request->has_agvc_setpoint_spec()) {
+      return {grpc::StatusCode::INVALID_ARGUMENT, "普通命令不得进入上位机调节接口"};
+    }
+    return Executor::ExecuteCommand(context, request, response);
+  }
 };
 }  // 命名空间结束
 
@@ -948,6 +1019,210 @@ TEST_F(DataCenterGrpcServiceTest, MultiSourceRouteToSameTargetPreservesPublishOr
   const auto finishStatus = reader->Finish();
   EXPECT_TRUE(finishStatus.ok() || finishStatus.error_code() == grpc::StatusCode::CANCELLED)
       << finishStatus.error_message();
+}
+
+// 验证：只实现普通命令的旧控制模块不会收到上位机调节，拒绝时提示升级且不写入缓存。
+TEST_F(DataCenterGrpcServiceTest, UpperSetpointNeverFallsBackToLegacyExecutor) {
+  QualityRecordingCommandExecutor executor;
+  auto server = StartExecutor("AGC", executor);
+  ASSERT_NE(server, nullptr);
+  const auto group = GetOrCreateConnection("AGC", "旧有功组");
+  UpsertConnTags(group.conn_id(), {"调节"});
+  const auto rejected = ExecuteSetpoint(MakeSetpoint(group));
+  EXPECT_EQ(rejected.status(), DataCenterProto::COMMAND_REJECTED);
+  EXPECT_NE(rejected.reason().find("升级"), std::string::npos);
+  EXPECT_NE(rejected.reason().find("AGC"), std::string::npos);
+  EXPECT_TRUE(executor.Requests().empty());
+  EXPECT_EQ(CommandCache(group.conn_id()).updates_size(), 0);
+}
+
+// 验证：无路由也能下发，独立来源、绝对量和增量换算正确；路由不能改写目标，拒绝或错误回执保留原缓存。
+TEST_F(DataCenterGrpcServiceTest, UpperSetpointBindsGroupWithoutRoutingAndCachesOnlyAcceptedRawInput) {
+  BoundAgvcExecutor<QualityRecordingCommandExecutor> executor;
+  auto server = StartExecutor("AGC", executor);
+  ASSERT_NE(server, nullptr);
+  const auto group = GetOrCreateConnection("AGC", "有功甲");
+  UpsertConnTags(group.conn_id(), {"调节"});
+  auto request = MakeSetpoint(group);
+  ASSERT_EQ(ExecuteSetpoint(request).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto received = executor.Requests();
+  ASSERT_EQ(received.size(), 1u);
+  const auto& command = received.front();
+  EXPECT_EQ(command.src().module_name(), "MskDSPUpper");
+  EXPECT_EQ(command.src().conn_name(), "手动调节");
+  EXPECT_EQ(command.src().conn_id(), 0u);
+  EXPECT_EQ(command.src().tag(), "上位机调节");
+  EXPECT_EQ(command.dst().SerializeAsString(), request.dst().SerializeAsString());
+  EXPECT_EQ(command.agvc_setpoint_spec().SerializeAsString(), request.spec().SerializeAsString());
+  EXPECT_EQ(command.request_id(), request.request_id());
+  EXPECT_EQ(command.timeout_ms(), 8000u);
+  EXPECT_GT(command.ts_ms(), 0);
+  EXPECT_EQ(command.quality(), DataCenterProto::QUALITY_GOOD);
+  EXPECT_EQ(command.value().decimal_value(), "15.25000000000000000000");
+  const auto first = CommandCache(group.conn_id());
+  ASSERT_EQ(first.updates_size(), 1);
+  EXPECT_EQ(first.updates(0).src_conn_id(), 0u);
+  EXPECT_EQ(first.updates(0).src_tag(), command.src().tag());
+  EXPECT_EQ(first.updates(0).ts_ms(), command.ts_ms());
+  EXPECT_EQ(first.updates(0).value().decimal_value(), command.value().decimal_value());
+  grpc::ClientContext connectionsContext;
+  DataCenterProto::ListConnectionsResponse connections;
+  ASSERT_TRUE(stub_->ListConnections(&connectionsContext, {}, &connections).ok());
+  EXPECT_EQ(connections.conns_size(), 1);
+
+  const auto other = GetOrCreateConnection("AGC", "有功乙");
+  const auto unrelated = GetOrCreateConnection("MskDSPUpper", "手动调节");
+  UpsertConnTags(other.conn_id(), {"调节"});
+  UpsertConnTags(unrelated.conn_id(), {"上位机调节"});
+  UpsertRoutes({{unrelated.conn_id(), "上位机调节", other.conn_id(), "调节"}});
+  request.mutable_spec()->set_delta(true);
+  request.set_engineering_value_decimal("-35e-1");
+  request.set_request_id("上位机乙");
+  ASSERT_EQ(ExecuteSetpoint(request).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto latest = CommandCache(group.conn_id());
+  ASSERT_EQ(latest.updates_size(), 1);
+  EXPECT_EQ(latest.updates(0).value().decimal_value(), "-1.75000000000000000000");
+  EXPECT_EQ(CommandCache(other.conn_id()).updates_size(), 0);
+  grpc::ClientContext routesContext;
+  DataCenterProto::ListRoutesResponse routes;
+  ASSERT_TRUE(stub_->ListRoutes(&routesContext, {}, &routes).ok());
+  ASSERT_EQ(routes.routes_size(), 1);
+  EXPECT_EQ(routes.routes(0).dst().conn_id(), other.conn_id());
+
+  DataCenterProto::ExecuteCommandResponse reply;
+  reply.set_status(DataCenterProto::COMMAND_REJECTED);
+  reply.set_reject_code(DataCenterProto::COMMAND_REJECT_BELOW_LOWER_LIMIT);
+  reply.set_reason("低于可调下限");
+  executor.ReplyNext(reply);
+  request.set_engineering_value_decimal("-100");
+  request.set_request_id("上位机丙");
+  const auto rejected = ExecuteSetpoint(request);
+  EXPECT_EQ(rejected.status(), DataCenterProto::COMMAND_REJECTED);
+  EXPECT_EQ(rejected.reject_code(), DataCenterProto::COMMAND_REJECT_BELOW_LOWER_LIMIT);
+  EXPECT_EQ(rejected.reason(), "低于可调下限");
+  EXPECT_EQ(CommandCache(group.conn_id()).SerializeAsString(), latest.SerializeAsString());
+  reply.Clear();
+  reply.set_status(DataCenterProto::COMMAND_ACCEPTED);
+  *reply.mutable_dst() = request.dst();
+  reply.mutable_dst()->set_conn_id(other.conn_id());
+  executor.ReplyNext(reply);
+  request.set_request_id("上位机丁");
+  EXPECT_EQ(ExecuteSetpoint(request).status(), DataCenterProto::COMMAND_INTERNAL_ERROR);
+  EXPECT_EQ(CommandCache(group.conn_id()).SerializeAsString(), latest.SerializeAsString());
+}
+
+// 验证：非法模块、过期绑定、参数伪造和非精确工程量在调用前被拒绝，电压仅允许绝对量且零倍率按一处理。
+TEST_F(DataCenterGrpcServiceTest, UpperSetpointChecksBindingTypeAndExactConversionBeforeDispatch) {
+  BoundAgvcExecutor<QualityRecordingCommandExecutor> executor;
+  auto server = StartExecutor("AVC", executor);
+  ASSERT_NE(server, nullptr);
+  const auto group = GetOrCreateConnection("AVC", "无功甲");
+  const auto source = GetOrCreateConnection("IEC104", "主站");
+  UpsertConnTags(group.conn_id(), {"调节"});
+  UpsertConnTags(source.conn_id(), {"遥调"});
+  UpsertRoutes({{source.conn_id(), "遥调", group.conn_id(), "调节"}});
+  auto request = MakeSetpoint(group);
+  const auto invalid = [&](auto change) {
+    auto bad = request;
+    change(bad);
+    ExecuteSetpoint(bad, grpc::StatusCode::INVALID_ARGUMENT);
+  };
+  invalid([](auto& r) { r.mutable_dst()->set_module_name("ModbusRTU"); });
+  invalid([](auto& r) { r.mutable_dst()->set_conn_id(0); });
+  invalid([](auto& r) { r.clear_request_id(); });
+  invalid([](auto& r) { r.mutable_spec()->set_kind(DataCenterProto::AgvcSetpointSpec::ACTIVE_POWER); });
+  invalid([](auto& r) { r.set_engineering_value_decimal("true"); });
+  invalid([](auto& r) { r.set_engineering_value_decimal("1e-21"); });
+  invalid([](auto& r) { r.set_engineering_value_decimal("10.500000000000000000001"); });
+  invalid([](auto& r) {
+    r.mutable_spec()->set_scale_decimal("3");
+    r.set_engineering_value_decimal("3");
+  });
+  auto stale = request;
+  stale.mutable_dst()->set_conn_id(source.conn_id());
+  EXPECT_EQ(ExecuteSetpoint(stale).status(), DataCenterProto::COMMAND_REJECTED);
+  stale = request;
+  stale.mutable_dst()->set_tag("已删除命令点");
+  EXPECT_EQ(ExecuteSetpoint(stale).status(), DataCenterProto::COMMAND_REJECTED);
+  DataCenterProto::ExecuteCommandRequest forged;
+  forged.mutable_src()->set_conn_id(source.conn_id());
+  forged.mutable_src()->set_tag("遥调");
+  forged.mutable_value()->set_decimal_value("7");
+  *forged.mutable_agvc_setpoint_spec() = request.spec();
+  grpc::ClientContext context;
+  DataCenterProto::ExecuteCommandResponse response;
+  EXPECT_EQ(stub_->ExecuteCommand(&context, forged, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  request.mutable_spec()->set_kind(DataCenterProto::AgvcSetpointSpec::VOLTAGE);
+  request.mutable_spec()->set_unit("kV");
+  invalid([](auto& r) { r.mutable_spec()->set_delta(true); });
+  EXPECT_TRUE(executor.Requests().empty());
+  EXPECT_EQ(CommandCache(group.conn_id()).updates_size(), 0);
+  request.mutable_spec()->set_scale_decimal("0");
+  // 旧配置允许保留 20 位以外的尾数，按模块读取配置的同一规则解析。
+  request.mutable_spec()->set_offset_decimal("2.000000000000000000001");
+  request.set_engineering_value_decimal("10.50000000000000000001");
+  ASSERT_EQ(ExecuteSetpoint(request).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto received = executor.Requests();
+  ASSERT_EQ(received.size(), 1u);
+  EXPECT_EQ(received.front().value().decimal_value(), "8.50000000000000000001");
+}
+
+// 验证：同一控制组上的主站和上位机调节串行执行，后接受的命令覆盖目的端缓存。
+TEST_F(DataCenterGrpcServiceTest, UpperSetpointSharesCommandLaneWithRoutedCommands) {
+  BoundAgvcExecutor<OrderedCommandExecutor> executor;
+  auto server = StartExecutor("AVC", executor);
+  ASSERT_NE(server, nullptr);
+  const auto group = GetOrCreateConnection("AVC", "无功组");
+  const auto source = GetOrCreateConnection("IEC104", "主站");
+  UpsertConnTags(group.conn_id(), {"调节"});
+  UpsertConnTags(source.conn_id(), {"遥调"});
+  UpsertRoutes({{source.conn_id(), "遥调", group.conn_id(), "调节"}});
+  auto first = std::async(std::launch::async, [&]() {
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    DataCenterProto::ExecuteCommandRequest request;
+    request.mutable_src()->set_conn_id(source.conn_id());
+    request.mutable_src()->set_tag("遥调");
+    request.mutable_value()->set_decimal_value("12");
+    request.set_request_id("主站甲");
+    request.set_timeout_ms(5000);
+    DataCenterProto::ExecuteCommandResponse response;
+    EXPECT_TRUE(stub_->ExecuteCommand(&context, request, &response).ok());
+    return response.status();
+  });
+  EXPECT_TRUE(executor.waitForCount(1, std::chrono::seconds(2)));
+  auto second = std::async(std::launch::async, [&]() { return ExecuteSetpoint(MakeSetpoint(group)); });
+  EXPECT_FALSE(executor.waitForCount(2, std::chrono::milliseconds(200)));
+  executor.releaseFirst();
+  EXPECT_EQ(first.get(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(second.get().status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(executor.requestIds(), (std::vector<std::string>{"主站甲", "上位机甲"}));
+  const auto latest = CommandCache(group.conn_id());
+  ASSERT_EQ(latest.updates_size(), 1);
+  EXPECT_EQ(latest.updates(0).src_tag(), "上位机调节");
+}
+
+// 验证：在途期间撤销命令点，已送达命令报告结果未确认，排队命令被拒绝，两者都不写缓存。
+TEST_F(DataCenterGrpcServiceTest, UpperSetpointRechecksBindingAfterQueueAndBeforeCache) {
+  BoundAgvcExecutor<OrderedCommandExecutor> executor;
+  auto server = StartExecutor("AGC", executor);
+  ASSERT_NE(server, nullptr);
+  const auto group = GetOrCreateConnection("AGC", "有功组");
+  UpsertConnTags(group.conn_id(), {"调节"});
+  auto first = std::async(std::launch::async, [&]() { return ExecuteSetpoint(MakeSetpoint(group)); });
+  EXPECT_TRUE(executor.waitForCount(1, std::chrono::seconds(2)));
+  auto second = std::async(std::launch::async, [&]() {
+    auto request = MakeSetpoint(group);
+    request.set_request_id("上位机乙");
+    return ExecuteSetpoint(request);
+  });
+  EXPECT_FALSE(executor.waitForCount(2, std::chrono::milliseconds(200)));
+  UpsertConnTags(group.conn_id(), {"其他点"});
+  executor.releaseFirst();
+  EXPECT_EQ(first.get().status(), DataCenterProto::COMMAND_INTERNAL_ERROR);
+  EXPECT_EQ(second.get().status(), DataCenterProto::COMMAND_REJECTED);
+  EXPECT_EQ(executor.requestIds().size(), 1u);
+  EXPECT_EQ(CommandCache(group.conn_id()).updates_size(), 0);
 }
 
 // 验证：多个源连接对同一目标连接执行同步命令时，目标模块按 DataCenter 顺序串行接收。

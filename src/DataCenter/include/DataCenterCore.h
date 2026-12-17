@@ -40,6 +40,10 @@ public:
   grpc::Status BatchPublish(const DataCenterProto::BatchPublishRequest &request, std::vector<DataCenterProto::PointUpdate> *outUpdates);
   // 调用方持有核心锁。订阅投递前丢弃已解除配对的命令，失效反馈只保留普通量测。
   bool PrepareAgcDelivery(DataCenterProto::PointUpdate &update) const;
+  // 仅供上位机调节入口构造命令，不创建连接、标签或路由。
+  static grpc::Status PrepareAgvcSetpoint(const DataCenterProto::AgvcSetpointRequest &request, DataCenterProto::ExecuteCommandRequest *out);
+  // 调用方持有核心锁。连接稳定主键、编号、命令标签必须同时匹配。
+  bool IsAgvcSetpointTargetCurrent(const DataCenterProto::Endpoint &dst) const;
   grpc::Status ResolveCommandRoute(const DataCenterProto::ExecuteCommandRequest &request, DataCenterProto::ExecuteCommandResponse *out);
   // 将命令源端点补全为稳定连接主键，供路由目标模块审计/匹配绑定。
   grpc::Status ResolveSourceEndpoint(const DataCenterProto::Endpoint &request,

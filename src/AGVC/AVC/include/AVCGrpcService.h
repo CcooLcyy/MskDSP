@@ -38,6 +38,10 @@ public:
       grpc::ServerContext* context,
       const DataCenterProto::ExecuteCommandRequest* request,
       DataCenterProto::ExecuteCommandResponse* response) override;
+  grpc::Status ExecuteBoundAgvcSetpoint(
+      grpc::ServerContext* context,
+      const DataCenterProto::ExecuteCommandRequest* request,
+      DataCenterProto::ExecuteCommandResponse* response) override;
 
 private:
   AVC* module_{nullptr};

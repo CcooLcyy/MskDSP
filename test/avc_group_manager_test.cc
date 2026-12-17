@@ -19,6 +19,7 @@
 #include "DataCenter_mock.grpc.pb.h"
 #include "mskdsp/Decimal20.hpp"
 #include "mskdsp/AgvcControlMode.hpp"
+#include "support/AgvcSetpoint.hpp"
 #include "support/FakeDataCenter.hpp"
 
 namespace {
@@ -561,6 +562,77 @@ TEST(AvcGroupManagerTest, DecimalCommandRemainsExactThroughResponseAndPublishing
       state, info.conn_id(), "INV2_Q_SET", "0.20000000000000000000"));
 
   ASSERT_TRUE(mgr.StopGroup("g-decimal").ok());
+}
+
+// 验证：总无功指令不能错投到电压组或同名新连接，普通远方与上位机指令共用闭锁状态。
+TEST(AvcGroupManagerTest, UpperReactiveSetpointKeepsRemoteBindingAndDirectionBlocks) {
+  constexpr auto kGroup = "g-upper-q";
+  FakeDataCenterState state;
+  GroupManager manager("AVC");
+  manager.setDataCenterStub(MakeStub(&state));
+  AVCProto::GroupInfo info;
+  auto group = MakeQTotalGroupReq(kGroup);
+  group.mutable_config()->mutable_members(0)->set_q_min_kvar(-40);
+  group.mutable_config()->mutable_members(1)->set_q_min_kvar(-20);
+  ASSERT_TRUE(manager.UpsertGroup(group, &info).ok());
+  const auto id = info.conn_id();
+  auto request = MakeUpperSetpoint(DataCenterProto::AgvcSetpointSpec::REACTIVE_POWER, kGroup, id, "Q_CMD", "kVar", "-60");
+  request.mutable_agvc_setpoint_spec()->set_control_mode(info.config().control_mode());
+  DataCenterProto::ExecuteCommandResponse response;
+  auto stale = request;
+  stale.mutable_agvc_setpoint_spec()->set_kind(DataCenterProto::AgvcSetpointSpec::VOLTAGE);
+  ASSERT_TRUE(manager.ExecuteCommand(stale, &response).ok());
+  EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+  stale = request;
+  stale.mutable_dst()->set_conn_id(id + 1);
+  ASSERT_TRUE(manager.ExecuteCommand(stale, &response).ok());
+  EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+  EXPECT_EQ(state.GetPublishCount(id, "调节返回值"), 0u);
+
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED) << response.reason();
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "调节返回值", -60));
+  EXPECT_TRUE(WaitForLatestBool(state, id, "AVC减闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ASSERT_EQ(ExecuteQTotalCommand(&manager, kGroup, id, 0).status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_TRUE(WaitForLatestBool(state, id, "AVC减闭锁", false, DataCenterProto::QUALITY_GOOD));
+  request.mutable_value()->set_decimal_value("200");
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_TRUE(WaitForLatestBool(state, id, "AVC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  request.mutable_value()->set_decimal_value("201");
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  EXPECT_EQ(response.reject_code(), DataCenterProto::COMMAND_REJECT_OVER_UPPER_LIMIT);
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "调节返回值", 200));
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：电压组仅可下发绝对目标电压，回显电压与响应中的总无功目标各自保留原单位。
+TEST(AvcGroupManagerTest, UpperVoltageSetpointEchoesVoltageAndReturnsReactivePower) {
+  constexpr auto kGroup = "g-upper-voltage";
+  FakeDataCenterState state;
+  GroupManager manager("AVC");
+  manager.setDataCenterStub(MakeStub(&state));
+  AVCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(MakeVoltageGroupReq(kGroup), &info).ok());
+  const auto id = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, id, 1));
+  PublishDoublePoint(&state, id, "V_MEAS", 0.9);
+  PublishDoublePoint(&state, id, "INV1_Q_MEAS", 2);
+  PublishDoublePoint(&state, id, "INV2_Q_MEAS", 3);
+  ASSERT_TRUE(WaitForLatestDouble(state, id, "总无功实测", 5));
+  auto request = MakeUpperSetpoint(DataCenterProto::AgvcSetpointSpec::VOLTAGE, kGroup, id, "V_CMD", "pu", "1");
+  request.mutable_agvc_setpoint_spec()->set_control_mode(info.config().control_mode());
+  request.mutable_agvc_setpoint_spec()->set_delta(true);
+  DataCenterProto::ExecuteCommandResponse response;
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+  request.mutable_agvc_setpoint_spec()->set_delta(false);
+  ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
+  ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED) << response.reason();
+  EXPECT_EQ(response.accepted_value_decimal(), "15.00000000000000000000");
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "调节返回值", 1));
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "INV1_Q_SET", 7.5));
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
 }
 
 // 验证：UpsertGroup 返回 AVC 自动生成的默认点列表，供上位机直接发现并配置路由。

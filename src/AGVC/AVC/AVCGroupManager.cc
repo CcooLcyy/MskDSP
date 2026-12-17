@@ -12,6 +12,7 @@
 #include "AVCDefaultPoints.h"
 #include "AVCGroupValidation.h"
 #include "AVCLibInfo.h"
+#include "AgvcSetpointBinding.hpp"
 #include "Logger.h"
 #include "ThreadUtil.hpp"
 #include "mskdsp/AgvcControlMode.hpp"
@@ -910,6 +911,13 @@ grpc::Status GroupManager::ExecuteCommand(
     return grpc::Status::OK;
   }
   if (isFunctionPoint || isRemotePoint) {
+    if (request.has_agvc_setpoint_spec()) {
+      response->set_status(DataCenterProto::COMMAND_REJECTED);
+      response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSUPPORTED_POINT);
+      response->set_reason("上位机调节指令不能修改 AVC 功能或远方状态");
+      LOG_WARNING("AVC 拒绝向控制状态点调节: group_name={}, tag={}, request_id={}", groupName, request.dst().tag(), request.request_id());
+      return grpc::Status::OK;
+    }
     bool publishState = false;
     bool requestControl = false;
     {
@@ -1042,6 +1050,23 @@ grpc::Status GroupManager::ExecuteCommand(
       return grpc::Status::OK;
     }
 
+    if (request.has_agvc_setpoint_spec()) {
+      const auto& current = it->second.config;
+      const auto& command = current.q_total_cmd();
+      const bool matches = it->second.voltageMode
+          ? AGVC::MatchesUpperSetpoint(request, it->second.connId, DataCenterProto::AgvcSetpointSpec::VOLTAGE,
+                                       current.control_mode(), current.voltage_cmd())
+          : AGVC::MatchesUpperSetpoint(request, it->second.connId, DataCenterProto::AgvcSetpointSpec::REACTIVE_POWER,
+                                       current.control_mode(), command.signal(), command.mode() == AVCProto::VALUE_MODE_DELTA,
+                                       command.delta_base(), command.base_tag());
+      if (!matches) {
+        response->set_status(DataCenterProto::COMMAND_REJECTED);
+        response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
+        response->set_reason("AVC 控制组或调节命令参数已变化，请刷新后重新确认");
+        LOG_WARNING("AVC 拒绝过期的上位机调节指令: group_name={}, request_id={}", groupName, request.request_id());
+        return grpc::Status::OK;
+      }
+    }
     config = it->second.config;
     controlTrigger = it->second.controlTrigger;
     periodicAllocation = config.control_mode() == AGVC::kPeriodicAllocation<AVCProto::ControlMode>;

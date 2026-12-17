@@ -197,6 +197,17 @@ void AVCCommandExecutorServiceImpl::getAVC(AVC* module) {
   module_ = module;
 }
 
+grpc::Status AVCCommandExecutorServiceImpl::ExecuteBoundAgvcSetpoint(
+    grpc::ServerContext* context,
+    const DataCenterProto::ExecuteCommandRequest* request,
+    DataCenterProto::ExecuteCommandResponse* response) {
+  if (request == nullptr || !request->has_agvc_setpoint_spec()) {
+    LOG_WARNING("AVC 拒绝缺少确认参数的上位机调节");
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "上位机调节缺少确认参数");
+  }
+  return ExecuteCommand(context, request, response);
+}
+
 grpc::Status AVCCommandExecutorServiceImpl::ExecuteCommand(
     grpc::ServerContext*,
     const DataCenterProto::ExecuteCommandRequest* request,

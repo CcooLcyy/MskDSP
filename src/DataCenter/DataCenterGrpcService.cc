@@ -993,7 +993,37 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
     LOG_ERROR("DataCenter ExecuteCommand 请求/响应为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
+  if (request->has_agvc_setpoint_spec()) {
+    LOG_WARNING("DataCenter 拒绝普通同步命令携带上位机调节参数: src={}", formatEndpointForLog(request->src()));
+    return {grpc::StatusCode::INVALID_ARGUMENT, "普通同步命令不允许携带上位机调节参数"};
+  }
+  return executeSynchronousCommand(context, request, response);
+}
 
+grpc::Status DataCenterGrpcServiceImpl::ExecuteAgvcSetpoint(
+    grpc::ServerContext* context,
+    const DataCenterProto::AgvcSetpointRequest* request,
+    DataCenterProto::ExecuteCommandResponse* response) {
+  if (!request || !response) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "上位机调节请求或响应为空"};
+  }
+  DataCenterProto::ExecuteCommandRequest command;
+  auto status = DataCenterCore::PrepareAgvcSetpoint(*request, &command);
+  if (!status.ok()) {
+    LOG_WARNING("DataCenter 拒绝上位机调节: dst={}, request_id={}, 原因={}",
+                formatEndpointForLog(request->dst()), request->request_id(), status.error_message());
+    return status;
+  }
+  LOG_INFO("DataCenter 收到上位机调节: dst={}, 工程量={}, 增量={}, request_id={}",
+           formatEndpointForLog(command.dst()), request->engineering_value_decimal(), request->spec().delta(), command.request_id());
+  return executeSynchronousCommand(context, &command, response);
+}
+
+grpc::Status DataCenterGrpcServiceImpl::executeSynchronousCommand(
+    grpc::ServerContext* context,
+    const DataCenterProto::ExecuteCommandRequest* request,
+    DataCenterProto::ExecuteCommandResponse* response) {
+  const bool upperSetpoint = request->has_agvc_setpoint_spec();
   const auto now = std::chrono::system_clock::now();
   const auto upstreamDeadline = context == nullptr
                                     ? std::chrono::system_clock::time_point::max()
@@ -1019,7 +1049,10 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
            request->timeout_ms());
 
   DataCenterProto::ExecuteCommandResponse routeResp;
-  {
+  if (upperSetpoint) {
+    // 仅受限入口能传入已校验的控制组目标，不依赖或修改任何源端路由。
+    *routeResp.mutable_dst() = request->dst();
+  } else {
     std::lock_guard<std::mutex> lock(impl_->mu);
     auto status = impl_->core.ResolveCommandRoute(*request, &routeResp);
     if (!status.ok()) {
@@ -1053,8 +1086,20 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
 
   std::shared_ptr<Impl::CommandLane> commandLane;
   uint64_t commandTicket = 0;
+  const auto rejectStaleSetpointLocked = [&]() {
+    if (!upperSetpoint || impl_->core.IsAgvcSetpointTargetCurrent(routeResp.dst())) return false;
+    response->Clear();
+    *response->mutable_dst() = routeResp.dst();
+    response->set_status(DataCenterProto::COMMAND_REJECTED);
+    response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
+    response->set_reason("控制组连接或命令点已变化，请刷新控制组后重新确认");
+    LOG_WARNING("DataCenter 上位机调节目标已失效，未转发: dst={}, request_id={}",
+                formatEndpointForLog(routeResp.dst()), request->request_id());
+    return true;
+  };
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    if (rejectStaleSetpointLocked()) return grpc::Status::OK;
     commandLane = impl_->getCommandLane(routeResp.dst());
     // 在核心锁保护下领取序号，避免同一目标连接的并发命令发生顺序反转。
     commandTicket = Impl::reserveCommandTicket(commandLane);
@@ -1098,17 +1143,18 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
   targetReq.set_quality(quality);
   LOG_DEBUG("DataCenter 同步命令品质已归一并保留明细: 摘要={}({})",
             static_cast<int>(targetReq.quality()), formatQualityWithFlags(targetReq));
-  DataCenterProto::Endpoint resolvedSrc;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
-    auto sourceStatus = impl_->core.ResolveSourceEndpoint(request->src(), &resolvedSrc);
-    if (!sourceStatus.ok()) {
-      LOG_ERROR("DataCenter 同步命令源端点补全失败: src={}, 原因={}",
-                formatEndpointForLog(request->src()), sourceStatus.error_message());
-      return sourceStatus;
+    if (rejectStaleSetpointLocked()) return grpc::Status::OK;
+    if (!upperSetpoint) {
+      auto sourceStatus = impl_->core.ResolveSourceEndpoint(request->src(), targetReq.mutable_src());
+      if (!sourceStatus.ok()) {
+        LOG_ERROR("DataCenter 同步命令源端点补全失败: src={}, 原因={}",
+                  formatEndpointForLog(request->src()), sourceStatus.error_message());
+        return sourceStatus;
+      }
     }
   }
-  *targetReq.mutable_src() = resolvedSrc;
   *targetReq.mutable_dst() = routeResp.dst();
   auto address = buildModuleUnixSocketAddress(routeResp.dst().module_name());
   auto channel = grpc::CreateChannel(address, grpc::InsecureChannelCredentials());
@@ -1139,7 +1185,9 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
   }
 
   DataCenterProto::ExecuteCommandResponse targetResp;
-  auto status = stub->ExecuteCommand(&targetContext, targetReq, &targetResp);
+  // 旧模块会忽略新增参数，不能让上位机调节落到普通命令入口。
+  auto status = upperSetpoint ? stub->ExecuteBoundAgvcSetpoint(&targetContext, targetReq, &targetResp)
+                              : stub->ExecuteCommand(&targetContext, targetReq, &targetResp);
   cancellationWatcher.request_stop();
   if (cancellationWatcher.joinable()) {
     cancellationWatcher.join();
@@ -1163,6 +1211,13 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
   if (!status.ok()) {
     response->Clear();
     *response->mutable_dst() = routeResp.dst();
+    if (upperSetpoint && status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+      response->set_status(DataCenterProto::COMMAND_REJECTED);
+      response->set_reason("当前控制模块不支持上位机远方调节，请升级 " + routeResp.dst().module_name() + " 模块");
+      LOG_WARNING("DataCenter 目标模块不支持上位机调节，未回退到普通命令: dst={}, request_id={}",
+                  formatEndpointForLog(routeResp.dst()), request->request_id());
+      return grpc::Status::OK;
+    }
     if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) {
       response->set_status(DataCenterProto::COMMAND_TIMEOUT);
       response->set_reason("目标模块同步命令执行超时");
@@ -1182,6 +1237,15 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
     return grpc::Status::OK;
   }
 
+  if (upperSetpoint && targetResp.status() == DataCenterProto::COMMAND_ACCEPTED &&
+      (targetResp.dst().module_name() != routeResp.dst().module_name() || targetResp.dst().conn_name() != routeResp.dst().conn_name() ||
+       targetResp.dst().conn_id() != routeResp.dst().conn_id() || targetResp.dst().tag() != routeResp.dst().tag())) {
+    LOG_ERROR("DataCenter 上位机调节回执目标不一致: 请求={}, 回执={}, request_id={}",
+              formatEndpointForLog(routeResp.dst()), formatEndpointForLog(targetResp.dst()), request->request_id());
+    targetResp.Clear();
+    targetResp.set_status(DataCenterProto::COMMAND_INTERNAL_ERROR);
+    targetResp.set_reason("上位机调节回执与请求目标不一致，结果未确认");
+  }
   if (!targetResp.has_dst()) {
     *targetResp.mutable_dst() = routeResp.dst();
   }
@@ -1202,7 +1266,8 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
     auto storeStatus = impl_->core.StoreAcceptedCommand(targetReq, routeResp.dst());
     if (!storeStatus.ok()) {
       targetResp.set_status(DataCenterProto::COMMAND_INTERNAL_ERROR);
-      targetResp.set_reason("同步命令已执行但写入最新值缓存失败: " + storeStatus.error_message());
+      targetResp.set_reason((upperSetpoint ? "控制组已接受调节但写入最新值缓存失败: " : "同步命令已执行但写入最新值缓存失败: ") +
+                            storeStatus.error_message());
       LOG_ERROR("DataCenter 同步命令写入最新值缓存失败: dst={}, 原因={}",
                 formatEndpointForLog(routeResp.dst()),
                 storeStatus.error_message());
@@ -1210,12 +1275,12 @@ grpc::Status DataCenterGrpcServiceImpl::ExecuteCommand(
   }
 
   *response = targetResp;
-  LOG_INFO("DataCenter 同步命令完成: src={}, dst={}, status={}, reject_code={}, reason={}",
+  LOG_INFO("DataCenter 同步命令完成: src={}, dst={}, status={}, reject_code={}, reason={}, request_id={}",
            formatEndpointForLog(request->src()),
            formatEndpointForLog(response->dst()),
            static_cast<int>(response->status()),
            static_cast<int>(response->reject_code()),
-           response->reason());
+           response->reason(), request->request_id());
   return grpc::Status::OK;
 }
 

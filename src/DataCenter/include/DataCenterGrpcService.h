@@ -29,6 +29,7 @@ public:
 
   grpc::Status Publish(grpc::ServerContext* context, const DataCenterProto::PublishRequest* request, DataCenterProto::Empty* response) override;
   grpc::Status ExecuteCommand(grpc::ServerContext* context, const DataCenterProto::ExecuteCommandRequest* request, DataCenterProto::ExecuteCommandResponse* response) override;
+  grpc::Status ExecuteAgvcSetpoint(grpc::ServerContext* context, const DataCenterProto::AgvcSetpointRequest* request, DataCenterProto::ExecuteCommandResponse* response) override;
   grpc::Status BatchPublish(grpc::ServerContext* context, const DataCenterProto::BatchPublishRequest* request, DataCenterProto::Empty* response) override;
 
   grpc::Status GetSourceLatest(grpc::ServerContext* context, const DataCenterProto::GetSourceLatestRequest* request, DataCenterProto::GetSourceLatestResponse* response) override;
@@ -38,6 +39,7 @@ public:
   grpc::Status Subscribe(grpc::ServerContext* context, const DataCenterProto::SubscribeRequest* request, grpc::ServerWriter<DataCenterProto::PointUpdate>* writer) override;
 
 private:
+  grpc::Status executeSynchronousCommand(grpc::ServerContext* context, const DataCenterProto::ExecuteCommandRequest* request, DataCenterProto::ExecuteCommandResponse* response);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -14,6 +14,7 @@
 #include "AGCDefaultPoints.h"
 #include "AGCGroupValidation.h"
 #include "AGCLibInfo.h"
+#include "AgvcSetpointBinding.hpp"
 #include "Logger.h"
 #include "ThreadUtil.hpp"
 #include "mskdsp/AgvcControlMode.hpp"
@@ -1022,6 +1023,13 @@ grpc::Status GroupManager::ExecuteCommand(
   const bool isFunctionPoint = request.dst().tag() == functionTag;
   const bool isRemotePoint = request.dst().tag() == remoteTag;
   if (isFunctionPoint || isRemotePoint) {
+    if (request.has_agvc_setpoint_spec()) {
+      response->set_status(DataCenterProto::COMMAND_REJECTED);
+      response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSUPPORTED_POINT);
+      response->set_reason("上位机调节指令不能修改 AGC 功能或远方状态");
+      LOG_WARNING("AGC 拒绝向控制状态点调节: group_name={}, tag={}, request_id={}", groupName, request.dst().tag(), request.request_id());
+      return grpc::Status::OK;
+    }
     std::shared_ptr<std::mutex> outputMutex;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -1181,6 +1189,20 @@ grpc::Status GroupManager::ExecuteCommand(
       return grpc::Status::OK;
     }
 
+    if (request.has_agvc_setpoint_spec()) {
+      const auto &current = it->second.config;
+      const auto &command = current.p_cmd();
+      if (it->second.outputMutex != outputMutex ||
+          !AGVC::MatchesUpperSetpoint(request, it->second.connId, DataCenterProto::AgvcSetpointSpec::ACTIVE_POWER,
+                                      current.control_mode(), command.signal(), command.mode() == AGCProto::VALUE_MODE_DELTA,
+                                      command.delta_base(), command.base_tag())) {
+        response->set_status(DataCenterProto::COMMAND_REJECTED);
+        response->set_reject_code(DataCenterProto::COMMAND_REJECT_BAD_CONFIG);
+        response->set_reason("AGC 控制组或有功命令参数已变化，请刷新后重新确认");
+        LOG_WARNING("AGC 拒绝过期的上位机调节指令: group_name={}, request_id={}", groupName, request.request_id());
+        return grpc::Status::OK;
+      }
+    }
     config = it->second.config;
     connId = it->second.connId;
     periodicAllocation = isPeriodicAllocationMode(config);

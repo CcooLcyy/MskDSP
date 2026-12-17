@@ -122,6 +122,12 @@ DataCenter 对外提供一组面向“连接/连接标签注册表/路由/转发
   - DataCenter 会将上游 gRPC 调用的截止时间与请求 `timeout_ms` 取较早者设置到目标 `CommandExecutor`；上游调用取消或截止时间到达时，会调用目标 RPC 的取消接口并等待其退出，避免目标协议模块继续执行已取消的控制命令。
   - 上游调用已取消/超过截止时间时，DataCenter 直接返回对应的 gRPC `CANCELLED`/`DEADLINE_EXCEEDED` 状态，不把该次调用误记为已确认成功。
   - 路由解析期间或路由返回无目标/多目标结果后若上游已取消或超时，也直接返回对应的 gRPC 状态，不返回过期的路由业务结果。
+- `ExecuteAgvcSetpoint(AgvcSetpointRequest) -> ExecuteCommandResponse`
+  - 在线上位机提交单次远方调节。AGC 接收总有功，AVC 依控制组配置接收总无功或绝对目标电压。调用方提供模块、组名、连接编号、命令标签、确认时的参数、工程量和请求标识。
+  - DataCenter 在入队、出队和写缓存时核对目标。指令与 IEC104 共用目标控制组的同步队列，目标执行超时为 8 秒，上游截止时间更早时以其为准。下发不依赖 IEC104 路由，也不创建连接或修改配置。
+  - 上位机调节只调用控制模块的 `CommandExecutor.ExecuteBoundAgvcSetpoint`。旧模块返回 `UNIMPLEMENTED` 时，DataCenter 明确拒绝并提示升级对应模块，不回退或重发。IEC104 仍使用 `CommandExecutor.ExecuteCommand`。
+  - 按命令点倍率和偏移反算输入，增量忽略偏移。无法精确回算时拒绝。接受后，`GetLatest` 返回反算后的命令输入，来源为 `src_conn_id=0`、`src_tag=上位机调节`。普通 `ExecuteCommand` 禁止携带 `agvc_setpoint_spec`。
+  - `COMMAND_ACCEPTED` 仅表明控制组已接受指令，周期分配可能仍在等待下发。超时、回执不符或缓存写入失败时，应核对控制组目标和实测值，禁止自动重发。
 - `GetLatest(GetLatestRequest) -> GetLatestResponse`
   - 拉取目的连接内的最新值（best-effort，仅最新值，不含历史）；`tags` 为空表示拉取该连接全部已缓存点。
 - `GetSourceLatest(GetSourceLatestRequest) -> GetSourceLatestResponse`
