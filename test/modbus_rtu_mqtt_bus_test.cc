@@ -70,6 +70,11 @@ TEST_F(ModbusRtuMqttBusTest, AgcBurstsReserveTurnsForFeedbackAndNormalTraffic) {
   cases.AgcBurstsReserveTurnsForFeedbackAndNormalTraffic();
 }
 
+// MQTT 串口优先选择排队的首次回读，补读共用反馈额度，在途补读不被抢占。
+TEST_F(ModbusRtuMqttBusTest, FirstFeedbackPrecedesQueuedFollowUpsWithinSharedQuota) {
+  cases.FirstFeedbackPrecedesQueuedFollowUpsWithinSharedQuota();
+}
+
 // 替换旧设点可撤销未提交的控制和反馈，不能中断已提交控制或普通写，控制超时后继续放行。
 TEST_F(ModbusRtuMqttBusTest, OnlyPendingAgcTransactionsCanBeSuperseded) {
   cases.OnlyPendingAgcTransactionsCanBeSuperseded();

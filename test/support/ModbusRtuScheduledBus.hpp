@@ -54,7 +54,8 @@ struct ScheduledBusTestAccess {
 
   static bool WaitForPriorityWaiters(ScheduledBus &bus, size_t controls, size_t feedback, size_t normal) {
     return WaitForQueue(bus, [&] {
-      return bus.controlQueue_.waiters.size() == controls && bus.feedbackQueue_.waiters.size() == feedback &&
+      return bus.controlQueue_.waiters.size() == controls &&
+             bus.feedbackQueue_.waiters.size() + bus.followUpWaiters_.size() == feedback &&
              bus.normalQueue_.waiters.size() == normal;
     });
   }

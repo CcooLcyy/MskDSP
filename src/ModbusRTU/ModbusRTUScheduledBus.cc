@@ -76,7 +76,8 @@ grpc::Status ScheduledBus::Transaction::acquire(BusTarget& target, uint8_t funct
   // 已经通知的节点还未拿回锁时，新请求也必须排队。
   if (bus_.inFlight_ || bus_.granted_) {
     queued_ = &bus_.queueFor(target.priority);
-    auto &queue = queued_->waiters;
+    const bool followUp = target.priority == BusPriority::AgcFeedback && target.followUpRead;
+    auto &queue = followUp ? bus_.followUpWaiters_ : queued_->waiters;
     const auto ticket = queue.emplace(queue.end());
     auto &waiting = read ? bus_.waitingReads_ : bus_.waitingWrites_;
     ++waiting;
@@ -151,8 +152,11 @@ void ScheduledBus::wakeNextLocked() {
   WaitQueue *const queues[] = {&controlQueue_, &feedbackQueue_, &normalQueue_};
   const auto grant = [&] {
     for (auto *queue : queues) {
-      if (queue->waiters.empty() || queue->served >= queue->quota) continue;
-      granted_ = &queue->waiters.front();
+      if (queue->served >= queue->quota) continue;
+      // 只在本次授权时选择首读或补读，后来者不能替换已获授权的节点。
+      auto &waiters = queue == &feedbackQueue_ && queue->waiters.empty() ? followUpWaiters_ : queue->waiters;
+      if (waiters.empty()) continue;
+      granted_ = &waiters.front();
       granted_->notify_one();
       return true;
     }
@@ -165,8 +169,8 @@ void ScheduledBus::wakeNextLocked() {
 }
 
 grpc::Status ScheduledBus::cancelledBeforeSend(const BusTarget& target) const {
-  LOG_DEBUG("ModbusRTU 撤销未提交事务: {}, conn_name={}, device_id={}, 类别={}, 已到期={}, 预期写序号={}",
-            context_, target.connName, target.deviceId, priorityName(target.priority), expired(target), target.expectedWriteOrder);
+  LOG_DEBUG("ModbusRTU 撤销未提交事务: {}, conn_name={}, device_id={}, 类别={}, 补读={}, 已到期={}, 预期写序号={}",
+            context_, target.connName, target.deviceId, priorityName(target.priority), target.followUpRead, expired(target), target.expectedWriteOrder);
   if (target.priority == BusPriority::AgcControl) {
     return {grpc::StatusCode::CANCELLED, "旧有功设点已撤销，未发送串口写请求"};
   }

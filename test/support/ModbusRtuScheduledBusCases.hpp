@@ -216,11 +216,43 @@ public:
     ExpectOrder({50, 1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 41, 42, 9, 10, 29, 43});
   }
 
+  void FirstFeedbackPrecedesQueuedFollowUpsWithinSharedQuota() {
+    std::vector<std::future<grpc::Status>> requests;
+    ReleaseBeforeJoin cleanup{wire};
+    requests.push_back(StartRequest(10, false, BusPriority::Normal));
+    ASSERT_TRUE(wire.WaitForCalls(1));
+    requests.push_back(StartRequest(11, false, BusPriority::Normal));
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, 1));
+    requests.push_back(StartRequest(12, true, BusPriority::Normal));
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, 0, 2));
+    // 前 8 台中奇数站为补读，偶数站为首读。逐笔确认排队，固定同类请求的先后次序。
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    for (uint8_t id = 1; id <= 8; ++id) {
+      requests.push_back(StartRequest(id, false, BusPriority::AgcFeedback, {}, deadline, id % 2 != 0));
+      ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, id, 2));
+    }
+    // 前四笔首读完成、站号 1 的补读已在途。此时再排入首读，不能打断该笔补读。
+    wire.Release(5);
+    ASSERT_TRUE(wire.WaitForCalls(6));
+    EXPECT_EQ(wire.Frames().at(5).front(), 1);
+    requests.push_back(StartRequest(9, false, BusPriority::AgcFeedback));
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 0, 4, 2));
+    wire.ReleaseAll();
+    for (auto &request : requests) {
+      ASSERT_TRUE(Completed(request));
+      ASSERT_TRUE(request.get().ok());
+    }
+    // 五次首读和三次补读用完当轮反馈额度，最后一笔补读必须让普通读写先执行。
+    ExpectOrder({10, 2, 4, 6, 8, 1, 9, 3, 5, 11, 12, 7});
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcFeedback), 9u);
+    EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::Normal), 3u);
+  }
+
   void OnlyPendingAgcTransactionsCanBeSuperseded() {
     std::stop_source superseded;
     const auto token = superseded.get_token();
     orders.fill(99);
-    std::array<std::future<grpc::Status>, 8> calls;
+    std::array<std::future<grpc::Status>, 9> calls;
     ReleaseBeforeJoin cleanup{wire};
     calls[1] = StartRequest(1, true, BusPriority::AgcControl, token);
     ASSERT_TRUE(wire.WaitForCalls(1));
@@ -230,12 +262,13 @@ public:
     const auto deadline = std::chrono::steady_clock::now() + 30s;
     calls[4] = StartRequest(4, true, BusPriority::AgcControl, token, deadline);
     calls[6] = StartRequest(6, false, BusPriority::AgcFeedback, token, deadline);
-    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 1, 1, 2));
+    calls[8] = StartRequest(8, false, BusPriority::AgcFeedback, token, deadline, true);
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 1, 2, 2));
     calls[5] = StartRequest(5, true, BusPriority::AgcControl);
     calls[7] = StartRequest(7, false, BusPriority::AgcFeedback);
-    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 2, 2, 2));
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 2, 3, 2));
     superseded.request_stop();
-    for (auto id : {4, 6}) {
+    for (auto id : {4, 6, 8}) {
       ASSERT_EQ(calls[id].wait_for(2s), std::future_status::ready);
       EXPECT_EQ(calls[id].get().error_code(), grpc::StatusCode::CANCELLED);
       EXPECT_EQ(orders[id], 0u);
@@ -248,10 +281,10 @@ public:
     for (auto id : {1, 2, 3, 5, 7}) ASSERT_TRUE(Completed(calls[id]));
     EXPECT_EQ(calls[5].get().error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
     for (auto id : {1, 2, 3, 7}) EXPECT_TRUE(calls[id].get().ok());
-    BusTarget old{8, "过期的多寄存器设点", token, BusPriority::AgcControl};
-    old.transactionOrder = &orders[8];
+    BusTarget old{9, "过期的多寄存器设点", token, BusPriority::AgcControl};
+    old.transactionOrder = &orders[9];
     EXPECT_EQ(bus.WriteMultipleRegisters(old, 10, {1, 2}).error_code(), grpc::StatusCode::CANCELLED);
-    EXPECT_EQ(orders[8], 0u);
+    EXPECT_EQ(orders[9], 0u);
     ExpectOrder({1, 5, 7, 2, 3});
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcControl), 2u);
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcFeedback), 1u);
@@ -261,7 +294,7 @@ public:
   void AgcDeadlinesWithdrawQueuedRequestsOnly() {
     std::stop_source stop;
     orders.fill(99);
-    std::array<std::future<grpc::Status>, 5> calls;
+    std::array<std::future<grpc::Status>, 6> calls;
     ReleaseBeforeJoin cleanup{wire};
     const auto deadline = std::chrono::steady_clock::now() + 500ms;
     calls[1] = StartRequest(1, true, BusPriority::AgcControl, {}, deadline);
@@ -269,9 +302,10 @@ public:
     calls[2] = StartRequest(2, true, BusPriority::AgcControl, stop.get_token(), deadline);
     calls[3] = StartRequest(3, false, BusPriority::AgcFeedback, {}, deadline);
     calls[4] = StartRequest(4, false, BusPriority::Normal, {}, deadline);
-    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 1, 1, 1));
+    calls[5] = StartRequest(5, false, BusPriority::AgcFeedback, {}, deadline, true);
+    ASSERT_TRUE(ScheduledBusTestAccess::WaitForPriorityWaiters(bus, 1, 2, 1));
     // 保持首笔应答阻塞，带或不带停止令牌的后续有功事务均须自行到期。
-    for (auto id : {2, 3}) {
+    for (auto id : {2, 3, 5}) {
       ASSERT_EQ(calls[id].wait_until(deadline + 1s), std::future_status::ready);
       EXPECT_EQ(calls[id].get().error_code(), grpc::StatusCode::CANCELLED);
       EXPECT_EQ(orders[id], 0u);
@@ -286,9 +320,9 @@ public:
       ASSERT_TRUE(calls[id].get().ok());
     }
     // 无需排队时，已经过期的补读也不能发帧或取得序号。
-    auto expired = StartRequest(5, false, BusPriority::AgcFeedback, {}, deadline);
+    auto expired = StartRequest(6, false, BusPriority::AgcFeedback, {}, deadline, true);
     EXPECT_EQ(expired.get().error_code(), grpc::StatusCode::CANCELLED);
-    EXPECT_EQ(orders[5], 0u);
+    EXPECT_EQ(orders[6], 0u);
     ExpectOrder({1, 4});
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcControl), 1u);
     EXPECT_EQ(ScheduledBusTestAccess::Submitted(bus, BusPriority::AgcFeedback), 0u);
@@ -416,10 +450,12 @@ private:
 
   // 单口顺序测试用不同站号标记每笔请求，方便核对真实提交顺序。
   std::future<grpc::Status> StartRequest(uint8_t id, bool write, BusPriority priority, std::stop_token stop = {},
-                                         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) {
+                                         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
+                                         bool followUpRead = false) {
     BusTarget target{id, "调度测试", stop, priority};
     target.transactionOrder = &orders[id];
     target.deadline = deadline;
+    target.followUpRead = followUpRead;
     return std::async(std::launch::async, [this, target, write] {
       if (write) return bus.WriteSingleRegister(target, 10, 42);
       uint16_t value = 0;

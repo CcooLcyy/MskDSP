@@ -2958,6 +2958,7 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
     if (cancel.stop_requested() || lastWriteOrder->load() != writeOrder) return;
     PollOrder order;
     BusTarget target{static_cast<uint8_t>(config.device_id()), connName, token, BusPriority::AgcFeedback};
+    target.followUpRead = i != 0;
     target.transactionOrder = &order.submitted;
     target.precedingOrder = &order.preceding;
     target.lastWriteOrder = lastWriteOrder;

@@ -69,6 +69,8 @@ private:
   const std::string context_;
   WaitQueue controlQueue_{8};
   WaitQueue feedbackQueue_{8};
+  // 补读独立排队，仍使用 feedbackQueue_ 的额度、提交计数与等待时间统计。
+  std::list<std::condition_variable_any> followUpWaiters_;
   WaitQueue normalQueue_{2};
   // 通知到重新持锁之间保留已选节点，后来者不能抢走它的机会。
   std::condition_variable_any* granted_ = nullptr;

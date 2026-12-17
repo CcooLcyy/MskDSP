@@ -39,6 +39,8 @@ struct BusTarget {
   // 允许撤销尚未提交的读和可替换的有功设点，普通写及在途事务不受影响。
   std::stop_token stopToken;
   BusPriority priority;
+  // 仅对有功反馈读生效。首次回读使用默认值，第 2、3 次补读让已排队的首读先执行。
+  bool followUpRead = false;
   // 仅在同步调用内写入当前串口的事务提交序号，未提交为 0。
   uint64_t *transactionOrder = nullptr;
   // 取得总线时最后一笔已提交序号。发帧前失败也能据此辨别后续成功的回读。
