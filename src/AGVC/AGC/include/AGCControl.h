@@ -97,7 +97,7 @@ struct DefaultPointOutput {
   size_t missingUncontrollableMemberCount{0};
 };
 
-// 基于当前成功发布的绝对设定值判断方向空间；缺少任一可控成员值时状态未知。
+// 最近接受的绝对总目标与当前可调限值比较，缺目标或限值无效时状态未知。
 struct DirectionBlockOutput {
   bool increaseBlocked{false};
   bool decreaseBlocked{false};
@@ -105,9 +105,7 @@ struct DirectionBlockOutput {
 };
 
 DirectionBlockOutput ComputeDirectionBlockOutput(
-    const AGCProto::GroupConfig &config,
-    const std::vector<bool> &hasPublishedTarget,
-    const std::vector<Decimal> &publishedTargetKw);
+    const std::optional<Decimal> &acceptedTotalKw, const DefaultPointOutput &limits);
 
 std::optional<Decimal> ComputeTotalMeasKw(
     const AGCProto::GroupConfig& config,

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -178,79 +179,98 @@ TEST(AgcControlTest, ExternalDirectionBlocksRequireAnAnchorAndConstrainFeedbackC
   EXPECT_EQ(result->nextIntegralMemoryKw[0], Decimal(0));
 }
 
-// 验证：方向闭锁依据当前绝对下发设定值，到上限、下限和返回区间时分别置位与解除。
-TEST(AgcControlTest, DirectionBlocksFollowCurrentPublishedTargetWithoutLatching) {
-  auto cfg = MakeBaseConfig();
-  cfg.mutable_members()->RemoveLast();
-  cfg.mutable_members(0)->set_min_kw(10);
-  auto output = AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(100)});
-  EXPECT_TRUE(output.increaseBlocked);
-  EXPECT_FALSE(output.decreaseBlocked);
-  EXPECT_EQ(output.quality, DataCenterProto::QUALITY_GOOD);
-  output = AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(50)});
-  EXPECT_FALSE(output.increaseBlocked);
-  EXPECT_FALSE(output.decreaseBlocked);
-  output = AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(10)});
-  EXPECT_FALSE(output.increaseBlocked);
-  EXPECT_TRUE(output.decreaseBlocked);
-  output = AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(50)});
-  EXPECT_FALSE(output.decreaseBlocked);
-}
-
-// 验证：所有可控成员都达到对应边界才置组闭锁，不可控成员不参与判定。
-TEST(AgcControlTest, DirectionBlocksRequireAllControllableMembersAtLimit) {
-  auto cfg = MakeBaseConfig();
-  auto output = AGC::ComputeDirectionBlockOutput(cfg, {true, true}, {Decimal(100), Decimal(50)});
-  EXPECT_FALSE(output.increaseBlocked);
-  EXPECT_FALSE(output.decreaseBlocked);
-  output = AGC::ComputeDirectionBlockOutput(cfg, {true, true}, {Decimal(100), Decimal(100)});
-  EXPECT_TRUE(output.increaseBlocked);
-  output = AGC::ComputeDirectionBlockOutput(cfg, {true, true}, {Decimal(0), Decimal(50)});
-  EXPECT_FALSE(output.decreaseBlocked);
-  cfg.mutable_members(1)->set_controllable(false);
-  output = AGC::ComputeDirectionBlockOutput(cfg, {true, false}, {Decimal(100)});
-  EXPECT_TRUE(output.increaseBlocked);
-  EXPECT_EQ(output.quality, DataCenterProto::QUALITY_GOOD);
-}
-
-// 验证：未知下发缓存或缓存长度不足时返回未知质量，不把默认零值当成减闭锁。
-TEST(AgcControlTest, DirectionBlocksAreUnknownUntilEveryControllableTargetIsKnown) {
-  const auto cfg = MakeBaseConfig();
-  for (const auto &known : std::vector<std::vector<bool>>{{}, {true}, {true, false}}) {
-    const auto output = AGC::ComputeDirectionBlockOutput(cfg, known, {Decimal(100), Decimal(100)});
-    EXPECT_FALSE(output.increaseBlocked);
+// 验证：按已接受的总目标比较当前上下限，到限和越限置位，回到区间内立即解除。
+TEST(AgcControlTest, DirectionBlocksFollowAcceptedTotalWithoutLatching) {
+  AGC::DefaultPointOutput limits;
+  limits.dynamicUpperKw = Decimal(3180);
+  for (const auto target : {3180, 3200}) {
+    const auto output = AGC::ComputeDirectionBlockOutput(Decimal(target), limits);
+    EXPECT_TRUE(output.increaseBlocked);
     EXPECT_FALSE(output.decreaseBlocked);
-    EXPECT_EQ(output.quality, DataCenterProto::QUALITY_BAD);
+    EXPECT_EQ(output.quality, DataCenterProto::QUALITY_GOOD);
   }
-  const auto output = AGC::ComputeDirectionBlockOutput(cfg, {true, true}, {Decimal(100)});
+  const auto inside = AGC::ComputeDirectionBlockOutput(Decimal(3000), limits);
+  EXPECT_FALSE(inside.increaseBlocked);
+  EXPECT_FALSE(inside.decreaseBlocked);
+  EXPECT_EQ(inside.quality, DataCenterProto::QUALITY_GOOD);
+  for (const auto target : {0, -1}) {
+    const auto output = AGC::ComputeDirectionBlockOutput(Decimal(target), limits);
+    EXPECT_FALSE(output.increaseBlocked);
+    EXPECT_TRUE(output.decreaseBlocked);
+    EXPECT_EQ(output.quality, DataCenterProto::QUALITY_GOOD);
+  }
+}
+
+// 验证：固定出力同时平移上下限，目标不变时仍可触发和解除两个方向的闭锁。
+TEST(AgcControlTest, DirectionBlocksUseDynamicBoundsIncludingFixedPower) {
+  auto cfg = MakeBaseConfig();
+  cfg.mutable_members(1)->set_controllable(false);
+  auto input = MakeBaseInput(100, {10, 0});
+  const auto blocks = [&] {
+    return AGC::ComputeDirectionBlockOutput(Decimal(100), AGC::ComputeDefaultPointOutput(cfg, input));
+  };
+  EXPECT_TRUE(blocks().increaseBlocked);
+  input.memberMeasRaw[1] = Decimal(50);
+  EXPECT_FALSE(blocks().increaseBlocked);
+  EXPECT_FALSE(blocks().decreaseBlocked);
+  input.memberMeasRaw[1] = Decimal(100);
+  EXPECT_TRUE(blocks().decreaseBlocked);
+  input.memberMeasRaw[1] = Decimal(50);
+  EXPECT_FALSE(blocks().decreaseBlocked);
+}
+
+// 验证：未接受指令与有效零目标有别，固定出力缺测时状态未知，恢复后重新判断。
+TEST(AgcControlTest, DirectionBlocksNeedAcceptedTargetAndValidLimits) {
+  auto cfg = MakeBaseConfig();
+  cfg.mutable_members(1)->set_controllable(false);
+  auto input = MakeBaseInput(0, {10, 0});
+  const auto limits = AGC::ComputeDefaultPointOutput(cfg, input);
+  auto output = AGC::ComputeDirectionBlockOutput(std::nullopt, limits);
   EXPECT_FALSE(output.increaseBlocked);
   EXPECT_FALSE(output.decreaseBlocked);
   EXPECT_EQ(output.quality, DataCenterProto::QUALITY_BAD);
-}
 
-// 验证：无可控成员时两个方向均无调节能力，不需要存在下发缓存。
-TEST(AgcControlTest, NoControllableMembersBlockBothDirections) {
-  auto cfg = MakeBaseConfig();
-  for (auto &member : *cfg.mutable_members()) {
-    member.set_controllable(false);
-  }
-  const auto output = AGC::ComputeDirectionBlockOutput(cfg, {}, {});
-  EXPECT_TRUE(output.increaseBlocked);
+  input.hasMemberMeasRaw[1] = false;
+  output = AGC::ComputeDirectionBlockOutput(Decimal(0), AGC::ComputeDefaultPointOutput(cfg, input));
+  EXPECT_FALSE(output.increaseBlocked);
+  EXPECT_FALSE(output.decreaseBlocked);
+  EXPECT_EQ(output.quality, DataCenterProto::QUALITY_BAD);
+  output = AGC::ComputeDirectionBlockOutput(Decimal(0), limits);
   EXPECT_TRUE(output.decreaseBlocked);
   EXPECT_EQ(output.quality, DataCenterProto::QUALITY_GOOD);
 }
 
-// 验证：有效上限同时受容量和非零最大出力约束，固定出力成员可同时增减闭锁。
+// 验证：全部成员退出后上下限同为零，按原总目标分别比较，未知目标不能当成零。
+TEST(AgcControlTest, DirectionBlocksCompareBothBoundsWhenAllMembersWithdraw) {
+  auto input = MakeBaseInput(0, {30, 40});
+  input.memberAvailable = {false, false};
+  const auto limits = AGC::ComputeDefaultPointOutput(MakeBaseConfig(), input);
+  ASSERT_TRUE(limits.dynamicLowerKw.IsZero());
+  ASSERT_TRUE(limits.dynamicUpperKw.IsZero());
+  EXPECT_EQ(AGC::ComputeDirectionBlockOutput(std::nullopt, limits).quality, DataCenterProto::QUALITY_BAD);
+  const auto positive = AGC::ComputeDirectionBlockOutput(Decimal(60), limits);
+  EXPECT_TRUE(positive.increaseBlocked);
+  EXPECT_FALSE(positive.decreaseBlocked);
+  const auto zero = AGC::ComputeDirectionBlockOutput(Decimal(0), limits);
+  EXPECT_TRUE(zero.increaseBlocked);
+  EXPECT_TRUE(zero.decreaseBlocked);
+  EXPECT_EQ(zero.quality, DataCenterProto::QUALITY_GOOD);
+}
+
+// 验证：容量和非零最大出力共同限制上限，目标与重合的上下限相等时同时闭锁。
 TEST(AgcControlTest, DirectionBlocksUseEffectiveCapacityAndConfiguredMaximum) {
   auto cfg = MakeBaseConfig();
   cfg.mutable_members()->RemoveLast();
+  const auto blocks = [&](double target) {
+    return AGC::ComputeDirectionBlockOutput(Decimal(target), AGC::ComputeDefaultPointOutput(cfg, {}));
+  };
   cfg.mutable_members(0)->set_max_kw(150);
-  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(100)}).increaseBlocked);
+  EXPECT_TRUE(blocks(100).increaseBlocked);
   cfg.mutable_members(0)->set_max_kw(80);
-  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(79)}).increaseBlocked);
-  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(80)}).increaseBlocked);
+  EXPECT_FALSE(blocks(79).increaseBlocked);
+  EXPECT_TRUE(blocks(80).increaseBlocked);
   cfg.mutable_members(0)->set_min_kw(80);
-  const auto output = AGC::ComputeDirectionBlockOutput(cfg, {true}, {Decimal(80)});
+  const auto output = blocks(80);
   EXPECT_TRUE(output.increaseBlocked);
   EXPECT_TRUE(output.decreaseBlocked);
   EXPECT_EQ(output.quality, DataCenterProto::QUALITY_GOOD);
@@ -263,14 +283,11 @@ TEST(AgcControlTest, DirectionBlocksPreserveDecimalBoundariesAndNegativeMinimum)
   auto *member = cfg.mutable_members(0);
   member->set_capacity_kw_decimal("0.30000000000000000001");
   member->set_min_kw_decimal("-0.10000000000000000001");
-  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(
-      cfg, {true}, {Decimal("0.30000000000000000000")}).increaseBlocked);
-  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(
-      cfg, {true}, {Decimal("0.30000000000000000001")}).increaseBlocked);
-  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(
-      cfg, {true}, {Decimal("-0.10000000000000000000")}).decreaseBlocked);
-  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(
-      cfg, {true}, {Decimal("-0.10000000000000000001")}).decreaseBlocked);
+  const auto limits = AGC::ComputeDefaultPointOutput(cfg, {});
+  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(Decimal("0.30000000000000000000"), limits).increaseBlocked);
+  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(Decimal("0.30000000000000000001"), limits).increaseBlocked);
+  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(Decimal("-0.10000000000000000000"), limits).decreaseBlocked);
+  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(Decimal("-0.10000000000000000001"), limits).decreaseBlocked);
 }
 
 // 验证：DELTA 输出为零时仍按解析后的绝对目标判定闭锁，不把零增量误认为下限。
@@ -280,14 +297,17 @@ TEST(AgcControlTest, DirectionBlocksUseAbsoluteTargetForDeltaOutputs) {
   auto *set = cfg.mutable_members(0)->mutable_p_set();
   set->set_mode(AGCProto::VALUE_MODE_DELTA);
   set->set_delta_base(AGCProto::DELTA_BASE_CURRENT_MEAS);
-  auto input = MakeBaseInput(100, {100});
+  cfg.mutable_p_cmd()->set_mode(AGCProto::VALUE_MODE_DELTA);
+  cfg.mutable_p_cmd()->set_delta_base(AGCProto::DELTA_BASE_CURRENT_MEAS);
+  auto input = MakeBaseInput(0, {100});
   input.enableFeedbackCorrection = false;
   AGVC::WeightedStrategy strategy;
   const auto control = AGC::ComputeControlOutput(cfg, input, strategy);
   ASSERT_TRUE(control.has_value());
   ASSERT_EQ(control->memberTargetKw.size(), 1u);
   EXPECT_TRUE(control->memberPublishKw[0].IsZero());
-  const auto output = AGC::ComputeDirectionBlockOutput(cfg, {true}, control->memberTargetKw);
+  EXPECT_EQ(control->desiredTotalKw, Decimal(100));
+  const auto output = AGC::ComputeDirectionBlockOutput(control->desiredTotalKw, AGC::ComputeDefaultPointOutput(cfg, input));
   EXPECT_TRUE(output.increaseBlocked);
   EXPECT_FALSE(output.decreaseBlocked);
 }
@@ -487,7 +507,8 @@ TEST(AgcControlTest, PeriodicReductionRedistributesUntilAllMembersReachMinimum) 
   const std::vector<AGC::Decimal> firstTargets{Decimal(10), Decimal(38)};
   EXPECT_EQ(first->memberTargetKw, firstTargets);
   EXPECT_TRUE(first->unallocatedKw.IsZero());
-  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(cfg, {true, true}, first->memberTargetKw).decreaseBlocked);
+  const auto limits = AGC::ComputeDefaultPointOutput(cfg, input);
+  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(first->desiredTotalKw, limits).decreaseBlocked);
 
   input.periodicReductionBaselineKw = first->periodicReductionBaselineKw;
   // 两台成员不同步回填，先检查 B 跟进时，再检查两台都跟进后。
@@ -506,7 +527,7 @@ TEST(AgcControlTest, PeriodicReductionRedistributesUntilAllMembersReachMinimum) 
   ASSERT_TRUE(second.has_value());
   const std::vector<AGC::Decimal> secondTargets{Decimal(10), Decimal(32)};
   EXPECT_EQ(second->memberTargetKw, secondTargets);
-  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(cfg, {true, true}, second->memberTargetKw).decreaseBlocked);
+  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(second->desiredTotalKw, limits).decreaseBlocked);
 
   input.memberMeasRaw = secondTargets;
   input.cmdRaw = Decimal(20);
@@ -514,7 +535,7 @@ TEST(AgcControlTest, PeriodicReductionRedistributesUntilAllMembersReachMinimum) 
   ASSERT_TRUE(minimum.has_value());
   const std::vector<AGC::Decimal> minimumTargets{Decimal(10), Decimal(10)};
   EXPECT_EQ(minimum->memberTargetKw, minimumTargets);
-  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(cfg, {true, true}, minimum->memberTargetKw).decreaseBlocked);
+  EXPECT_TRUE(AGC::ComputeDirectionBlockOutput(minimum->desiredTotalKw, limits).decreaseBlocked);
 
   input.memberMeasRaw = minimumTargets;
   input.cmdRaw = Decimal(56);
@@ -522,7 +543,7 @@ TEST(AgcControlTest, PeriodicReductionRedistributesUntilAllMembersReachMinimum) 
   ASSERT_TRUE(increase.has_value());
   const std::vector<AGC::Decimal> increaseTargets{Decimal(16), Decimal(40)};
   EXPECT_EQ(increase->memberTargetKw, increaseTargets);
-  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(cfg, {true, true}, increase->memberTargetKw).decreaseBlocked);
+  EXPECT_FALSE(AGC::ComputeDirectionBlockOutput(increase->desiredTotalKw, limits).decreaseBlocked);
 }
 
 // 验证：汇总固定使用 120 秒，调节证据仍限 30 秒，两者都尊重更短的成员有效期。

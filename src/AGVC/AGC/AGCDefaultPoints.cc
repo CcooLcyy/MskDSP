@@ -58,13 +58,13 @@ constexpr std::array<DefaultPointDefinition, 10> kDefaultPoints{{
         .kind = AGCProto::DEFAULT_POINT_KIND_INCREASE_BLOCK,
         .tag = "AGC增闭锁",
         .name = "AGC增闭锁",
-        .description = "只读 BOOL 遥信；全部可控成员当前已发布绝对设定值到上限时为 true；未掌握完整下发值时质量为 BAD",
+        .description = "只读 BOOL 遥信，最近接受的总有功目标达到或超过当前可调上限时置位，目标未知或限值无效时质量为 BAD",
     },
     {
         .kind = AGCProto::DEFAULT_POINT_KIND_DECREASE_BLOCK,
         .tag = "AGC减闭锁",
         .name = "AGC减闭锁",
-        .description = "只读 BOOL 遥信；全部可控成员当前已发布绝对设定值到下限时为 true；未掌握完整下发值时质量为 BAD",
+        .description = "只读 BOOL 遥信，最近接受的总有功目标达到或低于当前可调下限时置位，目标未知或限值无效时质量为 BAD",
     },
 }};
 

@@ -659,28 +659,30 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
         if (!periodicAllocation) {
           std::chrono::steady_clock::time_point nextMemberControlSnapshotRetry;
           while (true) {
-            const bool signaled = trigger->signal.try_acquire_for(std::chrono::milliseconds(250));
+            (void)trigger->signal.try_acquire_for(std::chrono::milliseconds(250));
             if (st.stop_requested()) {
               break;
             }
-            checkMemberAvailabilityTimeouts(groupName);
             const bool retryScheduled = nextMemberControlSnapshotRetry.time_since_epoch().count() != 0;
-            if (retryScheduled && std::chrono::steady_clock::now() < nextMemberControlSnapshotRetry) continue;
-            if (!retryScheduled && !signaled && !trigger->pending.load()) continue;
-            if (!trigger->pending.exchange(false) && !retryScheduled) {
-              continue;
+            const bool ready = !retryScheduled || std::chrono::steady_clock::now() >= nextMemberControlSnapshotRetry;
+            if (ready && (trigger->pending.exchange(false) || retryScheduled)) {
+              bool retryMemberControlSnapshot = false;
+              controlTick(groupName, &retryMemberControlSnapshot);
+              nextMemberControlSnapshotRetry = retryMemberControlSnapshot
+                                                   ? std::chrono::steady_clock::now() + std::chrono::seconds(1)
+                                                   : std::chrono::steady_clock::time_point{};
             }
-            bool retryMemberControlSnapshot = false;
-            controlTick(groupName, &retryMemberControlSnapshot);
-            nextMemberControlSnapshotRetry = retryMemberControlSnapshot
-                                                 ? std::chrono::steady_clock::now() + std::chrono::seconds(1)
-                                                 : std::chrono::steady_clock::time_point{};
+            // 正常计算已经发布限值。反馈跟踪、等待输入快照等路径提前返回时，在此补发。
+            checkMemberAvailabilityTimeouts(groupName);
           }
           return;
         }
 
-        // 首个有效输入到达后立即执行第一轮，之后输入仅覆盖缓存，计算保持固定周期。
-        trigger->signal.acquire();
+        // 等待本轮首条命令时仍须更新动态限值，控制组功能重新启动后可能保留上次接受的目标。
+        while (!trigger->signal.try_acquire_for(std::chrono::milliseconds(250))) {
+          if (st.stop_requested()) return;
+          checkMemberAvailabilityTimeouts(groupName);
+        }
         if (st.stop_requested()) {
           return;
         }
@@ -742,14 +744,14 @@ void GroupManager::startThreadsLocked(const std::string &groupName, GroupRuntime
             const auto measurement = it->second.memberIndexesByMeasTag.find(update.dst_tag());
             const auto &feedback = it->second.powerFeedback;
             // 关联回读必须等标识登记。首轮批量发布期间普通实测仍可更新缓存，
-            // 只有可能改变保护条件或正在按整组样本校正时才同输出串行。
+            // 影响限值、保护条件或整组校正的量测需要同输出串行。
             const bool affectsMemberControl = measurement != it->second.memberIndexesByMeasTag.end() &&
                 (update.has_agc_feedback() ||
                  (feedback.Tracking(it->second.controlRevision) && feedback.CanAdjust()) ||
                  std::ranges::any_of(measurement->second, [&](size_t index) {
                    const auto &member = it->second.config.members(static_cast<int>(index));
-                   return member.measurement_validity_ms() != 0 || member.has_increase_block_input() ||
-                          member.has_decrease_block_input() || member.has_maintenance_status();
+                   return !member.controllable() || member.measurement_validity_ms() != 0 ||
+                          member.has_increase_block_input() || member.has_decrease_block_input() || member.has_maintenance_status();
                  }));
             const bool affectsControlTarget =
                 (!it->second.cmdTag.empty() && update.dst_tag() == it->second.cmdTag) ||
@@ -854,12 +856,12 @@ grpc::Status GroupManager::StartGroup(const std::string &groupName) {
   }
   if (alreadyRunning) {
     publishControlStatePoints(groupName, "控制组启动幂等请求");
-    publishDirectionBlockPoints(groupName, "控制组启动幂等请求");
+    publishDefaultLimitPoints(groupName, "控制组启动幂等请求", LimitPointScope::Dynamic);
     LOG_INFO("AGC 启动控制组请求幂等成功: group_name={}, 原因=控制组已在运行", groupName);
     return grpc::Status::OK;
   }
   publishControlStatePoints(groupName, "控制组启动");
-  publishDirectionBlockPoints(groupName, "控制组启动");
+  publishDefaultLimitPoints(groupName, "控制组启动", LimitPointScope::Dynamic);
   LOG_INFO("AGC 控制组已启动控制功能: group_name={}, 控制方式={}",
            groupName,
            controlMode == AGVC::kPeriodicAllocation<AGCProto::ControlMode> ? "周期分配" : "事件触发");
@@ -1313,10 +1315,21 @@ grpc::Status GroupManager::ExecuteCommand(
   commandUpdate.set_ts_ms(request.ts_ms());
   commandUpdate.set_quality(request.quality());
 
+  // 仅在命令通过校验后记录本次绝对总目标。订阅回放、周期重算、调试和反馈修正均不改写它。
+  const auto publishAcceptedCommand = [&](std::string_view trigger) {
+    {
+      std::lock_guard lock(mu_);
+      const auto it = groupsByName_.find(groupName);
+      if (it == groupsByName_.end() || it->second.outputMutex != outputMutex) return;
+      it->second.acceptedTotalKw = output.desiredTotalKw;
+    }
+    publishCommandEchoPoint(connId, config.p_cmd(), commandUpdate);
+    publishDefaultLimitPoints(groupName, trigger);
+  };
+
   if (repeatedTarget) {
     // 权限、闭锁、缺测和范围仍按当前状态校验。回显本次输入，保留本轮实际设定和。
-    publishCommandEchoPoint(connId, config.p_cmd(), commandUpdate);
-    publishDefaultLimitPoints(groupName, "相同总有功目标");
+    publishAcceptedCommand("相同总有功目标");
     response->set_accepted_value_decimal(repeatedTarget->ToFixedString());
     response->set_accepted_value(numeric::ToLegacyDouble(*repeatedTarget));
     response->set_status(DataCenterProto::COMMAND_ACCEPTED);
@@ -1348,8 +1361,7 @@ grpc::Status GroupManager::ExecuteCommand(
       ++it->second.controlRevision;
       requestControlLocked(groupName, &it->second, "周期分配同步命令", request.dst().tag());
     }
-    publishCommandEchoPoint(connId, config.p_cmd(), commandUpdate);
-    publishDefaultLimitPoints(groupName, "周期分配同步命令");
+    publishAcceptedCommand("周期分配同步命令");
     response->set_status(DataCenterProto::COMMAND_ACCEPTED);
     response->set_reject_code(DataCenterProto::COMMAND_REJECT_UNSPECIFIED);
     response->set_reason(clampedAtUpperLimit ? "AGC 总有功命令已接受，将按计算与命令周期限幅下发"
@@ -1392,8 +1404,7 @@ grpc::Status GroupManager::ExecuteCommand(
     it->second.lastUnallocatedKw = Decimal{};
   }
 
-  publishCommandEchoPoint(connId, config.p_cmd(), commandUpdate);
-  publishDefaultLimitPoints(groupName, "同步命令执行");
+  publishAcceptedCommand("同步命令执行");
 
   const auto quality = DataCenterProto::QUALITY_GOOD;
   if (config.has_outputs()) {
@@ -1527,6 +1538,7 @@ void GroupManager::rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets) 
   g->directionInputByTag.clear();
   g->memberControlInputsPrimed = false;
   g->powerFeedback = {};
+  g->limitsDirty = false;
   g->memberAvailable.clear();
   g->baseTags.clear();
   g->subscribeTags.clear();
@@ -1553,6 +1565,7 @@ void GroupManager::rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets) 
   g->hasLastPublishedMemberSetpoint.assign(memberCount, false);
   g->lastPublishedMemberSetpointKw.assign(memberCount, Decimal{});
   if (resetPublishedTargets) {
+    g->acceptedTotalKw.reset();
     g->hasPublishedMemberTargetKw.assign(memberCount, false);
     g->publishedMemberTargetKw.assign(memberCount, Decimal{});
   }
@@ -1759,6 +1772,7 @@ bool GroupManager::refreshMemberAvailabilityLocked(GroupRuntime *g) {
 }
 
 void GroupManager::invalidateMemberParticipationLocked(GroupRuntime *g, const char *tuningError) {
+  g->limitsDirty = true;
   ++g->controlRevision;
   g->powerFeedback = {};
   g->periodicReductionBaselineKw.reset();
@@ -1814,17 +1828,23 @@ void GroupManager::checkMemberAvailabilityTimeouts(const std::string &groupName)
     const auto it = groupsByName_.find(groupName);
     if (it == groupsByName_.end()) return;
     const auto &feedback = it->second.powerFeedback;
-    if (it->second.memberAvailable.empty() &&
+    if (!it->second.limitsDirty && it->second.memberAvailable.empty() &&
         (feedback.published == 0 || feedback.closed || !feedback.Expired())) return;
     outputMutex = it->second.outputMutex;
   }
   std::lock_guard outputLock(*outputMutex);
-  std::lock_guard lock(mu_);
-  const auto it = groupsByName_.find(groupName);
-  if (it != groupsByName_.end()) {
+  {
+    std::lock_guard lock(mu_);
+    const auto it = groupsByName_.find(groupName);
+    if (it == groupsByName_.end() || it->second.outputMutex != outputMutex ||
+        it->second.state != AGCProto::GROUP_STATE_RUNNING) return;
     expirePowerFeedbackLocked(&it->second);
-    refreshMemberAvailabilityLocked(&it->second);
+    const bool changed = refreshMemberAvailabilityLocked(&it->second);
+    // 事件模式中新发现的超时已唤醒下一轮计算，交给该轮发布，避免同一变化连续发布两遍。
+    if (!it->second.limitsDirty || (changed && !isPeriodicAllocationMode(it->second.config))) return;
   }
+  // 资格变化也可能在命令校验或下发前被发现，不能仅依赖本次超时检查的返回值。
+  publishDefaultLimitPoints(groupName, "成员参与资格或固定出力变化", LimitPointScope::Dynamic);
 }
 
 bool GroupManager::primeMemberControlInputs(const std::string &groupName) {
@@ -2147,7 +2167,10 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
     } else {
       if (member.has_maintenance_status()) {
         if (sourceTs < validity.sourceTsMs) continue;
-        if (isMemberMaintenanceBlocked(*g, idx) && validity.good != good) changed = true;
+        if (isMemberMaintenanceBlocked(*g, idx) && validity.good != good) {
+          g->limitsDirty = true;
+          changed = true;
+        }
       }
       validity.sourceTsMs = sourceTs;
       validity.good = good;
@@ -2158,6 +2181,10 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
     if ((tracking || marked) && !good) continue;
     if (hasRaw) {
       const bool valueChanged = !g->hasMemberMeasRaw[idx] || !sameValue(g->memberMeasRaw[idx], raw);
+      if (valueChanged && ((!member.controllable() && g->memberIndexesByCommunicationTag.empty()) ||
+                           isMemberMaintenanceBlocked(*g, idx))) {
+        g->limitsDirty = true;
+      }
       if (tracking && valueChanged && (!member.controllable() || isMemberMaintenanceBlocked(*g, idx))) {
         // 被动出力发生改变，沿用原目标重新计算可控份额。
         ++g->controlRevision;
@@ -2171,14 +2198,23 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
   return changed;
 }
 
-void GroupManager::publishDefaultLimitPoints(const std::string &groupName, std::string_view trigger) {
+void GroupManager::publishDefaultLimitPoints(const std::string &groupName, std::string_view trigger, LimitPointScope scope) {
+  std::shared_ptr<std::mutex> publishMutex;
+  {
+    std::lock_guard lock(mu_);
+    const auto it = groupsByName_.find(groupName);
+    if (it == groupsByName_.end()) return;
+    publishMutex = it->second.limitPublishMutex;
+  }
+  std::lock_guard publishLock(*publishMutex);
   AGCProto::GroupConfig config;
   uint32_t connId = 0;
   ControlInput input;
+  std::optional<Decimal> acceptedTotalKw;
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end()) {
+    if (it == groupsByName_.end() || it->second.limitPublishMutex != publishMutex) {
       return;
     }
     config = it->second.config;
@@ -2188,52 +2224,32 @@ void GroupManager::publishDefaultLimitPoints(const std::string &groupName, std::
     input.includePassiveMembersWithAvailability = it->second.memberIndexesByCommunicationTag.empty();
     copyMemberMeasurementsLocked(it->second, &input);
     copyMemberMaintenanceInputsLocked(it->second, &input);
+    acceptedTotalKw = it->second.acceptedTotalKw;
+    it->second.limitsDirty = false;
   }
   if (connId == 0) {
     return;
   }
 
   const auto defaultOutput = ComputeDefaultPointOutput(config, input);
-  const auto theoreticalLowerTag = defaultPointTag(AGCProto::DEFAULT_POINT_KIND_THEORETICAL_LOWER);
-  const auto theoreticalUpperTag = defaultPointTag(AGCProto::DEFAULT_POINT_KIND_THEORETICAL_UPPER);
-  const auto dynamicLowerTag = defaultPointTag(AGCProto::DEFAULT_POINT_KIND_DYNAMIC_LOWER);
-  const auto dynamicUpperTag = defaultPointTag(AGCProto::DEFAULT_POINT_KIND_DYNAMIC_UPPER);
-  const auto installedCapacityTag = defaultPointTag(AGCProto::DEFAULT_POINT_KIND_INSTALLED_CAPACITY);
-  const auto theoreticalQuality = DataCenterProto::QUALITY_GOOD;
-
-  const auto installedCapacityKw = ComputeInstalledCapacityKw(config);
-  auto status = dataCenter_.PublishDecimal(connId, std::string(installedCapacityTag), installedCapacityKw.ToFixedString(), theoreticalQuality, 0);
-  if (!status.ok()) {
-    LOG_ERROR("AGC 发布装机容量失败: group_name={}, tag={}, 触发来源={}, capacity_kw={}, 原因={}",
-              groupName,
-              installedCapacityTag,
-              trigger,
-              installedCapacityKw.ToFixedString(),
-              status.error_message());
-  } else {
-    LOG_DEBUG("AGC 已发布装机容量: group_name={}, tag={}, 触发来源={}, capacity_kw={}",
-              groupName,
-              installedCapacityTag,
-              trigger,
-              installedCapacityKw.ToFixedString());
+  const auto blocks = ComputeDirectionBlockOutput(acceptedTotalKw, defaultOutput);
+  const auto publishLimit = [&](AGCProto::DefaultPointKind kind, const Decimal &value, DataCenterProto::Quality quality) {
+    const auto tag = defaultPointTag(kind);
+    const auto status = dataCenter_.PublishDecimal(connId, std::string(tag), value.ToFixedString(), quality, 0);
+    if (!status.ok()) {
+      LOG_ERROR("AGC 发布默认点失败: group_name={}, tag={}, 触发来源={}, 原因={}", groupName, tag, trigger, status.error_message());
+    }
+  };
+  // 成员变化只刷新动态上下限和闭锁，装机容量与理论限值继续沿用原有发布时机。
+  if (scope == LimitPointScope::All) {
+    const auto installedCapacityKw = ComputeInstalledCapacityKw(config);
+    publishLimit(AGCProto::DEFAULT_POINT_KIND_INSTALLED_CAPACITY, installedCapacityKw, DataCenterProto::QUALITY_GOOD);
+    publishLimit(AGCProto::DEFAULT_POINT_KIND_THEORETICAL_LOWER, defaultOutput.theoreticalLowerKw, DataCenterProto::QUALITY_GOOD);
+    publishLimit(AGCProto::DEFAULT_POINT_KIND_THEORETICAL_UPPER, defaultOutput.theoreticalUpperKw, DataCenterProto::QUALITY_GOOD);
+    LOG_DEBUG("AGC 控制组装机容量: group_name={}, 触发来源={}, capacity_kw={}", groupName, trigger, installedCapacityKw.ToFixedString());
   }
-
-  status = dataCenter_.PublishDecimal(connId, std::string(theoreticalLowerTag), defaultOutput.theoreticalLowerKw.ToFixedString(), theoreticalQuality, 0);
-  if (!status.ok()) {
-    LOG_ERROR("AGC 发布默认点失败: group_name={}, tag={}, 触发来源={}, 原因={}", groupName, theoreticalLowerTag, trigger, status.error_message());
-  }
-  status = dataCenter_.PublishDecimal(connId, std::string(theoreticalUpperTag), defaultOutput.theoreticalUpperKw.ToFixedString(), theoreticalQuality, 0);
-  if (!status.ok()) {
-    LOG_ERROR("AGC 发布默认点失败: group_name={}, tag={}, 触发来源={}, 原因={}", groupName, theoreticalUpperTag, trigger, status.error_message());
-  }
-  status = dataCenter_.PublishDecimal(connId, std::string(dynamicLowerTag), defaultOutput.dynamicLowerKw.ToFixedString(), defaultOutput.dynamicQuality, 0);
-  if (!status.ok()) {
-    LOG_ERROR("AGC 发布默认点失败: group_name={}, tag={}, 触发来源={}, 原因={}", groupName, dynamicLowerTag, trigger, status.error_message());
-  }
-  status = dataCenter_.PublishDecimal(connId, std::string(dynamicUpperTag), defaultOutput.dynamicUpperKw.ToFixedString(), defaultOutput.dynamicQuality, 0);
-  if (!status.ok()) {
-    LOG_ERROR("AGC 发布默认点失败: group_name={}, tag={}, 触发来源={}, 原因={}", groupName, dynamicUpperTag, trigger, status.error_message());
-  }
+  publishLimit(AGCProto::DEFAULT_POINT_KIND_DYNAMIC_LOWER, defaultOutput.dynamicLowerKw, defaultOutput.dynamicQuality);
+  publishLimit(AGCProto::DEFAULT_POINT_KIND_DYNAMIC_UPPER, defaultOutput.dynamicUpperKw, defaultOutput.dynamicQuality);
   LOG_DEBUG(
       "AGC 已发布默认限值点: group_name={}, 触发来源={}, 理论下限={}, 理论上限={}, 当前下限={}, 当前上限={}, 当前质量={}, 不可控成员数={}, 缺测不可控成员数={}",
       groupName,
@@ -2245,44 +2261,15 @@ void GroupManager::publishDefaultLimitPoints(const std::string &groupName, std::
       static_cast<int>(defaultOutput.dynamicQuality),
       defaultOutput.uncontrollableMemberCount,
       defaultOutput.missingUncontrollableMemberCount);
-  publishDirectionBlockPoints(groupName, trigger);
+  LOG_DEBUG("AGC 重判增减闭锁: group_name={}, 触发来源={}, 已接受总目标_kw={}, 当前下限_kw={}, 当前上限_kw={}, 增闭锁={}, 减闭锁={}, 质量={}",
+            groupName, trigger, acceptedTotalKw ? acceptedTotalKw->ToFixedString() : "未知",
+            defaultOutput.dynamicLowerKw.ToFixedString(), defaultOutput.dynamicUpperKw.ToFixedString(),
+            blocks.increaseBlocked, blocks.decreaseBlocked, static_cast<int>(blocks.quality));
+  publishDirectionBlockPoints(groupName, connId, trigger, blocks);
 }
 
-void GroupManager::publishDirectionBlockPoints(const std::string &groupName, std::string_view trigger) {
-  std::shared_ptr<std::mutex> publishMutex;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end()) {
-      return;
-    }
-    publishMutex = it->second.directionBlockPublishMutex;
-  }
-  std::lock_guard<std::mutex> publishLock(*publishMutex);
-  uint32_t connId = 0;
-  DirectionBlockOutput output;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end() || it->second.directionBlockPublishMutex != publishMutex) {
-      return;
-    }
-    connId = it->second.connId;
-    auto effectiveConfig = it->second.config;
-    for (int i = 0; i < effectiveConfig.members_size(); ++i) {
-      const auto index = static_cast<size_t>(i);
-      if ((!it->second.memberAvailable.empty() && !it->second.memberAvailable[index]) ||
-          isMemberMaintenanceBlocked(it->second, index)) {
-        effectiveConfig.mutable_members(i)->set_controllable(false);
-      }
-    }
-    output = ComputeDirectionBlockOutput(effectiveConfig,
-                                        it->second.hasPublishedMemberTargetKw,
-                                        it->second.publishedMemberTargetKw);
-  }
-  if (connId == 0) {
-    return;
-  }
+void GroupManager::publishDirectionBlockPoints(const std::string &groupName, uint32_t connId, std::string_view trigger,
+                                               const DirectionBlockOutput &output) {
   for (const auto kind : {AGCProto::DEFAULT_POINT_KIND_INCREASE_BLOCK,
                          AGCProto::DEFAULT_POINT_KIND_DECREASE_BLOCK}) {
     const auto tag = defaultPointTag(kind);
@@ -2590,7 +2577,6 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
               publishedCount,
               trigger);
   }
-  publishDirectionBlockPoints(groupName, trigger);
   return allSucceeded;
 }
 

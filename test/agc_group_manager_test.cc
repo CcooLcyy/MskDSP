@@ -326,6 +326,23 @@ bool WaitForLatestBoolWithQuality(const FakeDataCenterState &state, uint32_t con
   return false;
 }
 
+// 同步命令应答时两点必须已生效，一次读取快照，不轮询等待下一次调节。
+void ExpectDirectionBlocksNow(const FakeDataCenterState &state, uint32_t connId, bool increase, bool decrease) {
+  DataCenterProto::GetLatestRequest request;
+  request.set_conn_id(connId);
+  request.add_tags("AGC增闭锁");
+  request.add_tags("AGC减闭锁");
+  DataCenterProto::GetLatestResponse response;
+  ASSERT_TRUE(state.GetLatest(request, &response).ok());
+  ASSERT_EQ(response.updates_size(), 2);
+  for (const auto &point : response.updates()) {
+    SCOPED_TRACE(point.dst_tag());
+    EXPECT_EQ(point.quality(), DataCenterProto::QUALITY_GOOD);
+    ASSERT_TRUE(point.value().has_bool_value());
+    EXPECT_EQ(point.value().bool_value(), point.dst_tag() == "AGC增闭锁" ? increase : decrease);
+  }
+}
+
 DataCenterProto::ExecuteCommandResponse ExecuteBoolCommand(
     GroupManager *manager, const std::string &groupName, uint32_t connId, const char *tag, bool value) {
   DataCenterProto::ExecuteCommandRequest request;
@@ -559,20 +576,21 @@ TEST(AgcGroupManagerTest, UpperSetpointChecksBindingAndSharesRemoteDirectionBloc
 
   ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
   ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED) << response.reason();
+  ExpectDirectionBlocksNow(state, id, true, false);
   EXPECT_TRUE(WaitForLatestDouble(state, id, "调节返回值", 150));
   EXPECT_TRUE(WaitForLatestDouble(state, id, "INV1_P_SET", 50));
   EXPECT_TRUE(WaitForLatestDouble(state, id, "INV2_P_SET", 100));
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, id, "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
   ASSERT_EQ(ExecuteDecimalCommand(&manager, kGroup, id, "P_CMD", "110").status(), DataCenterProto::COMMAND_ACCEPTED);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, id, "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
+  ExpectDirectionBlocksNow(state, id, false, false);
   request.mutable_value()->set_decimal_value("-10");
   ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
   ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, id, "AGC减闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ExpectDirectionBlocksNow(state, id, false, true);
   ASSERT_EQ(ExecuteBoolCommand(&manager, kGroup, id, "AGC远方操作", false).status(), DataCenterProto::COMMAND_ACCEPTED);
   request.mutable_value()->set_decimal_value("110");
   ASSERT_TRUE(manager.ExecuteCommand(request, &response).ok());
   EXPECT_EQ(response.status(), DataCenterProto::COMMAND_REJECTED);
+  ExpectDirectionBlocksNow(state, id, false, true);
   EXPECT_TRUE(WaitForLatestDouble(state, id, "调节返回值", 0));
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
 }
@@ -649,8 +667,8 @@ TEST(AgcGroupManagerTest, DirectionBlocksStartUnknownAndRejectCommandsAndTagReus
   ASSERT_TRUE(manager.StopGroup("g-block-readonly").ok());
 }
 
-// 验证：当前已下发设定到限即置闭锁，不等实测；反向下发解除，停止保留，配置替换清为未知。
-TEST(AgcGroupManagerTest, DirectionBlocksTrackPublishedTargetsAndLifecycle) {
+// 验证：接受总目标后立即更新闭锁，拒绝指令与控制组功能启停保留目标，配置替换清为未知。
+TEST(AgcGroupManagerTest, DirectionBlocksTrackAcceptedTargetsAndLifecycle) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
   GroupManager manager("AGC");
@@ -665,18 +683,23 @@ TEST(AgcGroupManagerTest, DirectionBlocksTrackPublishedTargetsAndLifecycle) {
   // 不发布任何实测值，验证闭锁不依赖实际出力达到边界。
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-current", info.conn_id(), "P_CMD", 100).status(),
             DataCenterProto::COMMAND_ACCEPTED);
+  ExpectDirectionBlocksNow(state, info.conn_id(), true, false);
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV1_P_SET", 100));
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC减闭锁", false, DataCenterProto::QUALITY_GOOD));
-  const auto rejected = ExecuteDoubleCommand(&manager, "g-block-current", info.conn_id(), "P_CMD", 101);
+  const auto rejected = ExecuteDoubleCommand(&manager, "g-block-current", info.conn_id(), "P_CMD", 9);
   EXPECT_EQ(rejected.status(), DataCenterProto::COMMAND_REJECTED);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  EXPECT_EQ(rejected.reject_code(), DataCenterProto::COMMAND_REJECT_BELOW_LOWER_LIMIT);
+  ExpectDirectionBlocksNow(state, info.conn_id(), true, false);
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-current", info.conn_id(), "P_CMD", 50).status(),
             DataCenterProto::COMMAND_ACCEPTED);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, false);
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-current", info.conn_id(), "P_CMD", 10).status(),
             DataCenterProto::COMMAND_ACCEPTED);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC减闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, true);
+  for (const bool enabled : {false, true}) {
+    ASSERT_EQ(ExecuteBoolCommand(&manager, "g-block-current", info.conn_id(), "AGC功能投入", enabled).status(),
+              DataCenterProto::COMMAND_ACCEPTED);
+    ExpectDirectionBlocksNow(state, info.conn_id(), false, true);
+  }
   ASSERT_TRUE(manager.StopGroup("g-block-current").ok());
   EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC减闭锁", true, DataCenterProto::QUALITY_GOOD));
   ASSERT_TRUE(manager.StartGroup("g-block-current").ok());
@@ -692,47 +715,42 @@ TEST(AgcGroupManagerTest, DirectionBlocksTrackPublishedTargetsAndLifecycle) {
   ASSERT_TRUE(manager.StopGroup("g-block-current").ok());
 }
 
-// 验证：部分成员设点发布失败时，闭锁保留失败成员的上次成功值，后续成功发布才到限。
-TEST(AgcGroupManagerTest, DirectionBlocksRetainLastSuccessfulTargetOnPartialPublishFailure) {
+// 验证：部分成员保留上次成功设点时，增闭锁仍跟随刚接受的总目标，同值重试后保持。
+TEST(AgcGroupManagerTest, DirectionBlocksFollowAcceptedTargetOnPartialPublishFailure) {
   FakeDataCenterState state;
-  auto stub = MakeStub(&state);
-  std::atomic<bool> failSecond{false};
-  ON_CALL(*stub, Publish(_, _, _)).WillByDefault(Invoke(
-      [&state, &failSecond](grpc::ClientContext *, const DataCenterProto::PublishRequest &request,
-                            DataCenterProto::Empty *) {
-        if (request.tag() == "INV2_P_SET" && failSecond.load()) {
-          return grpc::Status(grpc::StatusCode::UNAVAILABLE, "测试模拟成员设点发布失败");
-        }
-        return state.Publish(request);
-      }));
   GroupManager manager("AGC");
-  manager.setDataCenterStub(stub);
+  manager.setDataCenterStub(MakeStub(&state));
   AGCProto::GroupInfo info;
   ASSERT_TRUE(manager.UpsertGroup(MakeGroupReq("g-block-partial"), &info).ok());
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-partial", info.conn_id(), "P_CMD", 75).status(),
             DataCenterProto::COMMAND_ACCEPTED);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
-  failSecond.store(true);
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, false);
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 50));
+  state.FailPublishForTag("INV2_P_SET");
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-partial", info.conn_id(), "P_CMD", 150).status(),
             DataCenterProto::COMMAND_ACCEPTED);
+  ExpectDirectionBlocksNow(state, info.conn_id(), true, false);
+  EXPECT_EQ(state.GetFailedPublishCount(info.conn_id(), "INV2_P_SET"), 1u);
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV1_P_SET", 50));
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 50));
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
-  failSecond.store(false);
+  state.AllowPublishForTag("INV2_P_SET");
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-partial", info.conn_id(), "P_CMD", 150).status(),
             DataCenterProto::COMMAND_ACCEPTED);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 100));
+  ExpectDirectionBlocksNow(state, info.conn_id(), true, false);
   ASSERT_TRUE(manager.StopGroup("g-block-partial").ok());
 }
 
-// 验证：首次设点发布失败的成员保持未知，不能用已计算但未下发的上限目标生成 GOOD 闭锁。
-TEST(AgcGroupManagerTest, DirectionBlocksRemainUnknownWhenFirstPublishFails) {
+// 验证：首次成员设点发布失败不影响总目标到上限的闭锁值和质量。
+TEST(AgcGroupManagerTest, DirectionBlocksStayValidWhenFirstMemberPublishFails) {
   FakeDataCenterState state;
+  state.FailPublishForTag("INV2_P_SET");
   auto stub = MakeStub(&state);
   ON_CALL(*stub, Publish(_, _, _)).WillByDefault(Invoke(
       [&state](grpc::ClientContext *, const DataCenterProto::PublishRequest &request, DataCenterProto::Empty *) {
-        if (request.tag() == "INV2_P_SET") {
-          return grpc::Status(grpc::StatusCode::UNAVAILABLE, "测试模拟首次成员设点发布失败");
+        // 第一台成员开始下发时，闭锁已能从 DataCenter 读到。
+        if (request.tag() == "INV1_P_SET") {
+          ExpectDirectionBlocksNow(state, request.conn_id(), true, false);
         }
         return state.Publish(request);
       }));
@@ -742,15 +760,15 @@ TEST(AgcGroupManagerTest, DirectionBlocksRemainUnknownWhenFirstPublishFails) {
   ASSERT_TRUE(manager.UpsertGroup(MakeGroupReq("g-block-unknown"), &info).ok());
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-unknown", info.conn_id(), "P_CMD", 150).status(),
             DataCenterProto::COMMAND_ACCEPTED);
+  ExpectDirectionBlocksNow(state, info.conn_id(), true, false);
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV1_P_SET", 50));
+  EXPECT_EQ(state.GetFailedPublishCount(info.conn_id(), "INV2_P_SET"), 1u);
   EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV2_P_SET"), 0u);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", false, DataCenterProto::QUALITY_BAD));
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC减闭锁", false, DataCenterProto::QUALITY_BAD));
   ASSERT_TRUE(manager.StopGroup("g-block-unknown").ok());
 }
 
-// 验证：周期模式新目标虽已缓存并计算，命令限频期间的闭锁仍依据上次实际下发值。
-TEST(AgcGroupManagerTest, DirectionBlocksIgnoreComputedTargetsUntilCommandPeriodAllowsPublish) {
+// 验证：周期限频期间主站与上位机的指令均立即更新闭锁，成员设点仍按原周期下发。
+TEST(AgcGroupManagerTest, DirectionBlocksUpdateImmediatelyDuringCommandPeriod) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
   GroupManager manager("AGC");
@@ -765,30 +783,34 @@ TEST(AgcGroupManagerTest, DirectionBlocksIgnoreComputedTargetsUntilCommandPeriod
   ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-period", info.conn_id(), "P_CMD", 150).status(),
             DataCenterProto::COMMAND_ACCEPTED);
-  ASSERT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ExpectDirectionBlocksNow(state, info.conn_id(), true, false);
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV1_P_SET", 50));
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 100));
   const auto memberOneCount = state.GetPublishCount(info.conn_id(), "INV1_P_SET");
   const auto memberTwoCount = state.GetPublishCount(info.conn_id(), "INV2_P_SET");
   ASSERT_EQ(ExecuteDoubleCommand(&manager, "g-block-period", info.conn_id(), "P_CMD", 75).status(),
             DataCenterProto::COMMAND_ACCEPTED);
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, false);
   ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TARGET", 75));
   EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV1_P_SET"), memberOneCount);
   EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV2_P_SET"), memberTwoCount);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, false);
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV1_P_SET", 50));
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 100));
 
-  // 同一限频窗口内由上位机更新目标，回显可改变，成员尚未下发时不能提前解除增闭锁。
+  // 同一限频窗口内明确接受零目标，成员尚未下发时就应减闭锁。
   auto upper = MakeUpperSetpoint(DataCenterProto::AgvcSetpointSpec::ACTIVE_POWER,
-                                "g-block-period", info.conn_id(), "P_CMD", "kW", "60");
+                                "g-block-period", info.conn_id(), "P_CMD", "kW", "0");
   upper.mutable_agvc_setpoint_spec()->set_control_mode(info.config().control_mode());
   DataCenterProto::ExecuteCommandResponse response;
   ASSERT_TRUE(manager.ExecuteCommand(upper, &response).ok());
   ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED) << response.reason();
-  EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "调节返回值", 60));
-  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TARGET", 60));
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, true);
+  EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "调节返回值", 0));
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TARGET", 0));
   EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV1_P_SET"), memberOneCount);
   EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV2_P_SET"), memberTwoCount);
-  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, true);
   ASSERT_TRUE(manager.StopGroup("g-block-period").ok());
 }
 
@@ -1250,7 +1272,7 @@ TEST(AgcGroupManagerTest, DirectionBlockPublishFailureRetriesWithoutChangingSetp
   ASSERT_TRUE(manager.StopGroup("g-block-retry").ok());
 }
 
-// 验证：新进程恢复持久化配置时不把上次遥信或输入目标当成已发布成员设定，初始质量为 BAD。
+// 验证：新进程恢复持久化配置时不把旧遥信或输入快照当成已接受的总目标，初始质量为 BAD。
 TEST(AgcGroupManagerTest, DirectionBlocksResetToUnknownOnPersistenceRestore) {
   ScopedTempDir dir;
   FakeDataCenterState state;
@@ -1268,12 +1290,15 @@ TEST(AgcGroupManagerTest, DirectionBlocksResetToUnknownOnPersistenceRestore) {
     ASSERT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
     ASSERT_TRUE(writer.StopGroup("g-block-restore").ok());
   }
+  // 让恢复后的订阅确实收到旧命令快照，并以不同的成员设点确认快照已处理。
+  PublishDoublePoint(&state, connId, "P_CMD", 75);
   GroupManager reader("AGC", configDbPath);
   reader.setDataCenterStub(stub);
   ASSERT_TRUE(reader.LoadPersistedConfig().ok());
   AGCProto::GroupInfo info;
   ASSERT_TRUE(reader.GetGroup("g-block-restore", &info).ok());
   EXPECT_EQ(info.default_points_size(), 10);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 50));
   EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", false, DataCenterProto::QUALITY_BAD));
   EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC减闭锁", false, DataCenterProto::QUALITY_BAD));
   ASSERT_TRUE(reader.StopGroup("g-block-restore").ok());
@@ -1659,7 +1684,7 @@ TEST(AgcGroupManagerTest, StartupSnapshotCannotOverwriteNewerSubscriptionMeasure
   ASSERT_TRUE(mgr.StopGroup("g-snapshot-overwrite").ok());
 }
 
-// 验证：默认限值点会注册到 DataCenter 标签注册表并在不可控缺测时先发布 BAD 质量，量测到来后转为 GOOD。
+// 验证：默认限值点注册后，固定出力缺测使限值与闭锁质量均为 BAD，恢复后用已接受目标重判。
 TEST(AgcGroupManagerTest, UpsertGroupRegistersAndPublishesDefaultLimitPoints) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
@@ -1683,12 +1708,20 @@ TEST(AgcGroupManagerTest, UpsertGroupRegistersAndPublishesDefaultLimitPoints) {
       state, info.conn_id(), "当前可调有功下限", 10.0, DataCenterProto::QUALITY_BAD));
   EXPECT_TRUE(WaitForLatestDoubleWithQuality(
       state, info.conn_id(), "当前可调有功上限", 80.0, DataCenterProto::QUALITY_BAD));
+  ASSERT_EQ(ExecuteDoubleCommand(&mgr, "g-default-limit", info.conn_id(), "P_CMD", 30).status(),
+            DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 30));
+  for (const auto *tag : {"AGC增闭锁", "AGC减闭锁"}) {
+    EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), tag, false, DataCenterProto::QUALITY_BAD));
+  }
 
   PublishDoublePoint(&state, info.conn_id(), "INV1_P_MEAS", 20.0);
   EXPECT_TRUE(WaitForLatestDoubleWithQuality(
       state, info.conn_id(), "当前可调有功下限", 30.0, DataCenterProto::QUALITY_GOOD));
   EXPECT_TRUE(WaitForLatestDoubleWithQuality(
       state, info.conn_id(), "当前可调有功上限", 100.0, DataCenterProto::QUALITY_GOOD));
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC减闭锁", true, DataCenterProto::QUALITY_GOOD));
 
   ASSERT_TRUE(mgr.StopGroup("g-default-limit").ok());
 }
@@ -1831,7 +1864,7 @@ TEST(AgcGroupManagerTest, 调节返回值等于接受控制值并保留质量时
   ASSERT_TRUE(mgr.StopGroup("g-accepted-command-echo").ok());
 }
 
-// 验证：两种模式都按策略处理总有功上越限，并在通信恢复后沿用最后一次接受的原请求。
+// 验证：两种模式下限幅接受即增闭锁，拒绝不覆盖已接受目标，通信恢复后自动解除并重分配。
 TEST(AgcGroupManagerTest, SynchronousAbsoluteUpperLimitPolicyPreservesAcceptedRequestInBothModes) {
   for (const auto mode : {AGVC::kEventTriggered<AGCProto::ControlMode>, AGVC::kPeriodicAllocation<AGCProto::ControlMode>}) {
     SCOPED_TRACE(mode);
@@ -1865,12 +1898,14 @@ TEST(AgcGroupManagerTest, SynchronousAbsoluteUpperLimitPolicyPreservesAcceptedRe
 
       ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 30).status(),
                 DataCenterProto::COMMAND_ACCEPTED);
+      ExpectDirectionBlocksNow(state, connId, false, false);
       ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 30));
       ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TARGET", 30));
       ASSERT_TRUE(WaitForLatestDouble(state, connId, "调节返回值", 30));
 
       const auto firstMemberWrites = state.GetPublishCount(connId, "INV1_P_SET");
       const auto response = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 120);
+      ExpectDirectionBlocksNow(state, connId, clamp, false);
       if (clamp) {
         ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
         EXPECT_DOUBLE_EQ(response.requested_value(), 120);
@@ -1890,8 +1925,11 @@ TEST(AgcGroupManagerTest, SynchronousAbsoluteUpperLimitPolicyPreservesAcceptedRe
       const auto belowLimit = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", -1);
       EXPECT_EQ(belowLimit.status(), DataCenterProto::COMMAND_REJECTED);
       EXPECT_EQ(belowLimit.reject_code(), DataCenterProto::COMMAND_REJECT_BELOW_LOWER_LIMIT);
+      ExpectDirectionBlocksNow(state, connId, clamp, false);
 
       PublishCommunication(&state, connId, "HEALTH2", 1);
+      ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 150));
+      EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
       ASSERT_TRUE(state.WaitForPublishCount(connId, "INV2_P_SET", 1, kPublishTimeout));
       EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", clamp ? 40 : 10));
       EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", clamp ? 80 : 20));
@@ -2473,7 +2511,7 @@ TEST(AgcGroupManagerTest, ConfirmedControlProfilePersistsAcrossManagerRestart) {
   ASSERT_TRUE(reader.StopGroup("g-profile").ok());
 }
 
-// 验证：坏品质不能解除成员增闭锁，闭锁期间接受原能力内目标，解除后沿用该目标重分配。
+// 验证：坏品质不能解除成员增闭锁，组闭锁按接受总目标判断，成员解除后沿用该目标重分配。
 TEST(AgcGroupManagerTest, ExternalIncreaseBlockKeepsLatestAcceptedTotalInBothModes) {
   for (const auto mode : {AGVC::kEventTriggered<AGCProto::ControlMode>, AGVC::kPeriodicAllocation<AGCProto::ControlMode>}) {
     SCOPED_TRACE(mode);
@@ -2523,9 +2561,15 @@ TEST(AgcGroupManagerTest, ExternalIncreaseBlockKeepsLatestAcceptedTotalInBothMod
 
     PublishBoolPoint(&state, connId, "ZZ_BLOCK_UP", false, DataCenterProto::QUALITY_BAD);
     const auto secondMemberWrites = state.GetPublishCount(connId, "INV2_P_SET");
+    // 成员限增使实际分配止于 130 kW，仍按已接受的 200 kW 与全组动态上限判断。
+    const auto atLimit = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 200);
+    ASSERT_EQ(atLimit.status(), DataCenterProto::COMMAND_ACCEPTED);
+    EXPECT_DOUBLE_EQ(atLimit.accepted_value(), 130.0);
+    ExpectDirectionBlocksNow(state, connId, true, false);
     const auto response = ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 150);
     ASSERT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
     EXPECT_DOUBLE_EQ(response.accepted_value(), 130.0);
+    ExpectDirectionBlocksNow(state, connId, false, false);
     ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 210).reject_code(),
               DataCenterProto::COMMAND_REJECT_OVER_UPPER_LIMIT);
     ASSERT_TRUE(state.WaitForPublishCount(connId, "INV2_P_SET", secondMemberWrites + 1, std::chrono::seconds(8)));
@@ -2649,7 +2693,7 @@ TEST(AgcGroupManagerTest, CommunicationChangesRedistributeAndRestoreWithoutNewCo
   ASSERT_TRUE(manager.StopGroup("g-health-redistribute").ok());
 }
 
-// 验证：两种模式都暂停检修成员的设点下发，并在解除后沿用最新总目标重新分配。
+// 验证：两种模式下检修及固定出力变化自动重判增减闭锁，检修成员暂停下发，解除后按最新目标分配。
 TEST(AgcGroupManagerTest, MaintenanceSuspendsWritesAndRestoresLatestTargetInBothModes) {
   for (const auto mode : {AGVC::kEventTriggered<AGCProto::ControlMode>, AGVC::kPeriodicAllocation<AGCProto::ControlMode>}) {
     SCOPED_TRACE(mode);
@@ -2678,17 +2722,22 @@ TEST(AgcGroupManagerTest, MaintenanceSuspendsWritesAndRestoresLatestTargetInBoth
     PublishDoublePoint(&state, connId, "INV1_P_MEAS", 0);
     PublishDoublePoint(&state, connId, "INV2_P_MEAS", 0);
     PublishBoolPoint(&state, connId, kMaintenance, false);
-    PublishDoublePoint(&state, connId, "P_CMD", 80);
     ASSERT_TRUE(manager.StartGroup(kGroup).ok());
     ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1u));
-    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 40));
-    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 40));
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 200));
+    ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 100).status(),
+              DataCenterProto::COMMAND_ACCEPTED);
+    ExpectDirectionBlocksNow(state, connId, false, false);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 50));
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 50));
 
     const auto firstMemberWrites = state.GetPublishCount(connId, "INV1_P_SET");
     auto secondMemberWrites = state.GetPublishCount(connId, "INV2_P_SET");
     PublishBoolPoint(&state, connId, kMaintenance, true);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 100));
+    EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
     ASSERT_TRUE(state.WaitForPublishCount(connId, "INV2_P_SET", secondMemberWrites + 1, kPublishTimeout));
-    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 80));
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 100));
     EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), firstMemberWrites);
 
     for (const double target : {90.0, 60.0}) {
@@ -2696,11 +2745,20 @@ TEST(AgcGroupManagerTest, MaintenanceSuspendsWritesAndRestoresLatestTargetInBoth
       secondMemberWrites = state.GetPublishCount(connId, "INV2_P_SET");
       ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", target).status(),
                 DataCenterProto::COMMAND_ACCEPTED);
+      ExpectDirectionBlocksNow(state, connId, false, false);
       ASSERT_TRUE(state.WaitForPublishCount(connId, "INV2_P_SET", secondMemberWrites + 1, kPublishTimeout));
       ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", target));
       EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), firstMemberWrites);
     }
 
+    // 保持总目标 60 kW，仅改变检修成员的固定出力，减闭锁应随下限双向变化。
+    for (const double fixedKw : {60.0, 0.0}) {
+      SCOPED_TRACE(fixedKw);
+      PublishDoublePoint(&state, connId, "INV1_P_MEAS", fixedKw);
+      ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "当前可调有功下限", fixedKw, DataCenterProto::QUALITY_GOOD));
+      EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC减闭锁", fixedKw == 60.0, DataCenterProto::QUALITY_GOOD));
+      EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), firstMemberWrites);
+    }
     PublishBoolPoint(&state, connId, kMaintenance, false);
     ASSERT_TRUE(state.WaitForPublishCount(connId, "INV1_P_SET", firstMemberWrites + 1, kPublishTimeout));
     EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 30));
@@ -2835,22 +2893,49 @@ TEST(AgcGroupManagerTest, InvalidCommunicationInputsExcludeMember) {
   }
 }
 
-// 验证：事件触发模式在心跳静默超时后也重新分配，无需新输入通知。
-TEST(AgcGroupManagerTest, CommunicationTimeoutRecalculatesInEventMode) {
-  FakeDataCenterState state;
-  GroupManager manager("AGC");
-  manager.setDataCenterStub(MakeStub(&state));
-  auto request = MakeGroupReq("g-health-timeout");
-  request.mutable_config()->mutable_members(0)->mutable_communication_state()->set_tag("HEALTH1");
-  request.mutable_config()->mutable_members(0)->set_communication_timeout_ms(1000);
-  AGCProto::GroupInfo info;
-  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
-  ASSERT_TRUE(manager.StartGroup("g-health-timeout").ok());
-  PublishCommunication(&state, info.conn_id(), "HEALTH1", 1);
-  PublishDoublePoint(&state, info.conn_id(), "P_CMD", 90);
-  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV1_P_SET", 30));
-  EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 90));
-  ASSERT_TRUE(manager.StopGroup("g-health-timeout").ok());
+// 验证：通信静默超时和恢复自动重判闭锁，事件模式重分配，周期模式不提前下发。
+TEST(AgcGroupManagerTest, CommunicationTimeoutRefreshesDirectionBlocksWithoutNewCommand) {
+  for (const auto mode : {AGVC::kEventTriggered<AGCProto::ControlMode>, AGVC::kPeriodicAllocation<AGCProto::ControlMode>}) {
+    SCOPED_TRACE(mode);
+    constexpr auto kGroup = "g-health-timeout";
+    FakeDataCenterState state;
+    GroupManager manager("AGC");
+    manager.setDataCenterStub(MakeStub(&state));
+    auto request = MakeGroupReq(kGroup);
+    auto *config = request.mutable_config();
+    config->set_control_mode(mode);
+    if (mode == AGVC::kPeriodicAllocation<AGCProto::ControlMode>) {
+      // 计算周期长于异步等待预算，以区分限值重判和下一次周期计算。
+      config->set_calculation_execution_period_seconds(15);
+      config->set_command_control_period_seconds(15);
+    }
+    config->mutable_members(0)->mutable_communication_state()->set_tag("HEALTH1");
+    // 给首轮订阅和指令留出调度时间，超时仍早于 5 秒断言预算和 15 秒计算周期。
+    config->mutable_members(0)->set_communication_timeout_ms(2000);
+    config->mutable_members(1)->set_max_kw(90);
+    AGCProto::GroupInfo info;
+    ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+    const auto connId = info.conn_id();
+    ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1u));
+    PublishCommunication(&state, connId, "HEALTH1", 1);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 140));
+    ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 90).status(), DataCenterProto::COMMAND_ACCEPTED);
+    ExpectDirectionBlocksNow(state, connId, false, false);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 30));
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 60));
+
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 90));
+    ASSERT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+    if (mode == AGVC::kPeriodicAllocation<AGCProto::ControlMode>) {
+      EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+    } else {
+      EXPECT_TRUE(WaitForLatestDouble(state, connId, "INV2_P_SET", 90));
+    }
+    PublishCommunication(&state, connId, "HEALTH1", 1);
+    ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 140));
+    EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
+    ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  }
 }
 
 // 验证：通信恢复和量测更新只重分配已解析总目标，不重复叠加同一增量命令。
@@ -2978,7 +3063,7 @@ TEST(AgcGroupManagerTest, CommunicationInterlocksAutomaticTuning) {
   ASSERT_TRUE(manager.StopTuning("g-health-tuning", &status).ok());
 }
 
-// 验证：限幅策略仍拒绝同步增量上越限，周期模式反馈变化和通信重分配复用先前接受的目标。
+// 验证：限幅策略仍拒绝增量上越限，周期模式反馈变化和通信重分配均按已解析总目标重判闭锁。
 TEST(AgcGroupManagerTest, DirectSynchronousDeltaKeepsAcceptedTargetAcrossFeedbackChanges) {
   FakeDataCenterState state;
   GroupManager manager("AGC");
@@ -2993,6 +3078,7 @@ TEST(AgcGroupManagerTest, DirectSynchronousDeltaKeepsAcceptedTargetAcrossFeedbac
   config->mutable_p_cmd()->set_delta_base(AGCProto::DELTA_BASE_CURRENT_MEAS);
   config->mutable_outputs()->mutable_p_total_target()->set_tag("TOTAL_TARGET");
   config->mutable_members(0)->mutable_communication_state()->set_tag("HEALTH1");
+  config->mutable_members(1)->set_max_kw(90);
   AGCProto::GroupInfo info;
   ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
   ASSERT_TRUE(manager.StartGroup("g-health-direct-delta").ok());
@@ -3000,16 +3086,28 @@ TEST(AgcGroupManagerTest, DirectSynchronousDeltaKeepsAcceptedTargetAcrossFeedbac
   PublishDoublePoint(&state, info.conn_id(), "INV2_P_MEAS", 10);
   PublishDoublePoint(&state, info.conn_id(), "P_CMD", 0);
   ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TOTAL", 10));
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "当前可调有功上限", 140));
   const auto result = ExecuteDoubleCommand(&manager, "g-health-direct-delta", info.conn_id(), "P_CMD", 80);
   ASSERT_EQ(result.status(), DataCenterProto::COMMAND_ACCEPTED);
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, false);
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "TOTAL_TARGET", 90));
   const auto rejected = ExecuteDoubleCommand(&manager, "g-health-direct-delta", info.conn_id(), "P_CMD", 200);
   EXPECT_EQ(rejected.status(), DataCenterProto::COMMAND_REJECTED);
   EXPECT_EQ(rejected.reject_code(), DataCenterProto::COMMAND_REJECT_OVER_UPPER_LIMIT);
+  ExpectDirectionBlocksNow(state, info.conn_id(), false, false);
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "调节返回值", 80));
   PublishDoublePoint(&state, info.conn_id(), "INV2_P_MEAS", 40);
   PublishCommunication(&state, info.conn_id(), "HEALTH1", 2);
   ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TOTAL", 40));
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "当前可调有功上限", 90));
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
+  EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "TOTAL_TARGET", 90));
+  // 原目标为 10 + 80 = 90 kW。恢复上限后若重新叠加增量，70 + 80 会错误保持增闭锁。
+  PublishDoublePoint(&state, info.conn_id(), "INV2_P_MEAS", 70);
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "P_TOTAL", 70));
+  PublishCommunication(&state, info.conn_id(), "HEALTH1", 1);
+  ASSERT_TRUE(WaitForLatestDouble(state, info.conn_id(), "当前可调有功上限", 140));
+  EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "TOTAL_TARGET", 90));
   ASSERT_TRUE(manager.StopGroup("g-health-direct-delta").ok());
 }

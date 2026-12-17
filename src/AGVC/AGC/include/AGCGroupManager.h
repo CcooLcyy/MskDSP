@@ -77,8 +77,10 @@ private:
     std::jthread tuningThread;
     std::shared_ptr<ControlTrigger> controlTrigger;
     std::shared_ptr<std::mutex> outputMutex = std::make_shared<std::mutex>();
-    // 串行发布闭锁状态，避免启动快照覆盖更新后的下发状态。
-    std::shared_ptr<std::mutex> directionBlockPublishMutex = std::make_shared<std::mutex>();
+    // 限值和闭锁共用一份快照，串行发布以避免旧快照覆盖新目标。
+    std::shared_ptr<std::mutex> limitPublishMutex = std::make_shared<std::mutex>();
+    std::optional<Decimal> acceptedTotalKw;
+    bool limitsDirty{false};
     uint64_t controlRevision{0};
 
     // 由配置派生的缓存 tags（供订阅线程使用）。
@@ -183,8 +185,10 @@ private:
   void startThreadsLocked(const std::string &groupName, GroupRuntime *g);
   void requestControlLocked(const std::string &groupName, GroupRuntime *g, std::string_view reason, std::string_view tag);
   void publishControlStatePoints(const std::string &groupName, std::string_view trigger);
-  void publishDefaultLimitPoints(const std::string &groupName, std::string_view trigger);
-  void publishDirectionBlockPoints(const std::string &groupName, std::string_view trigger);
+  enum class LimitPointScope { All, Dynamic };
+  void publishDefaultLimitPoints(const std::string &groupName, std::string_view trigger, LimitPointScope scope = LimitPointScope::All);
+  void publishDirectionBlockPoints(const std::string &groupName, uint32_t connId, std::string_view trigger,
+                                   const DirectionBlockOutput &output);
   void publishCommandEchoPoint(uint32_t connId, const AGCProto::ValueSpec &commandSpec, const DataCenterProto::PointUpdate &update);
   bool publishMemberSetpoints(const std::string &groupName,
                               uint32_t connId,
