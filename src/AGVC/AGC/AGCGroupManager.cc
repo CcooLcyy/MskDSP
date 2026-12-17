@@ -2109,23 +2109,26 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
       const bool fresh = good && measured && FreshPowerSample(sourceTs, nowMs, validityMs) && !round.Expired();
       if (marked && fresh && measurement->second.size() == 1 &&
           observation.Accept(update, g->connId, *measured, nowMs)) {
+        const auto &programmed = g->publishedMemberTargetKw[idx];
         if (member.has_p_set() && member.p_set().mode() != AGCProto::VALUE_MODE_DELTA) {
           const bool alreadyInvalid = observation.invalidWriteGrid;
-          observation.RecordWriteGrid(update.agc_feedback(), g->publishedMemberTargetKw[idx]);
+          observation.RecordWriteGrid(update.agc_feedback(), programmed);
           if (!alreadyInvalid && observation.invalidWriteGrid) {
             LOG_WARNING("AGC 写点步长无效或本轮编码参数变化，停用该成员的反馈调节: group_name={}, tag={}, 标识={}",
                         g->config.group_name(), tag, observation.token);
           }
         }
+        // 校验写点步长后再比较当前成员的绝对目标。未到位时仍由 Accept 按连续同值判断稳定。
+        const auto &encoded = observation.EncodedKw(programmed);
+        const bool reached = !observation.invalidWriteGrid && *measured == encoded;
+        if (reached) observation.stationary = true;
         if (first) {
           ++round.received;
-          LOG_DEBUG("AGC 收到本轮首次有效实测: group_name={}, tag={}, 标识={}, 已反馈={}, 已发布={}, 实测_kw={}",
-                    g->config.group_name(), tag, observation.token, round.received, round.published, measured->ToFixedString());
+          LOG_DEBUG("AGC 收到本轮首次有效实测: group_name={}, tag={}, 标识={}, 已反馈={}, 已发布={}, 实测_kw={}, 到位={}",
+                    g->config.group_name(), tag, observation.token, round.received, round.published, measured->ToFixedString(), reached);
         }
         if (round.adjustmentUsed) {
-          const auto &programmed = g->publishedMemberTargetKw[idx];
           const auto &baseline = observation.OriginalEncodedKw();
-          const auto &encoded = observation.EncodedKw(programmed);
           observation.adjustmentConfirmed |= (encoded > baseline && *measured > baseline) ||
                                              (encoded < baseline && *measured < baseline);
         }
@@ -2375,6 +2378,7 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     const auto now = std::chrono::steady_clock::now();
     bool shouldPublish = false;
     bool refreshPublish = false;
+    bool uniqueMeasurement = false;
     const bool delta = member.p_set().mode() == AGCProto::VALUE_MODE_DELTA;
     Decimal publishKw = memberPublishKw[i];
     PowerObservation observation;
@@ -2412,6 +2416,10 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
       refreshPublish = !valueChanged && !delta && !feedbackAdjustment && refreshInterval.count() > 0 &&
                        now - runtime.lastMemberSetpointPublishedAt[i] >= refreshInterval;
       shouldPublish = valueChanged || refreshPublish;
+      if (shouldPublish) {
+        const auto measurement = runtime.memberIndexesByMeasTag.find(member.p_meas().tag());
+        uniqueMeasurement = measurement != runtime.memberIndexesByMeasTag.end() && measurement->second.size() == 1;
+      }
       if (shouldPublish && delta && member.p_set().delta_base() == AGCProto::DELTA_BASE_LAST_TARGET) {
         // 发布失败时计算缓存可能已前移，重试仍从上次发布成功的绝对目标计算。
         const auto change = memberTargetKw[i].Subtract(hasPublished ? runtime.publishedMemberTargetKw[i] : Decimal{});
@@ -2475,6 +2483,17 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     dispatch.set_token(observation.token);
     dispatch.set_measurement_tag(member.p_meas().tag());
     dispatch.set_absolute(!delta);
+    if (uniqueMeasurement) {
+      // 传递与 AGC 实测换算一致的有效参数。绝对写由 RTU 取实际编码值，增量不能直接与实测比较。
+      const auto scale = numeric::Scale(member.p_meas());
+      const auto offset = numeric::Offset(member.p_meas());
+      if (scale && offset) {
+        auto *target = dispatch.mutable_read_target();
+        target->set_scale_decimal(scale->ToFixedString());
+        target->set_offset_decimal(offset->ToFixedString());
+        if (delta) target->set_absolute_target_kw_decimal(memberTargetKw[i].ToFixedString());
+      }
+    }
     observation.sentAtMs = measurementNowMs();
     auto status = dataCenter_.PublishDecimal(connId, tag, publishKw.ToFixedString(), quality, 0, &dispatch);
     if (!status.ok()) {

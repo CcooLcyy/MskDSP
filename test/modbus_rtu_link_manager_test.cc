@@ -69,8 +69,22 @@ public:
     return LinkManager::PollOrder{submitted, preceding}.supersededBy(sample);
   }
 
-  static void FeedPowerWindow(LinkManager& mgr, uint32_t connId, bool ramp = false) {
+  // 上送通知可能先于撤销补读，取同一把采样锁后再检查本轮标记。
+  static std::stop_token PowerFollowUps(const LinkManager& mgr) {
+    std::shared_ptr<LinkManager::PollSamples> samples;
+    {
+      std::lock_guard lock(mgr.mu_);
+      samples = mgr.linksByName_.at("A").pollSamples;
+    }
+    std::lock_guard lock(samples->mu);
+    return samples->feedbackByTag.at("power").followUps.get_token();
+  }
+
+  enum class PowerWindowCase { Steady, Ramp, PollFirst, PollFirstWithoutFollowUps };
+
+  static void FeedPowerWindow(LinkManager& mgr, uint32_t connId, PowerWindowCase scenario = PowerWindowCase::Steady) {
     using mskdsp::numeric::Decimal20;
+    const bool ramp = scenario == PowerWindowCase::Ramp;
     LinkManager::PollSamples samples;
     auto& window = samples.feedbackByTag["power"];
     window.writeOrder = 10;
@@ -82,16 +96,35 @@ public:
     grid->set_setpoint_decimal("50");
     grid->set_increase_steps(65035);
     grid->set_decrease_steps(500);
+    DataCenterProto::AgcPowerDispatch dispatch;
+    dispatch.set_absolute(true);
+    dispatch.mutable_read_target()->set_scale_decimal("1");
+    dispatch.mutable_read_target()->set_offset_decimal(ramp ? "-10" : "0");
+    window.readTarget = PowerReadTarget::Resolve(dispatch, window.feedback);
+    window.firstRead = std::stop_source{};
+    window.followUps = std::stop_source{};
     window.expires = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     const auto feed = [&](uint64_t order, int64_t raw, bool priority = false) {
       mgr.acceptSample("A", connId, samples, "power", Decimal20::FromInt64(raw).value(),
                        Decimal20::FromInt64(10).value(), 1000 + static_cast<int64_t>(order), order, {}, priority);
     };
     feed(9, 50);        // 写前采集的样本可以正常上报，但不能计入本次反馈。
+    EXPECT_FALSE(window.followUps.stop_requested());
+    EXPECT_FALSE(window.firstRead.stop_requested());
+    if (scenario == PowerWindowCase::PollFirst || scenario == PowerWindowCase::PollFirstWithoutFollowUps) {
+      // 后面排有不可合并的命令时，补读可能先行撤销，首读仍可独立排队。
+      if (scenario == PowerWindowCase::PollFirstWithoutFollowUps) window.followUps.request_stop();
+      feed(11, 50);
+      EXPECT_TRUE(window.firstRead.stop_requested());
+      EXPECT_TRUE(window.followUps.stop_requested());
+      return;
+    }
     feed(11, 50, true);
+    EXPECT_EQ(window.followUps.stop_requested(), !ramp);
     feed(8, 5);         // 更老的样本即使超出死区，也不能覆盖写后实测。
     if (ramp) {
-      feed(12, 60);
+      feed(12, 60);     // 普通轮询先读到 50 kW，撤销补读但保留后续反馈。
+      EXPECT_TRUE(window.followUps.stop_requested());
       feed(13, 70);
       feed(14, 80);
       feed(15, 90);
@@ -1227,6 +1260,7 @@ protected:
   }
 
   void CheckPowerReadback(bool block);
+  void CheckReachedTarget(bool zero);
   void CheckRetryAndFollowupReads(bool timeoutSecondRead);
   void CheckRejectedFeedback();
   void CheckReplacedAbsoluteWrite();
@@ -1320,6 +1354,110 @@ TEST_P(AgcSerialReadbackTest, PairsFreshMeasurementOnlyAfterWriteAck) {
 INSTANTIATE_TEST_SUITE_P(PointAndBlock, AgcSerialReadbackTest, ::testing::Bool());
 
 INSTANTIATE_TEST_SUITE_P(PointAndBlock, AgcMqttReadbackTest, ::testing::Bool());
+
+template <class Fixture>
+void AgcRtuLinkTest<Fixture>::CheckReachedTarget(bool zero) {
+  using namespace std::chrono_literals;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  auto command = Command("reached", 0);
+  command.mutable_value()->set_decimal_value(zero ? "0" : "40.03");
+  // 协议层读到 13.3。AGC 换算后为 0 或 40，后者等于寄存器取整后的设点。
+  auto* target = command.mutable_agc_dispatch()->mutable_read_target();
+  target->set_scale_decimal(zero ? "1" : "3");
+  target->set_offset_decimal(zero ? "-13.3" : "0.1");
+  state.DeliverUpdate(command);
+  port.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  EXPECT_TRUE(ModbusRTULinkManagerTestPeer::PowerFollowUps(*mgr).stop_requested());
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(updates.size(), 2u);
+  EXPECT_EQ(updates.back().agc_feedback().token(), "reached");
+  EXPECT_EQ(updates.back().value().decimal_value(), "13.30000000000000000000");
+  EXPECT_FALSE(port.WaitForCalls(4, 2500ms));
+}
+
+// 验证：透传首次读到 0 kW 时不再补读，写前相同的缓存不替代首读。
+TEST_F(AgcMqttLinkTest, StopsAfterFirstZeroPowerFeedback) {
+  CheckReachedTarget(true);
+}
+
+// 验证：直连按写点舍入后的设点和成员量测倍率、偏移确认首次到位。
+TEST_F(AgcSerialLinkTest, StopsAfterFirstFeedbackAtEncodedSetpoint) {
+  CheckReachedTarget(false);
+}
+
+// 验证：增量本身与首笔实测相等且偏差小于死区时仍须补读，第二笔到绝对目标即停。
+TEST_F(AgcMqttLinkTest, DeltaStopsAtAbsoluteTargetOnSecondRead) {
+  using namespace std::chrono_literals;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  auto command = Command("delta", 13, false);
+  auto* target = command.mutable_agc_dispatch()->mutable_read_target();
+  target->set_scale_decimal("1");
+  target->set_offset_decimal("-0.3");
+  target->set_absolute_target_kw_decimal("14");
+  state.DeliverUpdate(command);
+  port.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  EXPECT_FALSE(ModbusRTULinkManagerTestPeer::PowerFollowUps(*mgr).stop_requested());
+  port.SetReadRegisters({133});
+  ASSERT_TRUE(port.WaitForCalls(4, 5s));
+  port.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 3, 2s));
+  EXPECT_TRUE(ModbusRTULinkManagerTestPeer::PowerFollowUps(*mgr).stop_requested());
+  const auto frames = port.Frames();
+  ASSERT_EQ(frames.size(), 4u);
+  EXPECT_EQ(frames.back(), frames.front());
+}
+
+// 验证：首笔已到位但上送失败时继续读，成功上送同一目标后再停。
+TEST_F(AgcMqttLinkTest, FailedPublicationCannotConfirmTarget) {
+  using namespace std::chrono_literals;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  auto command = Command("retry-read", 50);
+  auto* target = command.mutable_agc_dispatch()->mutable_read_target();
+  target->set_scale_decimal("1");
+  target->set_offset_decimal("0");
+  port.SetReadRegisters({490});
+  state.FailPublishForTag("power");
+  state.DeliverUpdate(command);
+  port.Release(2);
+  ASSERT_TRUE(port.WaitForCalls(4, 5s));
+  EXPECT_EQ(state.GetFailedPublishCount(connId, "power"), 1u);
+  EXPECT_FALSE(ModbusRTULinkManagerTestPeer::PowerFollowUps(*mgr).stop_requested());
+  state.AllowPublishForTag("power");
+  port.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  EXPECT_TRUE(ModbusRTULinkManagerTestPeer::PowerFollowUps(*mgr).stop_requested());
+}
+
+// 验证：旧消息、缺少真实设点和换算异常都不能据单笔实测停止补读。
+TEST(ModbusRtuLinkManagerTest, RejectsMissingOrInvalidPowerReadTargets) {
+  using ModbusRTU::PowerReadTarget;
+  DataCenterProto::AgcPowerDispatch dispatch;
+  DataCenterProto::AgcPowerFeedback feedback;
+  dispatch.set_absolute(true);
+  feedback.mutable_write_grid()->set_setpoint_decimal("0");
+  EXPECT_FALSE(PowerReadTarget::Resolve(dispatch, feedback));
+  auto* target = dispatch.mutable_read_target();
+  target->set_scale_decimal("1");
+  EXPECT_FALSE(PowerReadTarget::Resolve(dispatch, feedback));
+  target->set_offset_decimal("0");
+  EXPECT_TRUE(PowerReadTarget::Resolve(dispatch, feedback));
+  feedback.clear_write_grid();
+  EXPECT_FALSE(PowerReadTarget::Resolve(dispatch, feedback));
+  dispatch.set_absolute(false);
+  EXPECT_FALSE(PowerReadTarget::Resolve(dispatch, feedback));
+  target = dispatch.mutable_read_target();
+  target->set_absolute_target_kw_decimal("0");
+  target->set_scale_decimal("0");
+  EXPECT_FALSE(PowerReadTarget::Resolve(dispatch, feedback));
+  target->set_scale_decimal("bad");
+  EXPECT_FALSE(PowerReadTarget::Resolve(dispatch, feedback));
+  target->set_scale_decimal(std::string(100, '9'));
+  const auto large = PowerReadTarget::Resolve(dispatch, feedback);
+  ASSERT_TRUE(large);
+  EXPECT_FALSE(large->Reached(mskdsp::numeric::Decimal20::FromInt64(2).value()));
+}
 
 template <class Fixture>
 void AgcRtuLinkTest<Fixture>::CheckRetryAndFollowupReads(bool timeoutSecondRead) {
@@ -1656,6 +1794,19 @@ TEST(ModbusRtuLinkManagerTest, DeferredPollFailurePreservesNewerFeedbackQuality)
   EXPECT_FALSE(replaced(11, 10, 10));
 }
 
+// 验证：写后普通轮询先读到目标时，撤销还在排队的首读和后续补读。
+TEST_F(AgcMqttLinkTest, OrdinaryPollAtTargetWithdrawsQueuedFirstRead) {
+  using Scenario = ModbusRTULinkManagerTestPeer::PowerWindowCase;
+  uint32_t id = 37;
+  for (auto scenario : {Scenario::PollFirst, Scenario::PollFirstWithoutFollowUps}) {
+    ModbusRTULinkManagerTestPeer::FeedPowerWindow(*mgr, id, scenario);
+    const auto updates = state.GetPublishedUpdates(id, "power");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_EQ(updates.back().agc_feedback().token(), "latest");
+    ++id;
+  }
+}
+
 // 验证：仅在写后新采集且有效的有限窗口内跳过死区，落后的普通读不会覆盖新回读。
 TEST_F(AgcMqttLinkTest, AccountsForFreshPollsWithoutReorderingOrBypassingDeadbandForever) {
   ModbusRTULinkManagerTestPeer::FeedPowerWindow(*mgr, 37);
@@ -1676,7 +1827,7 @@ TEST_F(AgcMqttLinkTest, AccountsForFreshPollsWithoutReorderingOrBypassingDeadban
 
 // 验证：正常上送的功率爬坡不占用同值反馈次数，超过三笔变化后仍能确认稳定。
 TEST_F(AgcMqttLinkTest, OrdinaryPowerChangesDoNotConsumeSameValueAllowance) {
-  ModbusRTULinkManagerTestPeer::FeedPowerWindow(*mgr, 37, true);
+  ModbusRTULinkManagerTestPeer::FeedPowerWindow(*mgr, 37, ModbusRTULinkManagerTestPeer::PowerWindowCase::Ramp);
   const auto updates = state.GetPublishedUpdates(37, "power");
   ASSERT_EQ(updates.size(), 7u);
   EXPECT_FALSE(updates.front().has_agc_feedback());

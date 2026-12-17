@@ -95,6 +95,9 @@ protected:
     dispatch->set_token("批次甲");
     dispatch->set_measurement_tag("成员量测");
     dispatch->set_absolute(true);
+    auto *target = dispatch->mutable_read_target();
+    target->set_scale_decimal("1");
+    target->set_offset_decimal("0");
     return request;
   }
 
@@ -154,6 +157,10 @@ TEST_P(AgcPowerRoutingTest, ResolvesMeasurementAndOnlyForwardsLiveFeedbackToItsM
   const auto dispatch = updates.front().agc_dispatch();
   EXPECT_EQ(dispatch.token(), "批次甲");
   EXPECT_TRUE(dispatch.absolute());
+  ASSERT_TRUE(dispatch.has_read_target());
+  EXPECT_EQ(dispatch.read_target().scale_decimal(), "1");
+  EXPECT_EQ(dispatch.read_target().offset_decimal(), "0");
+  EXPECT_TRUE(dispatch.read_target().absolute_target_kw_decimal().empty());
   EXPECT_EQ(dispatch.measurement_conn_id(), 2u);
   EXPECT_EQ(dispatch.measurement_point(), "设备实测");
   ASSERT_GT(dispatch.route_revision(), 0u);
@@ -196,6 +203,7 @@ TEST_P(AgcPowerRoutingTest, ResolvesMeasurementAndOnlyForwardsLiveFeedbackToItsM
     const auto measurement = Latest(connId);
     ASSERT_EQ(measurement.updates_size(), 1);
     EXPECT_EQ(measurement.updates(0).value().decimal_value(), "42.5");
+    EXPECT_FALSE(measurement.updates(0).has_agc_dispatch());
     EXPECT_FALSE(measurement.updates(0).has_agc_feedback());
   }
 }
@@ -308,6 +316,10 @@ TEST_P(AgcPowerRoutingTest, RebindingInvalidatesOnlyAffectedCommandsAndFeedback)
 TEST_P(AgcPowerRoutingTest, QueuedUpdatesRespectBothRouteVersionsAndRetainIncrementalCommands) {
   auto command = Command();
   command.mutable_agc_dispatch()->set_absolute(false);
+  auto *target = command.mutable_agc_dispatch()->mutable_read_target();
+  target->set_scale_decimal("0.10");
+  target->set_offset_decimal("-1.25");
+  target->set_absolute_target_kw_decimal("57.50");
   Publish(command);
   ASSERT_EQ(updates.size(), 1u);
   auto first = updates.front();
@@ -324,11 +336,17 @@ TEST_P(AgcPowerRoutingTest, QueuedUpdatesRespectBothRouteVersionsAndRetainIncrem
   *unrelated.add_routes() = MakeRoute(3, "无关量测", 4, "其他遥测");
   ASSERT_TRUE(core.UpsertRoutes(unrelated).ok());
   command.mutable_agc_dispatch()->set_token("批次乙");
+  command.mutable_agc_dispatch()->mutable_read_target()->set_absolute_target_kw_decimal("100.00");
   Publish(command);
   ASSERT_EQ(updates.size(), 1u);
   EXPECT_EQ(updates.front().agc_dispatch().route_revision(), originalRevision);
   EXPECT_TRUE(core.PrepareAgcDelivery(first));
   EXPECT_TRUE(core.PrepareAgcDelivery(updates.front()));
+  EXPECT_EQ(first.agc_dispatch().read_target().scale_decimal(), "0.10");
+  EXPECT_EQ(first.agc_dispatch().read_target().offset_decimal(), "-1.25");
+  EXPECT_EQ(first.agc_dispatch().read_target().absolute_target_kw_decimal(), "57.50");
+  EXPECT_EQ(updates.front().agc_dispatch().read_target().absolute_target_kw_decimal(), "100.00");
+  EXPECT_EQ(updates.front().value().decimal_value(), "42.5");
   EXPECT_TRUE(core.PrepareAgcDelivery(queued));
   EXPECT_FALSE(queued.has_agc_feedback());
   EXPECT_EQ(queued.value().decimal_value(), "42.5");
@@ -355,10 +373,12 @@ TEST_P(AgcPowerRoutingTest, QueuedUpdatesRespectBothRouteVersionsAndRetainIncrem
 TEST_P(AgcPowerRoutingTest, RejectsUnmatchedOrInvalidFeedbackWithoutDroppingTelemetry) {
   auto command = Command();
   command.mutable_agc_dispatch()->set_absolute(false);
+  command.mutable_agc_dispatch()->clear_read_target();
   Publish(command);
   ASSERT_EQ(updates.size(), 1u);
   ASSERT_TRUE(updates.front().has_agc_dispatch());
   EXPECT_FALSE(updates.front().agc_dispatch().absolute());
+  EXPECT_FALSE(updates.front().agc_dispatch().has_read_target());
   const auto original = Feedback(updates.front().agc_dispatch().route_revision());
   const auto expectOrdinary = [&](const DataCenterProto::PublishRequest &sample) {
     Publish(sample);

@@ -2904,11 +2904,21 @@ void LinkManager::acceptSample(const std::string& connName, uint32_t connId, Pol
     return;
   }
   const bool published = publishSampleLocked(connName, connId, tag, sample, matched ? &matched->feedback : nullptr);
-  if (!matched || !matched->followUps.stop_possible() || matched->followUps.stop_requested()) return;
-  // 普通轮询也可提供新实测。串口层只判断是否还要补读，不推断设点与量测的单位或达标状态。
+  if (!matched) return;
+  // 下一条命令可单独取消补读，不能因此遗漏仍在等待的首读。
+  if (priorityRead) matched->firstRead = std::stop_source{std::nostopstate};
+  const bool firstPending = matched->firstRead.stop_possible() && !matched->firstRead.stop_requested();
+  const bool morePending = matched->followUps.stop_possible() && !matched->followUps.stop_requested();
+  if (!firstPending && !morePending) return;
+  // 普通轮询可能早于排队的首读到位。只撤销本次写入尚未提交的读，保留关联窗口。
   if (!published) {
     matched->lastReportedPower.reset();
-  } else if (matched->lastReportedPower && *matched->lastReportedPower == *numeric) {
+  } else if (matched->readTarget && matched->readTarget->Reached(*numeric)) {
+    if (firstPending) matched->firstRead.request_stop();
+    matched->followUps.request_stop();
+    LOG_DEBUG("ModbusRTU 关联实测到位，停止优先回读: conn_name={}, tag={}, token={}, 目标_kw={}, 优先读={}",
+              connName, tag, matched->feedback.token(), matched->readTarget->targetKw.ToString(), priorityRead);
+  } else if (morePending && matched->lastReportedPower && *matched->lastReportedPower == *numeric) {
     matched->followUps.request_stop();
     LOG_DEBUG("ModbusRTU 两次关联实测相同，停止补读: conn_name={}, tag={}, token={}, 实测={}",
               connName, tag, matched->feedback.token(), numeric->ToString());
@@ -2938,7 +2948,9 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
   window.feedback.set_route_revision(dispatch.route_revision());
   window.writeTag = command.update.dst_tag();
   window.superseded = command.superseded.get_token();
+  window.firstRead = cancel;
   window.followUps = command.followUps;
+  window.readTarget = PowerReadTarget::Resolve(dispatch, window.feedback);
   if (window.feedback.has_write_grid()) {
     const auto& grid = window.feedback.write_grid();
     LOG_DEBUG("ModbusRTU 有功写点参数: conn_name={}, tag={}, token={}, 设点={}, 步长={}, 可上调步数={}, 可下调步数={}",
@@ -2952,7 +2964,7 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
     samples.feedbackByTag.insert_or_assign(read.point.tag, std::move(window));
   }
   for (size_t i = 0; i < kPowerReadDelays.size(); ++i) {
-    // 只有首次回读沿用写命令的替换规则。补读还须让位于下一条命令或已上送的同值实测。
+    // 首读和补读都能由到位实测撤销。补读还须让位于下一条命令或连续同值实测。
     const auto token = i == 0 ? cancel.get_token() : command.followUps.get_token();
     if (i != 0 && !waitForFollowUp(token, kPowerReadDelays[i], deadline)) return;
     if (cancel.stop_requested() || lastWriteOrder->load() != writeOrder) return;
@@ -2980,6 +2992,7 @@ void LinkManager::readPowerFeedback(const std::string& connName, const ModbusRTU
       const auto sample = samples.values.find(read.point.tag);
       if (it != samples.feedbackByTag.end() && it->second.writeOrder == writeOrder &&
           (sample == samples.values.end() || !order.supersededBy(sample->second.transactionOrder))) {
+        if (i == 0) it->second.firstRead = std::stop_source{std::nostopstate};
         it->second.lastReportedPower.reset();
       }
       continue;

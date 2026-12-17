@@ -3,9 +3,37 @@
 #include <cstdint>
 #include <optional>
 
+#include "DataCenter.pb.h"
 #include "ModbusRTUPointTable.h"
+#include "mskdsp/Decimal20.hpp"
 
 namespace ModbusRTU {
+
+// 每次写成功后只解析一次。读点已按协议点表解码，此处只处理 AGC 成员的第二层换算。
+struct PowerReadTarget {
+  using Decimal = mskdsp::numeric::Decimal20;
+  Decimal scale;
+  Decimal offset;
+  Decimal targetKw;
+
+  static std::optional<PowerReadTarget> Resolve(const DataCenterProto::AgcPowerDispatch& dispatch,
+                                                const DataCenterProto::AgcPowerFeedback& feedback) {
+    if (!dispatch.has_read_target() || (dispatch.absolute() && !feedback.has_write_grid())) return std::nullopt;
+    const auto& spec = dispatch.read_target();
+    const auto scale = Decimal::Parse(spec.scale_decimal());
+    const auto offset = Decimal::Parse(spec.offset_decimal());
+    // 绝对写按实际寄存器码判断，增量只能与 AGC 明确提供的绝对目标比较。
+    const auto target = Decimal::Parse(dispatch.absolute() ? feedback.write_grid().setpoint_decimal()
+                                                           : spec.absolute_target_kw_decimal());
+    if (!scale || scale->IsZero() || !offset || !target) return std::nullopt;
+    return PowerReadTarget{*scale, *offset, *target};
+  }
+
+  bool Reached(const Decimal& sample) const {
+    const auto measured = mskdsp::numeric::ApplyEngineering(sample, scale, offset);
+    return measured && *measured == targetKw;
+  }
+};
 
 // 点读与显式抄读共用同一份定位结果，地址在这里统一转换为报文使用的零基地址。
 struct PowerRead {

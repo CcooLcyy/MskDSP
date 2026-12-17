@@ -211,7 +211,9 @@ private:
     uint64_t writeOrder = 0;
     std::chrono::steady_clock::time_point expires;
     std::stop_token superseded;
+    std::stop_source firstRead{std::nostopstate};
     std::stop_source followUps{std::nostopstate};
+    std::optional<PowerReadTarget> readTarget;
     std::optional<mskdsp::numeric::Decimal20> lastReportedPower;
     unsigned remainingPolls = 3;
   };

@@ -962,14 +962,19 @@ TEST(AgcGroupManagerTest, TaggedPowerRepliesRollMeasurementsAndRecoverWithoutBli
   EXPECT_EQ(first[0].agc_dispatch().measurement_tag(), "INV1_P_MEAS");
   EXPECT_EQ(second[0].agc_dispatch().measurement_tag(), "INV2_P_MEAS");
   EXPECT_TRUE(first[0].agc_dispatch().absolute());
+  ASSERT_TRUE(first[0].agc_dispatch().has_read_target());
+  const auto &target = first[0].agc_dispatch().read_target();
+  EXPECT_EQ(target.scale_decimal(), "1.00000000000000000000");
+  EXPECT_EQ(target.offset_decimal(), "0.00000000000000000000");
+  EXPECT_TRUE(target.absolute_target_kw_decimal().empty());
   EXPECT_FALSE(first[0].agc_dispatch().token().empty());
   EXPECT_NE(first[0].agc_dispatch().token(), second[0].agc_dispatch().token());
   EXPECT_EQ(first[0].agc_dispatch().measurement_conn_id(), 0u);
   EXPECT_FALSE(state.GetPublishedUpdates(connId, "P_TOTAL").back().has_agc_dispatch());
+  // 第一台已到 25 kW，只回一笔。第二台仍在爬坡，等其连续两笔停在 40 kW 才补偿。
   DeliverPowerSample(state, first[0], 25, &stamp);
   ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 60));
   DeliverPowerSample(state, second[0], 35, &stamp);
-  DeliverPowerSample(state, first[0], 25, &stamp);
   DeliverPowerSample(state, second[0], 40, &stamp);
   ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_ERROR", 10));
   EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
@@ -1003,6 +1008,72 @@ TEST(AgcGroupManagerTest, TaggedPowerRepliesRollMeasurementsAndRecoverWithoutBli
   ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 25));
   EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 3u);
   EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：首笔实测按成员倍率和偏移换算后命中整数写点的实际编码值，即可参与补偿。
+TEST(AgcGroupManagerTest, FirstMeasurementAtEncodedSetpointSufficesForCompensation) {
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-encoded-power";
+  auto request = MakeGroupReq(kGroup);
+  auto *measurement = request.mutable_config()->mutable_members(0)->mutable_p_meas();
+  measurement->set_scale_decimal("2");
+  measurement->set_offset(1);
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+  auto stamp = MeasurementTimeMs() - 100;
+  PublishDoublePoint(&state, connId, "INV1_P_MEAS", 19.5, stamp);
+  PublishDoublePoint(&state, connId, "INV2_P_MEAS", 35, stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 75));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto first = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  const auto second = state.GetPublishedUpdates(connId, "INV2_P_SET");
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(second.size(), 1u);
+  ASSERT_EQ(first.front().value().decimal_value(), "25.00000000000000000000");
+  const auto &target = first.front().agc_dispatch().read_target();
+  EXPECT_EQ(target.scale_decimal(), "2.00000000000000000000");
+  EXPECT_EQ(target.offset_decimal(), "1.00000000000000000000");
+  EXPECT_TRUE(target.absolute_target_kw_decimal().empty());
+  // 写点步长为 1、偏移为 0.25。请求 25 kW 实际写入 25.25 kW，刚好等于 12.125 × 2 + 1。
+  DeliverPowerSample(state, first.front(), 12.125, &stamp, [](auto &sample) {
+    auto *grid = sample.mutable_agc_feedback()->mutable_write_grid();
+    grid->set_step_decimal("1");
+    grid->set_setpoint_decimal("25.25");
+    grid->set_increase_steps(65510);
+    grid->set_decrease_steps(25);
+  });
+  DeliverPowerSample(state, second.front(), 39.75, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 65));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+  DeliverPowerSample(state, second.front(), 39.75, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "INV1_P_SET", 35.25));
+  EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：共用同一个实测标签的成员仍交付原设点，但不提供单台提前停止补读的依据。
+TEST(AgcGroupManagerTest, SharedMeasurementTagOmitsReadTarget) {
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-shared-power";
+  auto request = MakeGroupReq(kGroup);
+  request.mutable_config()->mutable_members(1)->mutable_p_meas()->set_tag("INV1_P_MEAS");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  ASSERT_TRUE(WaitForSubscriptionCount(state, info.conn_id(), 1));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, info.conn_id(), "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  for (const char *tag : {"INV1_P_SET", "INV2_P_SET"}) {
+    const auto writes = state.GetPublishedUpdates(info.conn_id(), tag);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_EQ(writes.front().agc_dispatch().measurement_tag(), "INV1_P_MEAS");
+    EXPECT_FALSE(writes.front().agc_dispatch().has_read_target());
+  }
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
 }
 
@@ -1255,6 +1326,8 @@ TEST(AgcGroupManagerTest, NewCommandSupersedesObservationButStillMeasuresOldGene
   EXPECT_EQ(history[1].value().decimal_value(), "10.00000000000000000000");
   EXPECT_EQ(history[2].value().decimal_value(), "10.00000000000000000000");
   EXPECT_FALSE(history[2].agc_dispatch().absolute());
+  EXPECT_EQ(history[1].agc_dispatch().read_target().absolute_target_kw_decimal(), "60.00000000000000000000");
+  EXPECT_EQ(history[2].agc_dispatch().read_target().absolute_target_kw_decimal(), "70.00000000000000000000");
   EXPECT_NE(history[1].agc_dispatch().token(), history[2].agc_dispatch().token());
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
 }
