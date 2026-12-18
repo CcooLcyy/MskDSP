@@ -15,18 +15,18 @@ namespace ModbusRTU {
 
 // 每个直连或透传串口实例独立排队。只在选取、提交和释放事务时持锁，收发期间仍可排队或撤销。
 class ScheduledBus : public Bus {
+  class ActiveAgcTask;
+  using Waiters = std::list<std::condition_variable_any>;
   struct WaitQueue {
-    explicit WaitQueue(std::size_t limit) : quota(limit) {}
-    const std::size_t quota;
-    std::size_t served = 0;
     uint64_t submitted = 0;
     int64_t longestWaitUs = 0;
-    std::list<std::condition_variable_any> waiters;
+    Waiters waiters;
   };
 
 public:
   grpc::Status Open() final;
   void Close() final;
+  std::unique_ptr<AgcTask> beginAgcWrite() final;
 
 protected:
   explicit ScheduledBus(std::string context) : context_(std::move(context)) {}
@@ -46,7 +46,6 @@ protected:
 
   private:
     ScheduledBus& bus_;
-    WaitQueue* queued_ = nullptr;
     int64_t waitUs_ = 0;
     uint64_t order_ = 0;
     bool acquired_ = false;
@@ -64,14 +63,20 @@ private:
   grpc::Status ensureOpenLocked();
   grpc::Status cancelledBeforeSend(const BusTarget& target) const;
   WaitQueue& queueFor(BusPriority priority);
+  Waiters& waitersFor(const BusTarget& target);
+  bool blockedByAgcLocked(BusPriority priority) const;
   void wakeNextLocked();
 
   const std::string context_;
-  WaitQueue controlQueue_{8};
-  WaitQueue feedbackQueue_{8};
-  // 补读独立排队，仍使用 feedbackQueue_ 的额度、提交计数与等待时间统计。
-  std::list<std::condition_variable_any> followUpWaiters_;
-  WaitQueue normalQueue_{2};
+  // 写线程在准备重试或等待补读时无在途事务，仍保留本口任务阶段。
+  std::size_t activeWrites_ = 0;
+  std::size_t activeFeedback_ = 0;
+  WaitQueue controlQueue_;
+  WaitQueue feedbackQueue_;
+  WaitQueue normalQueue_;
+  // 重试、补读分别独立排队，统计仍计入有功控制、有功反馈。
+  Waiters retryWaiters_;
+  Waiters followUpWaiters_;
   // 通知到重新持锁之间保留已选节点，后来者不能抢走它的机会。
   std::condition_variable_any* granted_ = nullptr;
   std::condition_variable drained_;

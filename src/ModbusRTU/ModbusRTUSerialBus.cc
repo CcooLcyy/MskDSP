@@ -101,10 +101,15 @@ grpc::Status SerialBus::exchange(BusTarget target, const std::vector<uint8_t>& f
     if (activity_) {
       activity_(SerialEvent::Tx);
     }
-    LOG_INFO("ModbusRTU 报文发送: 设备={}, 长度={}, 数据={}, conn_name={}, device_id={}, 类别={}, 串口序号={}, 排队耗时={}微秒",
+    const auto timeoutMs = target.responseTimeoutMs(config_.read_timeout_ms());
+    LOG_INFO("ModbusRTU 报文发送: 设备={}, 长度={}, 数据={}, conn_name={}, device_id={}, 类别={}, 串口序号={}, 排队耗时={}微秒, 应答超时={}毫秒",
              config_.device(), frame.size(), bytesToHex(frame), target.connName, target.deviceId,
-             priorityName(target.priority), transaction.order(), transaction.waitUs());
-    status = readResponse();
+             priorityName(target.priority), transaction.order(), transaction.waitUs(), timeoutMs);
+    // AGC 的帧头、正文和异常应答共用一次等待时间，普通事务仍逐段计时。
+    const auto deadline = target.priority == BusPriority::Normal
+                              ? Clock::time_point::max()
+                              : Clock::now() + std::chrono::milliseconds(timeoutMs);
+    status = readResponse(deadline);
   }
 
   // 合法的 Modbus 异常回包也完整结束了事务。
@@ -131,7 +136,9 @@ grpc::Status SerialBus::ReadCoil(BusTarget target, uint16_t address, bool* out) 
   appendCrc(&frame);
 
   std::vector<uint8_t> data;
-  auto status = exchange(target, frame, [&] { return readResponseLocked(target.deviceId, kFunctionReadCoils, 1, &data); });
+  auto status = exchange(target, frame, [&](Clock::time_point deadline) {
+    return readResponseLocked(deadline, target.deviceId, kFunctionReadCoils, 1, &data);
+  });
   if (!status.ok()) {
     return status;
   }
@@ -180,8 +187,8 @@ grpc::Status SerialBus::ReadHoldingRegisters(BusTarget target,
   appendCrc(&frame);
 
   std::vector<uint8_t> data;
-  auto status = exchange(target, frame, [&] {
-    return readResponseLocked(target.deviceId, kFunctionReadHoldingRegisters, quantity, &data);
+  auto status = exchange(target, frame, [&](Clock::time_point deadline) {
+    return readResponseLocked(deadline, target.deviceId, kFunctionReadHoldingRegisters, quantity, &data);
   });
   if (!status.ok()) {
     return status;
@@ -233,7 +240,9 @@ grpc::Status SerialBus::WriteSingleCoil(BusTarget target, uint16_t address, bool
   appendCrc(&frame);
   LOG_INFO("ModbusRTU 写单线圈请求: 设备={}, 地址={}, 值={}, 报文={}",
            config_.device(), address, value, bytesToHex(frame));
-  return exchange(target, frame, [&] { return readWriteSingleCoilResponseLocked(target.deviceId, address, value); });
+  return exchange(target, frame, [&](Clock::time_point deadline) {
+    return readWriteSingleCoilResponseLocked(deadline, target.deviceId, address, value);
+  });
 }
 
 grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
@@ -258,8 +267,8 @@ grpc::Status SerialBus::ReadInputRegisters(BusTarget target,
   appendCrc(&frame);
 
   std::vector<uint8_t> data;
-  auto status = exchange(target, frame, [&] {
-    return readResponseLocked(target.deviceId, kFunctionReadInputRegisters, quantity, &data);
+  auto status = exchange(target, frame, [&](Clock::time_point deadline) {
+    return readResponseLocked(deadline, target.deviceId, kFunctionReadInputRegisters, quantity, &data);
   });
   if (!status.ok()) {
     return status;
@@ -294,7 +303,9 @@ grpc::Status SerialBus::WriteSingleRegister(BusTarget target, uint16_t address, 
   frame.push_back(static_cast<uint8_t>(value & 0xFF));
   appendCrc(&frame);
 
-  return exchange(target, frame, [&] { return readWriteSingleRegisterResponseLocked(target.deviceId, address, value); });
+  return exchange(target, frame, [&](Clock::time_point deadline) {
+    return readWriteSingleRegisterResponseLocked(deadline, target.deviceId, address, value);
+  });
 }
 
 grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
@@ -324,8 +335,8 @@ grpc::Status SerialBus::WriteMultipleRegisters(BusTarget target,
   }
   appendCrc(&frame);
 
-  return exchange(target, frame, [&] {
-    return readWriteMultipleRegistersResponseLocked(target.deviceId, address, quantity);
+  return exchange(target, frame, [&](Clock::time_point deadline) {
+    return readWriteMultipleRegistersResponseLocked(deadline, target.deviceId, address, quantity);
   });
 }
 
@@ -512,8 +523,13 @@ SerialBus::TimedRead SerialBus::readUntilLocked(uint8_t* data, size_t capacity, 
   return result;
 }
 
-grpc::Status SerialBus::readExactLocked(uint8_t* data, size_t len, std::chrono::milliseconds timeout) {
-  const auto result = readUntilLocked(data, len, len, Clock::now() + timeout);
+grpc::Status SerialBus::readExactLocked(uint8_t* data, size_t len, Clock::time_point deadline) {
+  if (deadline == Clock::time_point::max()) {
+    deadline = Clock::now() + std::chrono::milliseconds(config_.read_timeout_ms());
+  } else if (Clock::now() >= deadline) {
+    return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "串口读取超时");
+  }
+  const auto result = readUntilLocked(data, len, len, deadline);
   if (result.timedOut) {
     return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "串口读取超时");
   }
@@ -527,6 +543,7 @@ grpc::Status SerialBus::readExactLocked(uint8_t* data, size_t len, std::chrono::
 }
 
 grpc::Status SerialBus::readResponseLocked(
+    Clock::time_point deadline,
     uint8_t expectedDeviceId,
     uint8_t expectedFunction,
     uint16_t quantity,
@@ -538,9 +555,8 @@ grpc::Status SerialBus::readResponseLocked(
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "quantity 不能为空");
   }
 
-  const auto timeout = std::chrono::milliseconds(config_.read_timeout_ms());
   std::vector<uint8_t> header(3, 0);
-  auto status = readExactLocked(header.data(), header.size(), timeout);
+  auto status = readExactLocked(header.data(), header.size(), deadline);
   if (!status.ok()) {
     return status;
   }
@@ -552,7 +568,7 @@ grpc::Status SerialBus::readResponseLocked(
   const uint8_t function = header[1];
   if (function == static_cast<uint8_t>(expectedFunction | 0x80)) {
     std::vector<uint8_t> tail(2, 0);
-    auto tailStatus = readExactLocked(tail.data(), tail.size(), timeout);
+    auto tailStatus = readExactLocked(tail.data(), tail.size(), deadline);
     if (!tailStatus.ok()) {
       return tailStatus;
     }
@@ -580,7 +596,7 @@ grpc::Status SerialBus::readResponseLocked(
   const size_t expectedByteCount =
       (expectedFunction == kFunctionReadCoils) ? ((quantity + 7) / 8) : (static_cast<size_t>(quantity) * 2);
   std::vector<uint8_t> body(byteCount + 2, 0);
-  status = readExactLocked(body.data(), body.size(), timeout);
+  status = readExactLocked(body.data(), body.size(), deadline);
   if (!status.ok()) {
     return status;
   }
@@ -608,12 +624,12 @@ grpc::Status SerialBus::readResponseLocked(
 }
 
 grpc::Status SerialBus::readWriteSingleRegisterResponseLocked(
+    Clock::time_point deadline,
     uint8_t expectedDeviceId,
     uint16_t expectedAddress,
     uint16_t expectedValue) {
-  const auto timeout = std::chrono::milliseconds(config_.read_timeout_ms());
   std::array<uint8_t, 2> header{};
-  auto status = readExactLocked(header.data(), header.size(), timeout);
+  auto status = readExactLocked(header.data(), header.size(), deadline);
   if (!status.ok()) {
     return status;
   }
@@ -623,7 +639,7 @@ grpc::Status SerialBus::readWriteSingleRegisterResponseLocked(
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "响应设备地址不匹配");
     }
     std::array<uint8_t, 3> body{};
-    status = readExactLocked(body.data(), body.size(), timeout);
+    status = readExactLocked(body.data(), body.size(), deadline);
     if (!status.ok()) {
       return status;
     }
@@ -644,7 +660,7 @@ grpc::Status SerialBus::readWriteSingleRegisterResponseLocked(
   }
 
   std::array<uint8_t, 6> body{};
-  status = readExactLocked(body.data(), body.size(), timeout);
+  status = readExactLocked(body.data(), body.size(), deadline);
   if (!status.ok()) {
     return status;
   }
@@ -681,17 +697,16 @@ grpc::Status SerialBus::readWriteSingleRegisterResponseLocked(
 }
 
 grpc::Status SerialBus::readWriteSingleCoilResponseLocked(
-    uint8_t expectedDeviceId, uint16_t expectedAddress, bool expectedValue) {
-  const auto timeout = std::chrono::milliseconds(config_.read_timeout_ms());
+    Clock::time_point deadline, uint8_t expectedDeviceId, uint16_t expectedAddress, bool expectedValue) {
   std::array<uint8_t, 2> header{};
-  auto status = readExactLocked(header.data(), header.size(), timeout);
+  auto status = readExactLocked(header.data(), header.size(), deadline);
   if (!status.ok()) {
     return status;
   }
   const bool exception = header[1] == static_cast<uint8_t>(kFunctionWriteSingleCoil | 0x80);
   std::array<uint8_t, 6> body{};
   const size_t bodySize = exception ? 3 : 6;
-  status = readExactLocked(body.data(), bodySize, timeout);
+  status = readExactLocked(body.data(), bodySize, deadline);
   if (!status.ok()) {
     return status;
   }
@@ -729,12 +744,12 @@ grpc::Status SerialBus::readWriteSingleCoilResponseLocked(
 }
 
 grpc::Status SerialBus::readWriteMultipleRegistersResponseLocked(
+    Clock::time_point deadline,
     uint8_t expectedDeviceId,
     uint16_t expectedAddress,
     uint16_t expectedQuantity) {
-  const auto timeout = std::chrono::milliseconds(config_.read_timeout_ms());
   std::array<uint8_t, 2> header{};
-  auto status = readExactLocked(header.data(), header.size(), timeout);
+  auto status = readExactLocked(header.data(), header.size(), deadline);
   if (!status.ok()) {
     return status;
   }
@@ -744,7 +759,7 @@ grpc::Status SerialBus::readWriteMultipleRegistersResponseLocked(
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "响应设备地址不匹配");
     }
     std::array<uint8_t, 3> body{};
-    status = readExactLocked(body.data(), body.size(), timeout);
+    status = readExactLocked(body.data(), body.size(), deadline);
     if (!status.ok()) {
       return status;
     }
@@ -765,7 +780,7 @@ grpc::Status SerialBus::readWriteMultipleRegistersResponseLocked(
   }
 
   std::array<uint8_t, 6> body{};
-  status = readExactLocked(body.data(), body.size(), timeout);
+  status = readExactLocked(body.data(), body.size(), deadline);
   if (!status.ok()) {
     return status;
   }

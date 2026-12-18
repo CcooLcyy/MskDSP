@@ -22,7 +22,7 @@ protected:
   }
 
   ModbusRTU::BlockingPty pty;
-  // 在途阻塞的应答超时需长于排队状态等待上限，同时给真实超时和静默恢复用例留出时间。
+  // 普通事务的应答超时长于排队观测上限，有功事务另按单笔等待上限执行。
   SerialBus bus{pty.Config(2500)};
   ModbusRTU::test::ScheduledBusCases cases{bus, pty};
 };
@@ -47,14 +47,24 @@ TEST_F(ModbusRtuScheduledPtyTest, CloseWaitsForCurrentWriteAndTimeoutReleasesBus
   cases.CloseWaitsForCurrentWriteAndTimeoutReleasesBus();
 }
 
-// 三类持续积压时按 8、8、2 调度，普通读写共享原顺序，空类不阻塞剩余事务。
-TEST_F(ModbusRtuScheduledPtyTest, AgcBurstsReserveTurnsForFeedbackAndNormalTraffic) {
-  cases.AgcBurstsReserveTurnsForFeedbackAndNormalTraffic();
+// 直连串口排队的重试写先于首写，全部控制写均先于反馈，连续超过八笔不插入普通请求。
+TEST_F(ModbusRtuScheduledPtyTest, RetriesAndWritesPrecedeAllReadsWithoutQuotas) {
+  cases.RetriesAndWritesPrecedeAllReadsWithoutQuotas();
 }
 
-// 直连串口优先选择排队的首次回读，补读共用反馈额度，在途补读不被抢占。
-TEST_F(ModbusRtuScheduledPtyTest, FirstFeedbackPrecedesQueuedFollowUpsWithinSharedQuota) {
-  cases.FirstFeedbackPrecedesQueuedFollowUpsWithinSharedQuota();
+// 直连串口优先处理首读，补读仍优先于普通读写，已在途补读不被抢占。
+TEST_F(ModbusRtuScheduledPtyTest, FirstFeedbackThenFollowUpsPrecedeNormalTraffic) {
+  cases.FirstFeedbackThenFollowUpsPrecedeNormalTraffic();
+}
+
+// 直连串口空闲、等待写重试及等待回读期间仍按任务阶段调度，最后一笔结束后恢复普通读写。
+TEST_F(ModbusRtuScheduledPtyTest, AgcTasksHoldThePortAcrossRetryAndFeedbackGaps) {
+  cases.AgcTasksHoldThePortAcrossRetryAndFeedbackGaps();
+}
+
+// 直连串口关闭等待未确认的写放弃和最后一个反馈任务释放，不能只看在途帧。
+TEST_F(ModbusRtuScheduledPtyTest, CloseWaitsForAbandonedWriteAndFinalFeedback) {
+  cases.CloseWaitsForAbandonedWriteAndFinalFeedback();
 }
 
 // 替换旧设点可撤销未提交的控制和反馈，不能中断已提交控制或普通写，控制超时后继续放行。
@@ -72,7 +82,7 @@ TEST_F(ModbusRtuScheduledPtyTest, NewControlAndManualWriteInvalidateObsoleteFeed
   cases.NewControlAndManualWriteInvalidateObsoleteFeedback();
 }
 
-// 验证：业务标记与读写方向不符时归入普通队列，不得占用控制或回读额度。
+// 验证：业务标记与读写方向不符时归入普通队列，不计入控制或回读统计。
 TEST_F(ModbusRtuScheduledPtyTest, MismatchedPriorityStaysInNormalQueue) {
   cases.MismatchedPriorityStaysInNormalQueue();
 }
@@ -96,6 +106,8 @@ TEST_F(ModbusRtuScheduledPtyTest, OtherPortAndSharedOpenDoNotWaitForInFlightResp
   ModbusRTU::test::ReleaseBeforeJoin cleanup{pty};
   calls[0] = std::async(std::launch::async, [&] { return read(bus, 0); });
   ASSERT_TRUE(pty.WaitForCalls(1));
+  auto task = bus.beginAgcWrite();
+  ASSERT_TRUE(task);
   calls[1] = std::async(std::launch::async, [&] { return bus.Open(); });
   calls[2] = std::async(std::launch::async, [&] { return read(second, 1); });
   const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -137,4 +149,51 @@ TEST(ModbusRtuSerialBusTest, AppendCrcAppendsLowHighBytes) {
 TEST(ModbusRtuSerialBusTest, AppendCrcIgnoresNullPointer) {
   SerialBus::appendCrc(nullptr);
   SUCCEED();
+}
+
+// 有功反馈分段到达时，帧头不能为正文重新争取一秒；同口普通轮询仍可等待超过一秒。
+TEST(ModbusRtuSerialBusTest, AgcFeedbackUsesOneDeadlineAcrossHeaderAndBody) {
+  using namespace std::chrono_literals;
+  ModbusRTU::ScopedPseudoTty pty;
+  ASSERT_TRUE(pty.ok()) << pty.error();
+  SerialBus bus(ModbusRTU::MakePtySerialConfig(pty));
+  ASSERT_TRUE(bus.Open().ok());
+  uint16_t value = 0;
+  auto poll = std::async(std::launch::async, [&] { return bus.ReadInputRegister({7, "普通轮询"}, 30, &value); });
+  std::vector<uint8_t> request;
+  ASSERT_TRUE(pty.readExact(&request, 8, 1000));
+  EXPECT_EQ(poll.wait_for(1150ms), std::future_status::timeout);
+  ASSERT_TRUE(pty.writeAll(ModbusRTU::ScheduledBusTestAccess::RtuReply(request, {42})));
+  ASSERT_TRUE(poll.get().ok());
+  ASSERT_EQ(value, 42u);
+
+  auto feedback = std::async(std::launch::async, [&] {
+    return bus.ReadInputRegister({7, "有功反馈", {}, ModbusRTU::BusPriority::AgcFeedback}, 30, &value);
+  });
+  ASSERT_TRUE(pty.readExact(&request, 8, 1000));
+  ASSERT_EQ(feedback.wait_for(650ms), std::future_status::timeout);
+  ASSERT_TRUE(pty.writeAll({7, 4, 2}));
+  EXPECT_EQ(feedback.wait_for(700ms), std::future_status::ready);
+  EXPECT_EQ(feedback.get().error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+  EXPECT_EQ(value, 42u);
+  EXPECT_EQ(bus.config().read_timeout_ms(), 3000u);
+}
+
+// 有功写无应答时，长超时封顶一秒，较短的现场超时不延长。
+TEST(ModbusRtuSerialBusTest, AgcWriteTimeoutPreservesShorterSetting) {
+  using namespace std::chrono_literals;
+  for (const uint32_t configuredMs : {3000u, 500u}) {
+    ModbusRTU::ScopedPseudoTty pty;
+    ASSERT_TRUE(pty.ok()) << pty.error();
+    SerialBus bus(ModbusRTU::MakePtySerialConfig(pty, configuredMs));
+    ASSERT_TRUE(bus.Open().ok());
+    auto write = std::async(std::launch::async, [&] {
+      return bus.WriteSingleRegister({7, "控制写", {}, ModbusRTU::BusPriority::AgcControl}, 20, 42);
+    });
+    std::vector<uint8_t> request;
+    ASSERT_TRUE(pty.readExact(&request, 8, 1000));
+    EXPECT_EQ(write.wait_for(configuredMs == 3000u ? 1500ms : 850ms), std::future_status::ready);
+    EXPECT_EQ(write.get().error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+    EXPECT_EQ(bus.config().read_timeout_ms(), configuredMs);
+  }
 }

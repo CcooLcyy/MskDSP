@@ -29,13 +29,24 @@
 
 namespace AGC {
 
-// 只平移本轮和成员发布的单调时钟记录，仍由正常控制路径处理到期和去重。
+// 平移本轮观察和成员发布记录，仍由正常控制路径处理到期和去重。
 struct GroupManagerTestAccess {
   static void AdvanceSetpointTime(GroupManager &manager, const char *name, std::chrono::seconds elapsed) {
     std::lock_guard lock(manager.mu_);
     auto &group = manager.groupsByName_.at(name);
     group.powerFeedback.startedAt -= elapsed;
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    for (auto &member : group.powerFeedback.members) {
+      if (member.sentAtMs > 0) member.sentAtMs -= elapsedMs;
+      if (member.observedAtMs > 0) member.observedAtMs -= elapsedMs;
+      if (member.beforeAtMs > 0) member.beforeAtMs -= elapsedMs;
+    }
     for (auto &publishedAt : group.lastMemberSetpointPublishedAt) publishedAt -= elapsed;
+  }
+
+  static size_t ReceivedFeedback(GroupManager &manager, const char *name) {
+    std::lock_guard lock(manager.mu_);
+    return manager.groupsByName_.at(name).powerFeedback.received;
   }
 };
 
@@ -936,6 +947,49 @@ TEST(AgcGroupManagerTest, RollingPowerQualityUsesSampleAgeAndRecoversOnFreshEqua
   }
 }
 
+// 验证：第 45 秒的新实测可计入本轮并滚动汇总，已失效的调节前余量不能用于补偿。
+TEST(AgcGroupManagerTest, LateFreshFeedbackUpdatesTotalsWithoutReusingExpiredHeadroom) {
+  using namespace std::chrono_literals;
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-late-fresh-feedback";
+  auto request = MakeGroupReq(kGroup);
+  request.mutable_config()->mutable_outputs()->mutable_p_total_error()->set_tag("P_ERROR");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto connId = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, connId, 1));
+  auto stamp = MeasurementTimeMs() - 100;
+  PublishDoublePoint(&state, connId, "INV1_P_MEAS", 40, stamp);
+  PublishDoublePoint(&state, connId, "INV2_P_MEAS", 35, stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 75));
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, connId, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  const auto first = state.GetPublishedUpdates(connId, "INV1_P_SET");
+  const auto second = state.GetPublishedUpdates(connId, "INV2_P_SET");
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(second.size(), 1u);
+  AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 45s);
+  DeliverPowerSample(state, first.front(), 25, &stamp);
+  ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_ERROR", 15, DataCenterProto::QUALITY_GOOD));
+  EXPECT_EQ(AGC::GroupManagerTestAccess::ReceivedFeedback(manager, kGroup), 1u);
+  DeliverPowerSample(state, second.front(), 40, &stamp);
+  ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 65, DataCenterProto::QUALITY_GOOD));
+  ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_ERROR", 10, DataCenterProto::QUALITY_GOOD));
+  EXPECT_EQ(AGC::GroupManagerTestAccess::ReceivedFeedback(manager, kGroup), 2u);
+  const auto errors = state.GetPublishCount(connId, "P_ERROR");
+  DeliverPowerSample(state, second.front(), 40, &stamp);
+  ASSERT_TRUE(WaitForPublishCount(state, connId, "P_ERROR", errors + 1));
+  // 观察期结束后，旧标识下的新实测仍能更新总量，不再计入本轮。
+  AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 20s);
+  DeliverPowerSample(state, second.front(), 45, &stamp);
+  ASSERT_TRUE(WaitForLatestDouble(state, connId, "P_TOTAL", 70));
+  EXPECT_EQ(AGC::GroupManagerTestAccess::ReceivedFeedback(manager, kGroup), 0u);
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+  EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
+}
+
 // 验证：成员设点独立关联，混合量测只更新总量，持续停滞后才补偿，普通新量测确认恢复后撤回。
 TEST(AgcGroupManagerTest, TaggedPowerRepliesRollMeasurementsAndRecoverWithoutBlindRetries) {
   FakeDataCenterState state;
@@ -1257,13 +1311,17 @@ TEST(AgcGroupManagerTest, AbsoluteSetpointRefreshRespectsGroupIntervalAndFeedbac
     EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
     AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 25s);
     ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
+    EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
+    // 已过 35 秒时仍在观察，第 65 秒可检查到期的同值刷新。
+    AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 30s);
+    ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
     EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), interval == 5 ? 2u : 1u);
     if (interval == 90) {
-      AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 55s);
+      AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 25s);
       ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
       ASSERT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 2u);
-      // 刷新成功后，下一轮观察结束时距上次发布只有 35 秒。
-      AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 35s);
+      // 刷新成功后，下一轮观察结束时距上次发布只有 65 秒。
+      AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, 65s);
       ASSERT_EQ(command(75), DataCenterProto::COMMAND_ACCEPTED);
       EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 2u);
     }

@@ -123,9 +123,11 @@ private:
     std::optional<PowerRead> powerRead;
     // 仅同一来源的新绝对设点可以撤销尚未提交的事务。
     std::stop_source superseded{std::nostopstate};
-    // 重试和补读必须让位于该连接的下一条命令，不能用此信号取消首次增量写。
+    // 重试和回读必须让位于该连接的下一条命令，不能用此信号取消首次增量写。
     std::stop_source followUps{std::nostopstate};
     std::chrono::steady_clock::time_point received = std::chrono::steady_clock::now();
+    // 只为写线程实际取出的设点登记任务，不能让排在普通写后面的设点反过来阻塞普通写。
+    std::unique_ptr<AgcTask> task{};
   };
 
   class LatestCommandQueue {
@@ -135,7 +137,7 @@ private:
         : latestTokenByTag_(std::move(history)) {}
 
     bool Push(PendingWriteCommand command);
-    bool WaitPop(std::stop_token stopToken, PendingWriteCommand* out);
+    bool WaitPop(std::stop_token stopToken, PendingWriteCommand* out, Bus* bus = nullptr);
     void Close(bool discardPending);
     std::stop_source CurrentFollowUps() const;
     uint64_t replacedCount() const;
@@ -209,6 +211,7 @@ private:
     DataCenterProto::AgcPowerFeedback feedback;
     std::string writeTag;
     uint64_t writeOrder = 0;
+    std::chrono::steady_clock::time_point acknowledgedAt;
     std::chrono::steady_clock::time_point expires;
     std::stop_token superseded;
     std::stop_source firstRead{std::nostopstate};

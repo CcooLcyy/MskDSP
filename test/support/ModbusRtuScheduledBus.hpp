@@ -54,7 +54,7 @@ struct ScheduledBusTestAccess {
 
   static bool WaitForPriorityWaiters(ScheduledBus &bus, size_t controls, size_t feedback, size_t normal) {
     return WaitForQueue(bus, [&] {
-      return bus.controlQueue_.waiters.size() == controls &&
+      return bus.controlQueue_.waiters.size() + bus.retryWaiters_.size() == controls &&
              bus.feedbackQueue_.waiters.size() + bus.followUpWaiters_.size() == feedback &&
              bus.normalQueue_.waiters.size() == normal;
     });
@@ -103,9 +103,11 @@ public:
     cv_.notify_all();
   }
 
-  void TimeoutNext() {
+  // 重新指定模拟超时区间，从下一笔新提交的请求开始连续超时。
+  void TimeoutNext(size_t count = 1) {
     std::lock_guard lock(mu_);
     timeoutIndex_ = frames_.size() + 1;
+    timeoutCount_ = count;
   }
 
   // 在放行前设置读回值，后续应答沿用，直到下一次修改。
@@ -158,7 +160,8 @@ protected:
     const auto &[port, request] = frames_.at(index - 1);
     --active_;
     --activeByPort_[port];
-    return {ready, index == timeoutIndex_, request, registers_};
+    const bool timeout = index >= timeoutIndex_ && index - timeoutIndex_ < timeoutCount_;
+    return {ready, timeout, request, registers_};
   }
 
 private:
@@ -172,6 +175,7 @@ private:
   size_t peakPerPort_ = 0;
   size_t released_ = 0;
   size_t timeoutIndex_ = 0;
+  size_t timeoutCount_ = 0;
   bool releasedAll_ = false;
 };
 

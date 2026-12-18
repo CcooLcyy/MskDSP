@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +34,8 @@ struct MqttBusTestAccess : ScheduledBusTestAccess {
 struct BlockingMqtt : BlockingRtu {
   std::shared_ptr<MQTTManagerProto::MockMQTTManagerServiceStub> stub =
       std::make_shared<MQTTManagerProto::MockMQTTManagerServiceStub>();
+  // 同步测试可在发起请求前指定本次 RPC 与远端串口任务的预期超时。
+  std::optional<uint32_t> expectedTimeoutMs;
 
   BlockingMqtt() {
     using ::testing::_;
@@ -40,6 +43,10 @@ struct BlockingMqtt : BlockingRtu {
         .WillRepeatedly([this](grpc::ClientContext *, const MQTTManagerProto::RequestAndWaitRequest &request,
                                MQTTManagerProto::RequestAndWaitResponse *response) -> grpc::Status {
           const auto payload = boost::json::parse(request.payload());
+          if (expectedTimeoutMs) {
+            EXPECT_EQ(request.timeout_ms(), *expectedTimeoutMs);
+            EXPECT_EQ(payload.as_object().at("taskTimeout").to_number<uint32_t>(), *expectedTimeoutMs);
+          }
           std::vector<uint8_t> frame;
           if (!MqttBusTestAccess::Decode(payload.as_object(), frame) || frame.size() < 8) {
             return {grpc::StatusCode::INVALID_ARGUMENT, "测试收到无效的 RTU 请求"};

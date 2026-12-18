@@ -606,8 +606,37 @@ TEST(AgcControlTest, FreshFeedbackRequiresCurrentTokenAndMonotonicSourceTime) {
   sample.set_ts_ms(1003);
   ASSERT_TRUE(observation.Accept(sample, 5, Decimal(26), 1010));
   EXPECT_FALSE(observation.stationary);
-  sample.set_ts_ms(31001);
-  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(26), 31001));
+  // 指令发出超过 30 秒仍可接收新样本，但已满 30 秒的实测不能计入或参与判稳。
+  sample.set_ts_ms(1004);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(26), 31004));
+  sample.set_ts_ms(31004);
+  ASSERT_TRUE(observation.Accept(sample, 5, Decimal(26), 31004));
+  EXPECT_FALSE(observation.stationary);
+  sample.set_ts_ms(32004);
+  ASSERT_TRUE(observation.Accept(sample, 5, Decimal(26), 32004, 1000));
+  EXPECT_FALSE(observation.stationary);
+  sample.set_ts_ms(32005);
+  ASSERT_TRUE(observation.Accept(sample, 5, Decimal(26), 32005, 1000));
+  EXPECT_TRUE(observation.stationary);
+  // 收到新样本不续期，本轮标识在成员发布满 60 秒时失效。
+  sample.set_ts_ms(60999);
+  ASSERT_TRUE(observation.Accept(sample, 5, Decimal(26), 60999));
+  sample.set_ts_ms(61000);
+  EXPECT_FALSE(observation.Accept(sample, 5, Decimal(26), 61000));
+  EXPECT_EQ(observation.observedAtMs, 60999);
+}
+
+// 验证：本轮未改写的成员在观察后半段仍可提供新实测，过期的上一笔不能证明出力稳定。
+TEST(AgcControlTest, UnchangedMemberRequiresFreshSamplesDuringExtendedObservation) {
+  AGC::PowerObservation member;
+  member.originalKw = Decimal(25);
+  member.sentAtMs = 1000;
+  ASSERT_TRUE(member.ObserveUnchanged(Decimal(20), 1001, 1001));
+  ASSERT_TRUE(member.ObserveUnchanged(Decimal(20), 31001, 31001));
+  EXPECT_FALSE(member.stationary);
+  ASSERT_TRUE(member.ObserveUnchanged(Decimal(20), 31002, 31002));
+  EXPECT_TRUE(member.stationary);
+  EXPECT_FALSE(member.ObserveUnchanged(Decimal(20), 61000, 61000));
 }
 
 // 验证：150 台实测短缺 75 kW 时，不依据额定容量或仍在变化的样本盲目追加，只使用新鲜实测余量。

@@ -331,6 +331,8 @@ grpc::Status MqttBus::sendFrame(Transaction &transaction, BusTarget target,
   auto status = transaction.acquire(target, frame[1]);
   if (!status.ok()) return status;
 
+  // 以调度器确认的类别为准，远端任务与本次 RPC 使用同一超时，不改共享端口配置。
+  const auto timeoutMs = target.responseTimeoutMs(config_.request_timeout_ms());
   const auto token = std::to_string(tokenCounter_.fetch_add(1, std::memory_order_relaxed) + 1);
   boost::json::object requestObj;
   requestObj["token"] = token;
@@ -340,7 +342,7 @@ grpc::Status MqttBus::sendFrame(Transaction &transaction, BusTarget target,
   requestObj["prm"] = 1;
   requestObj["byteTimeout"] = config_.serial_byte_timeout_ms();
   requestObj["frameTimeout"] = config_.serial_frame_timeout_ms();
-  requestObj["taskTimeout"] = config_.request_timeout_ms();
+  requestObj["taskTimeout"] = timeoutMs;
   boost::json::object param;
   param["baudRate"] = config_.serial().baud_rate();
   param["byteSize"] = config_.serial().data_bits();
@@ -359,11 +361,12 @@ grpc::Status MqttBus::sendFrame(Transaction &transaction, BusTarget target,
                                       target.connName, config_.serial_port(), target.deviceId);
   status = transaction.commit(target);
   if (!status.ok()) return status;
-  LOG_INFO("ModbusRTU MQTT UART 请求发送: {}, 类别={}, 串口序号={}, 排队耗时={}微秒, 请求主题={}, 响应主题={}, RTU报文={}",
+  LOG_INFO("ModbusRTU MQTT UART 请求发送: {}, 类别={}, 串口序号={}, 排队耗时={}微秒, 应答超时={}毫秒, 请求主题={}, 响应主题={}, RTU报文={}",
            logContext,
            priorityName(target.priority),
            transaction.order(),
            transaction.waitUs(),
+           timeoutMs,
            reqTopic,
            respTopic,
            bytesToHex(frame));
@@ -371,7 +374,7 @@ grpc::Status MqttBus::sendFrame(Transaction &transaction, BusTarget target,
   status = client_->RequestAndWait(reqTopic,
                                    respTopic,
                                    requestJson,
-                                   config_.request_timeout_ms(),
+                                   timeoutMs,
                                    0,
                                    0,
                                    "token",

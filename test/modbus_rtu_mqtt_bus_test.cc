@@ -16,6 +16,24 @@ using ModbusRTU::BusPriority;
 using ModbusRTU::MqttBusTestAccess;
 using ModbusRTU::test::ReleaseBeforeJoin;
 
+// 验证：只有 AGC 写、重试及反馈读使用一秒上限，保留更短的现场设置和普通请求超时。
+TEST(ModbusRtuBusTargetTest, CapsOnlyAgcResponseTimeout) {
+  ModbusRTU::BusTarget target{1};
+  EXPECT_EQ(target.responseTimeoutMs(0), 0u);
+  EXPECT_EQ(target.responseTimeoutMs(3000), 3000u);
+  for (auto priority : {BusPriority::AgcControl, BusPriority::AgcFeedback}) {
+    target.priority = priority;
+    for (bool repeated : {false, true}) {
+      target.retryWrite = repeated && priority == BusPriority::AgcControl;
+      target.followUpRead = repeated && priority == BusPriority::AgcFeedback;
+      EXPECT_EQ(target.responseTimeoutMs(0), 1000u);
+      EXPECT_EQ(target.responseTimeoutMs(500), 500u);
+      EXPECT_EQ(target.responseTimeoutMs(1000), 1000u);
+      EXPECT_EQ(target.responseTimeoutMs(3000), 1000u);
+    }
+  }
+}
+
 ModbusRTUProto::LinkConfig MakeConfig() {
   ModbusRTUProto::LinkConfig config;
   config.set_conn_name("共享总线");
@@ -65,14 +83,24 @@ TEST_F(ModbusRtuMqttBusTest, CloseWaitsForCurrentWriteAndTimeoutReleasesBus) {
   cases.CloseWaitsForCurrentWriteAndTimeoutReleasesBus();
 }
 
-// 三类持续积压时按 8、8、2 调度，普通读写共享原顺序，空类不阻塞剩余事务。
-TEST_F(ModbusRtuMqttBusTest, AgcBurstsReserveTurnsForFeedbackAndNormalTraffic) {
-  cases.AgcBurstsReserveTurnsForFeedbackAndNormalTraffic();
+// MQTT 串口排队的重试写先于首写，全部控制写均先于反馈，连续超过八笔不插入普通请求。
+TEST_F(ModbusRtuMqttBusTest, RetriesAndWritesPrecedeAllReadsWithoutQuotas) {
+  cases.RetriesAndWritesPrecedeAllReadsWithoutQuotas();
 }
 
-// MQTT 串口优先选择排队的首次回读，补读共用反馈额度，在途补读不被抢占。
-TEST_F(ModbusRtuMqttBusTest, FirstFeedbackPrecedesQueuedFollowUpsWithinSharedQuota) {
-  cases.FirstFeedbackPrecedesQueuedFollowUpsWithinSharedQuota();
+// MQTT 串口优先处理首读，补读仍优先于普通读写，已在途补读不被抢占。
+TEST_F(ModbusRtuMqttBusTest, FirstFeedbackThenFollowUpsPrecedeNormalTraffic) {
+  cases.FirstFeedbackThenFollowUpsPrecedeNormalTraffic();
+}
+
+// MQTT 串口空闲、等待写重试及等待回读期间仍按任务阶段调度，最后一笔结束后恢复普通读写。
+TEST_F(ModbusRtuMqttBusTest, AgcTasksHoldThePortAcrossRetryAndFeedbackGaps) {
+  cases.AgcTasksHoldThePortAcrossRetryAndFeedbackGaps();
+}
+
+// MQTT 串口关闭等待未确认的写放弃和最后一个反馈任务释放，不能只看在途帧。
+TEST_F(ModbusRtuMqttBusTest, CloseWaitsForAbandonedWriteAndFinalFeedback) {
+  cases.CloseWaitsForAbandonedWriteAndFinalFeedback();
 }
 
 // 替换旧设点可撤销未提交的控制和反馈，不能中断已提交控制或普通写，控制超时后继续放行。
@@ -90,7 +118,7 @@ TEST_F(ModbusRtuMqttBusTest, NewControlAndManualWriteInvalidateObsoleteFeedback)
   cases.NewControlAndManualWriteInvalidateObsoleteFeedback();
 }
 
-// 验证：业务标记与读写方向不符时归入普通队列，不得占用控制或回读额度。
+// 验证：业务标记与读写方向不符时归入普通队列，不计入控制或回读统计。
 TEST_F(ModbusRtuMqttBusTest, MismatchedPriorityStaysInNormalQueue) {
   cases.MismatchedPriorityStaysInNormalQueue();
 }
@@ -121,8 +149,10 @@ TEST_F(ModbusRtuMqttBusTest, SixPortsAdvanceIndependentlyWithTwentyFiveDevicesEa
   for (auto &busPtr : buses) {
     workers.push_back(std::async(std::launch::async, [port = busPtr.get()] {
       for (uint8_t id = 1; id <= devices; ++id) {
+        auto task = port->beginAgcWrite();
         auto status = port->WriteSingleRegister({id, "有功设点", {}, BusPriority::AgcControl}, 20, id);
         if (!status.ok()) return status;
+        task->beginFeedback();
         uint16_t measured = 0;
         status = port->ReadInputRegister({id, "有功量测", {}, BusPriority::AgcFeedback}, 30, &measured);
         if (!status.ok()) return status;
@@ -172,6 +202,38 @@ TEST_F(ModbusRtuMqttBusTest, SixPortsAdvanceIndependentlyWithTwentyFiveDevicesEa
     EXPECT_EQ(MqttBusTestAccess::Submitted(*buses[i], BusPriority::AgcControl), writes);
     EXPECT_EQ(MqttBusTestAccess::Submitted(*buses[i], BusPriority::AgcFeedback), feedback);
     EXPECT_EQ(MqttBusTestAccess::Submitted(*buses[i], BusPriority::Normal), reads);
+  }
+}
+
+// 同一远端口的控制写、重试、反馈读均限制在一秒，更短的配置及后续普通读写沿用原值。
+TEST_F(ModbusRtuMqttBusTest, AgcTaskAndRpcTimeoutsAreCappedPerRequest) {
+  mqtt.ReleaseAll();
+  for (const uint32_t configuredMs : {3000u, 500u}) {
+    auto config = MakeConfig();
+    config.set_request_timeout_ms(configuredMs);
+    ModbusRTU::MqttBus port(config, &client);
+    ASSERT_TRUE(port.Open().ok());
+
+    mqtt.expectedTimeoutMs = configuredMs == 3000u ? 1000u : 500u;
+    auto task = port.beginAgcWrite();
+    ASSERT_NE(task, nullptr);
+    ModbusRTU::BusTarget control{7, "有功设点", {}, BusPriority::AgcControl};
+    uint64_t order = 0;
+    control.transactionOrder = &order;
+    mqtt.TimeoutNext();
+    EXPECT_EQ(port.WriteSingleRegister(control, 20, 42).error_code(), grpc::StatusCode::DEADLINE_EXCEEDED);
+    ASSERT_NE(order, 0u);
+    control.expectedWriteOrder = order;
+    control.retryWrite = true;
+    ASSERT_TRUE(port.WriteSingleRegister(control, 20, 42).ok());
+    task->beginFeedback();
+    uint16_t value = 0;
+    ASSERT_TRUE(port.ReadInputRegister({7, "反馈", {}, BusPriority::AgcFeedback}, 30, &value).ok());
+    task.reset();
+
+    mqtt.expectedTimeoutMs = configuredMs;
+    EXPECT_TRUE(port.ReadHoldingRegister({7, "普通轮询"}, 31, &value).ok());
+    EXPECT_TRUE(port.WriteSingleRegister({7, "手动写"}, 20, 13).ok());
   }
 }
 }  // 命名空间结束

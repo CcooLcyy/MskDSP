@@ -1794,9 +1794,9 @@ void GroupManager::expirePowerFeedbackLocked(GroupRuntime *group) {
   auto &feedback = group->powerFeedback;
   if (!feedback.published || feedback.closed || !feedback.Expired()) return;
   if (feedback.Tracking(group->controlRevision)) {
-    LOG_INFO("AGC 有功反馈观察超时: group_name={}, 已发布={}, 已反馈={}, 缺失={}, 待撤回补偿={}",
+    LOG_INFO("AGC 有功反馈观察超时: group_name={}, 已发布={}, 已反馈={}, 缺失={}, 待撤回补偿={}, 观察期秒={}",
              group->config.group_name(), feedback.published, feedback.received,
-             feedback.published - feedback.received, feedback.outstanding);
+             feedback.published - feedback.received, feedback.outstanding, kPowerObservationWindow.count());
     group->lastControlTickAt = {};
   } else if (feedback.revision == group->controlRevision) {
     LOG_DEBUG("AGC 有功关联窗口结束，未收到配对反馈，沿用原控制路径: group_name={}, 已发布={}",
@@ -2106,9 +2106,9 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
       auto &observation = round.members[idx];
       const bool first = observation.observedAtMs == 0;
       const auto measured = engineeringValue(member.p_meas(), raw);
-      const bool fresh = good && measured && FreshPowerSample(sourceTs, nowMs, validityMs) && !round.Expired();
-      if (marked && fresh && measurement->second.size() == 1 &&
-          observation.Accept(update, g->connId, *measured, nowMs)) {
+      const bool observing = good && measured && !round.Expired();
+      if (marked && observing && measurement->second.size() == 1 &&
+          observation.Accept(update, g->connId, *measured, nowMs, validityMs)) {
         const auto &programmed = g->publishedMemberTargetKw[idx];
         if (member.has_p_set() && member.p_set().mode() != AGCProto::VALUE_MODE_DELTA) {
           const bool alreadyInvalid = observation.invalidWriteGrid;
@@ -2139,10 +2139,10 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
           g->directResolvedDesiredTotalKw = round.desiredTotalKw;
         }
         changed = true;
-      } else if (!marked && fresh && update.src_conn_id() != 0 && !update.src_tag().empty() &&
+      } else if (!marked && observing && update.src_conn_id() != 0 && !update.src_tag().empty() &&
                  (observation.sourceConnId == 0 || (observation.sourceConnId == update.src_conn_id() &&
                                                    observation.sourceTag == update.src_tag())) &&
-                 observation.ObserveUnchanged(*measured, sourceTs, nowMs)) {
+                 observation.ObserveUnchanged(*measured, sourceTs, nowMs, validityMs)) {
         observation.sourceConnId = update.src_conn_id();
         observation.sourceTag = update.src_tag();
         changed |= round.Tracking(g->controlRevision);
@@ -2638,7 +2638,7 @@ bool GroupManager::handlePowerFeedbackTick(const std::string &groupName, bool te
     // 滚动总量允许显示上次实测，失效、缺测、异源时必须同时传递不确定品质，
     // 更不能把缺测按零出力解释或据此认为受限设备已恢复。
     const auto nowMs = measurementNowMs();
-    constexpr auto windowMs = std::chrono::duration_cast<std::chrono::milliseconds>(kPowerObservationWindow).count();
+    constexpr auto windowMs = std::chrono::duration_cast<std::chrono::milliseconds>(kPowerControlEvidenceWindow).count();
     controlValidUntilMs = nowMs + windowMs;
     for (size_t i = 0; i < group.memberMeasurementValidity.size(); ++i) {
       const auto &member = config.members(static_cast<int>(i));

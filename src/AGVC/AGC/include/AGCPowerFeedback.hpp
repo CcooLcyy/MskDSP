@@ -11,8 +11,9 @@
 
 namespace AGC {
 
-// 与 RTU 后续关联轮询的窗口一致。源时标判断样本先后，单调时钟为等待兜底。
-inline constexpr auto kPowerObservationWindow = std::chrono::seconds(30);
+// 串口排队可能跨越一轮采集。设点标识和组观察期允许等待 60 秒，不放宽实测时效。
+inline constexpr auto kPowerObservationWindow = std::chrono::seconds(60);
+inline constexpr auto kPowerControlEvidenceWindow = std::chrono::seconds(30);
 // 总实测允许跨一轮慢速抄读。此窗口不延长调节证据、关联标识或控制轮次。
 inline constexpr auto kPowerTotalWindow = std::chrono::seconds(120);
 
@@ -24,7 +25,7 @@ inline bool WithinPowerWindow(int64_t timestampMs, int64_t nowMs, uint32_t valid
 }
 
 inline bool FreshPowerSample(int64_t timestampMs, int64_t nowMs, uint32_t validityMs = 0) {
-  return WithinPowerWindow(timestampMs, nowMs, validityMs, kPowerObservationWindow);
+  return WithinPowerWindow(timestampMs, nowMs, validityMs, kPowerControlEvidenceWindow);
 }
 
 inline bool FreshPowerTotalSample(int64_t timestampMs, int64_t nowMs, uint32_t validityMs = 0) {
@@ -68,11 +69,20 @@ struct PowerObservation {
   bool interrupted{false};
   bool adjustmentConfirmed{false};
 
+  // 标识按设点发布时间到期。调节使用的样本另按各自源时标和成员有效期判定。
+  bool CanObserve(int64_t timestampMs, int64_t nowMs, uint32_t validityMs) const {
+    return WithinPowerWindow(sentAtMs, nowMs, 0, kPowerObservationWindow) &&
+           FreshPowerSample(timestampMs, nowMs, validityMs) && timestampMs > observedAtMs;
+  }
+
+  bool RepeatedFreshValue(const Decimal &measured, int64_t nowMs, uint32_t validityMs) const {
+    return !interrupted && measured == observedKw && FreshPowerSample(observedAtMs, nowMs, validityMs);
+  }
+
   // 本轮没有改写的成员必须有轮次开始后的实测，不能拿上一轮缓存凑出整组偏差。
-  bool ObserveUnchanged(const Decimal &measured, int64_t timestampMs, int64_t nowMs) {
-    if (!token.empty() || sentAtMs <= 0 || timestampMs <= sentAtMs ||
-        timestampMs <= observedAtMs || !FreshPowerSample(timestampMs, nowMs)) return false;
-    stationary = measured == originalKw || (!interrupted && observedAtMs > 0 && measured == observedKw);
+  bool ObserveUnchanged(const Decimal &measured, int64_t timestampMs, int64_t nowMs, uint32_t validityMs = 0) {
+    if (!token.empty() || timestampMs <= sentAtMs || !CanObserve(timestampMs, nowMs, validityMs)) return false;
+    stationary = measured == originalKw || RepeatedFreshValue(measured, nowMs, validityMs);
     interrupted = false;
     observedAtMs = timestampMs;
     observedKw = measured;
@@ -80,13 +90,12 @@ struct PowerObservation {
   }
 
   bool Accept(const DataCenterProto::PointUpdate &update, uint32_t groupId,
-              const Decimal &measured, int64_t nowMs) {
+              const Decimal &measured, int64_t nowMs, uint32_t validityMs = 0) {
     if (!update.has_agc_feedback() || update.dst_conn_id() != groupId ||
         update.quality() != DataCenterProto::QUALITY_GOOD ||
         (update.has_quality_flags() && update.quality_flags() != 0) ||
         update.src_conn_id() == 0 || update.src_tag().empty() ||
-        !FreshPowerSample(sentAtMs, nowMs) || update.ts_ms() > nowMs ||
-        update.ts_ms() < sentAtMs || update.ts_ms() <= observedAtMs ||
+        !CanObserve(update.ts_ms(), nowMs, validityMs) || update.ts_ms() < sentAtMs ||
         update.ts_ms() <= beforeAtMs) {
       return false;
     }
@@ -103,7 +112,7 @@ struct PowerObservation {
     routeRevision = feedback.route_revision();
     sourceConnId = update.src_conn_id();
     sourceTag = update.src_tag();
-    stationary = !interrupted && observedAtMs > 0 && measured == observedKw;
+    stationary = RepeatedFreshValue(measured, nowMs, validityMs);
     interrupted = false;
     observedAtMs = update.ts_ms();
     observedKw = measured;

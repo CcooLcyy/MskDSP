@@ -21,6 +21,45 @@ bool cancelled(const BusTarget& target) {
 
 }  // 匿名命名空间结束
 
+// 一个任务对应一台设备的本次设点。只在登记、切换阶段和退出时持有串口锁。
+class ScheduledBus::ActiveAgcTask final : public AgcTask {
+public:
+  explicit ActiveAgcTask(ScheduledBus &bus) : bus_(bus) {
+    std::lock_guard lock(bus_.mu_);
+    ++bus_.activeWrites_;
+  }
+
+  ActiveAgcTask(const ActiveAgcTask &) = delete;
+  ActiveAgcTask &operator=(const ActiveAgcTask &) = delete;
+
+  void beginFeedback() override {
+    std::lock_guard lock(bus_.mu_);
+    if (feedback_) return;
+    feedback_ = true;
+    --bus_.activeWrites_;
+    ++bus_.activeFeedback_;
+    bus_.wakeNextLocked();
+  }
+
+  ~ActiveAgcTask() override {
+    std::lock_guard lock(bus_.mu_);
+    if (feedback_) {
+      --bus_.activeFeedback_;
+    } else {
+      --bus_.activeWrites_;
+    }
+    bus_.wakeNextLocked();
+  }
+
+private:
+  ScheduledBus &bus_;
+  bool feedback_ = false;
+};
+
+std::unique_ptr<AgcTask> ScheduledBus::beginAgcWrite() {
+  return std::make_unique<ActiveAgcTask>(*this);
+}
+
 std::string_view ScheduledBus::priorityName(BusPriority priority) {
   if (priority == BusPriority::AgcControl) return "有功控制";
   if (priority == BusPriority::AgcFeedback) return "有功反馈";
@@ -42,7 +81,9 @@ grpc::Status ScheduledBus::ensureOpenLocked() {
 
 void ScheduledBus::Close() {
   std::unique_lock lock(mu_);
-  drained_.wait(lock, [this] { return !inFlight_ && waitingReads_ == 0 && waitingWrites_ == 0; });
+  drained_.wait(lock, [this] {
+    return !inFlight_ && !granted_ && !waitingReads_ && !waitingWrites_ && !activeWrites_ && !activeFeedback_;
+  });
   // 直连串口自动重置后仍可能需要释放面板灯位。
   closeTransportLocked();
   opened_ = false;
@@ -73,11 +114,9 @@ grpc::Status ScheduledBus::Transaction::acquire(BusTarget& target, uint8_t funct
     lock.unlock();
     return bus_.cancelledBeforeSend(target);
   }
-  // 已经通知的节点还未拿回锁时，新请求也必须排队。
-  if (bus_.inFlight_ || bus_.granted_) {
-    queued_ = &bus_.queueFor(target.priority);
-    const bool followUp = target.priority == BusPriority::AgcFeedback && target.followUpRead;
-    auto &queue = followUp ? bus_.followUpWaiters_ : queued_->waiters;
+  // 已授权的请求不能被抢占。即使串口空闲，也不能在写重试和回读的间隙绕过任务阶段。
+  if (bus_.inFlight_ || bus_.granted_ || bus_.blockedByAgcLocked(target.priority)) {
+    auto &queue = bus_.waitersFor(target);
     const auto ticket = queue.emplace(queue.end());
     auto &waiting = read ? bus_.waitingReads_ : bus_.waitingWrites_;
     ++waiting;
@@ -100,7 +139,7 @@ grpc::Status ScheduledBus::Transaction::acquire(BusTarget& target, uint8_t funct
       bus_.wakeNextLocked();
       throw;
     }
-    // 被选中、到期与撤销可能同时发生。未获准或已失效的事务让出机会，不消耗额度。
+    // 被选中、到期与撤销可能同时发生。未获准或已失效的事务让出机会。
     const bool granted = available();
     withdraw();
     if (!granted || cancelled(target)) {
@@ -124,7 +163,6 @@ grpc::Status ScheduledBus::Transaction::commit(const BusTarget& target) {
     lock.unlock();
     return bus_.cancelledBeforeSend(target);
   }
-  if (queued_) ++queued_->served;
   auto& counters = bus_.queueFor(target.priority);
   ++counters.submitted;
   counters.longestWaitUs = std::max(counters.longestWaitUs, waitUs_);
@@ -147,30 +185,37 @@ ScheduledBus::WaitQueue& ScheduledBus::queueFor(BusPriority priority) {
   return normalQueue_;
 }
 
+ScheduledBus::Waiters& ScheduledBus::waitersFor(const BusTarget& target) {
+  if (target.priority == BusPriority::AgcControl && target.retryWrite) return retryWaiters_;
+  if (target.priority == BusPriority::AgcFeedback && target.followUpRead) return followUpWaiters_;
+  return queueFor(target.priority).waiters;
+}
+
+bool ScheduledBus::blockedByAgcLocked(BusPriority priority) const {
+  if (priority == BusPriority::AgcControl) return false;
+  return activeWrites_ != 0 || (priority == BusPriority::Normal && activeFeedback_ != 0);
+}
+
 void ScheduledBus::wakeNextLocked() {
   if (inFlight_ || granted_) return;
-  WaitQueue *const queues[] = {&controlQueue_, &feedbackQueue_, &normalQueue_};
-  const auto grant = [&] {
-    for (auto *queue : queues) {
-      if (queue->served >= queue->quota) continue;
-      // 只在本次授权时选择首读或补读，后来者不能替换已获授权的节点。
-      auto &waiters = queue == &feedbackQueue_ && queue->waiters.empty() ? followUpWaiters_ : queue->waiters;
-      if (waiters.empty()) continue;
-      granted_ = &waiters.front();
-      granted_->notify_one();
-      return true;
-    }
-    return false;
+  const auto grant = [this](Waiters &waiters) {
+    if (waiters.empty()) return false;
+    granted_ = &waiters.front();
+    granted_->notify_one();
+    return true;
   };
-  if (grant()) return;
-  // 所有非空队列的额度已用完，立即开启下一轮。完全空闲时也重置额度。
-  for (auto *queue : queues) queue->served = 0;
-  if (!grant()) drained_.notify_all();
+  // 其他连接的就绪写无需等待本口任务结束。各阶段的最后一个任务切换或退出时会再唤醒。
+  if (grant(retryWaiters_) || grant(controlQueue_.waiters)) return;
+  if (blockedByAgcLocked(BusPriority::AgcFeedback)) return;
+  if (grant(feedbackQueue_.waiters) || grant(followUpWaiters_)) return;
+  if (blockedByAgcLocked(BusPriority::Normal)) return;
+  if (!grant(normalQueue_.waiters)) drained_.notify_all();
 }
 
 grpc::Status ScheduledBus::cancelledBeforeSend(const BusTarget& target) const {
-  LOG_DEBUG("ModbusRTU 撤销未提交事务: {}, conn_name={}, device_id={}, 类别={}, 补读={}, 已到期={}, 预期写序号={}",
-            context_, target.connName, target.deviceId, priorityName(target.priority), target.followUpRead, expired(target), target.expectedWriteOrder);
+  LOG_DEBUG("ModbusRTU 撤销未提交事务: {}, conn_name={}, device_id={}, 类别={}, 重试写={}, 补读={}, 已到期={}, 预期写序号={}",
+            context_, target.connName, target.deviceId, priorityName(target.priority), target.retryWrite,
+            target.followUpRead, expired(target), target.expectedWriteOrder);
   if (target.priority == BusPriority::AgcControl) {
     return {grpc::StatusCode::CANCELLED, "旧有功设点已撤销，未发送串口写请求"};
   }

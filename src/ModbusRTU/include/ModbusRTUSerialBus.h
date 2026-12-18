@@ -55,23 +55,25 @@ private:
   grpc::Status exchange(BusTarget target, const std::vector<uint8_t>& frame, ReadResponse readResponse);
   void enterRecoveryLocked(Clock::time_point txEnd, const grpc::Status& status);
   TimedRead readUntilLocked(uint8_t* data, std::size_t capacity, std::size_t minimum, Clock::time_point deadline);
-  grpc::Status readExactLocked(uint8_t* data,
-                               size_t len,
-                               std::chrono::milliseconds timeout);
+  grpc::Status readExactLocked(uint8_t* data, size_t len, Clock::time_point deadline);
   grpc::Status readResponseLocked(
+      Clock::time_point deadline,
       uint8_t expectedDeviceId,
       uint8_t expectedFunction,
       uint16_t quantity,
       std::vector<uint8_t>* outData);
   grpc::Status readWriteSingleRegisterResponseLocked(
+      Clock::time_point deadline,
       uint8_t expectedDeviceId,
       uint16_t expectedAddress,
       uint16_t expectedValue);
   grpc::Status readWriteSingleCoilResponseLocked(
+      Clock::time_point deadline,
       uint8_t expectedDeviceId,
       uint16_t expectedAddress,
       bool expectedValue);
   grpc::Status readWriteMultipleRegistersResponseLocked(
+      Clock::time_point deadline,
       uint8_t expectedDeviceId,
       uint16_t expectedAddress,
       uint16_t expectedQuantity);
