@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -17,9 +18,12 @@ namespace ModbusRTU {
 class ScheduledBus : public Bus {
   class ActiveAgcTask;
   using Waiters = std::list<std::condition_variable_any>;
-  struct WaitQueue {
+  struct Counters {
     uint64_t submitted = 0;
     int64_t longestWaitUs = 0;
+  };
+  struct FeedbackStage {
+    std::size_t active = 0;
     Waiters waiters;
   };
 
@@ -62,21 +66,22 @@ private:
   virtual void closeTransportLocked() {}
   grpc::Status ensureOpenLocked();
   grpc::Status cancelledBeforeSend(const BusTarget& target) const;
-  WaitQueue& queueFor(BusPriority priority);
+  Counters &countersFor(BusPriority priority);
   Waiters& waitersFor(const BusTarget& target);
-  bool blockedByAgcLocked(BusPriority priority) const;
+  bool blockedByAgcLocked(BusPriority priority, AgcReadStage stage = AgcReadStage::ConfirmedFirst) const;
   void wakeNextLocked();
 
   const std::string context_;
-  // 写线程在准备重试或等待补读时无在途事务，仍保留本口任务阶段。
+  // 写线程处理结果时可能没有帧排队，仍须保留当前阶段，直到该任务切换或退出。
   std::size_t activeWrites_ = 0;
-  std::size_t activeFeedback_ = 0;
-  WaitQueue controlQueue_;
-  WaitQueue feedbackQueue_;
-  WaitQueue normalQueue_;
-  // 重试、补读分别独立排队，统计仍计入有功控制、有功反馈。
+  std::array<FeedbackStage, static_cast<std::size_t>(AgcReadStage::FollowUp) + 1> feedbackStages_;
   Waiters retryWaiters_;
-  Waiters followUpWaiters_;
+  Waiters controlWaiters_;
+  Waiters normalWaiters_;
+  // 不同阶段的提交数和最长等待仍按原有三类统计。
+  Counters controlCounters_;
+  Counters feedbackCounters_;
+  Counters normalCounters_;
   // 通知到重新持锁之间保留已选节点，后来者不能抢走它的机会。
   std::condition_variable_any* granted_ = nullptr;
   std::condition_variable drained_;

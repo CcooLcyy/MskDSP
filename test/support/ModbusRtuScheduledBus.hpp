@@ -21,7 +21,7 @@ struct ScheduledBusTestAccess {
   // 统计只计入真正提交的事务，包含设备超时，不包含排队撤销。
   static uint64_t Submitted(ScheduledBus &bus, BusPriority priority) {
     std::lock_guard lock(bus.mu_);
-    return bus.queueFor(priority).submitted;
+    return bus.countersFor(priority).submitted;
   }
 
   // 只在测试等待超时后使用，避免丢失通知时异步任务在析构阶段继续阻塞。
@@ -54,9 +54,17 @@ struct ScheduledBusTestAccess {
 
   static bool WaitForPriorityWaiters(ScheduledBus &bus, size_t controls, size_t feedback, size_t normal) {
     return WaitForQueue(bus, [&] {
-      return bus.controlQueue_.waiters.size() + bus.retryWaiters_.size() == controls &&
-             bus.feedbackQueue_.waiters.size() + bus.followUpWaiters_.size() == feedback &&
-             bus.normalQueue_.waiters.size() == normal;
+      size_t queuedReads = 0;
+      for (const auto &stage : bus.feedbackStages_) queuedReads += stage.waiters.size();
+      return bus.controlWaiters_.size() + bus.retryWaiters_.size() == controls &&
+             queuedReads == feedback && bus.normalWaiters_.size() == normal;
+    });
+  }
+
+  static bool WaitForNoAgcTask(ScheduledBus &bus) {
+    return WaitForQueue(bus, [&] {
+      return !bus.activeWrites_ && std::none_of(bus.feedbackStages_.begin(), bus.feedbackStages_.end(),
+                                                [](const auto &stage) { return stage.active != 0; });
     });
   }
 

@@ -908,10 +908,12 @@ TEST(AgcGroupManagerTest, CyclicBurstPublishesOnlyLatestTargetAfterCommandInterv
   EXPECT_GE(publishTimes[1] - publishTimes[0], kCommandInterval);
 }
 
-// 验证：写后混合量测按 120 秒判断汇总品质，同值新回读可恢复品质，单笔反馈不触发补偿。
+// 验证：写后汇总按 120 秒判断品质，无标识同值新实测可恢复品质，但不增加反馈计数或触发补偿。
 TEST(AgcGroupManagerTest, RollingPowerQualityUsesSampleAgeAndRecoversOnFreshEqualValue) {
-  for (const auto ageMs : {60'000, 121'000}) {
+  for (const auto &[ageMs, unconfirmed] :
+       {std::pair{60'000, false}, std::pair{121'000, false}, std::pair{121'000, true}}) {
     SCOPED_TRACE(ageMs);
+    SCOPED_TRACE(unconfirmed);
     FakeDataCenterState state;
     GroupManager manager("AGC");
     manager.setDataCenterStub(MakeStub(&state));
@@ -936,11 +938,19 @@ TEST(AgcGroupManagerTest, RollingPowerQualityUsesSampleAgeAndRecoversOnFreshEqua
     const auto quality = ageMs == 60'000 ? DataCenterProto::QUALITY_GOOD : DataCenterProto::QUALITY_UNCERTAIN;
     ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 60, quality));
     ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_ERROR", 15, quality));
+    if (unconfirmed) {
+      // 第二台写应答未确认，回读到与旧样本相同的功率。只有源时标更新。
+      DeliverPowerSample(state, second.front(), 35, &stamp, [](auto &sample) { sample.clear_agc_feedback(); });
+      ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 60, DataCenterProto::QUALITY_GOOD));
+      ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_ERROR", 15, DataCenterProto::QUALITY_GOOD));
+      EXPECT_EQ(AGC::GroupManagerTestAccess::ReceivedFeedback(manager, kGroup), 1u);
+    }
     const auto errors = state.GetPublishCount(connId, "P_ERROR");
     DeliverPowerSample(state, second.front(), 35, &stamp);
     ASSERT_TRUE(WaitForPublishCount(state, connId, "P_ERROR", errors + 1));
     ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_TOTAL", 60, DataCenterProto::QUALITY_GOOD));
     ASSERT_TRUE(WaitForLatestDoubleWithQuality(state, connId, "P_ERROR", 15, DataCenterProto::QUALITY_GOOD));
+    EXPECT_EQ(AGC::GroupManagerTestAccess::ReceivedFeedback(manager, kGroup), 2u);
     ASSERT_TRUE(manager.StopGroup(kGroup).ok());
     EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 1u);
     EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);

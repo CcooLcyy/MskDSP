@@ -2107,6 +2107,14 @@ bool GroupManager::handleUpdateLocked(GroupRuntime *g, const DataCenterProto::Po
       const bool first = observation.observedAtMs == 0;
       const auto measured = engineeringValue(member.p_meas(), raw);
       const bool observing = good && measured && !round.Expired();
+      // 写应答未确认的成员仍可刷新过期的量测。即使数值相同也要重算汇总品质，不补记写后确认。
+      if (!marked && observing && first && !observation.token.empty() && round.Tracking(g->controlRevision) &&
+          sourceTs >= observation.sentAtMs && !FreshPowerTotalSample(validity.sourceTsMs, nowMs, validityMs) &&
+          FreshPowerTotalSample(sourceTs, nowMs, validityMs)) {
+        changed = true;
+        LOG_DEBUG("AGC 无关联实测更新过期样本，重算有功汇总品质: group_name={}, tag={}, 原时标={}, 新时标={}",
+                  g->config.group_name(), tag, validity.sourceTsMs, sourceTs);
+      }
       if (marked && observing && measurement->second.size() == 1 &&
           observation.Accept(update, g->connId, *measured, nowMs, validityMs)) {
         const auto &programmed = g->publishedMemberTargetKw[idx];

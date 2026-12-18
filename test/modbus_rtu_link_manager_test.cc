@@ -106,7 +106,8 @@ public:
     window.expires = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     const auto feed = [&](uint64_t order, int64_t raw, bool priority = false) {
       mgr.acceptSample("A", connId, samples, "power", Decimal20::FromInt64(raw).value(),
-                       Decimal20::FromInt64(10).value(), 1000 + static_cast<int64_t>(order), order, {}, priority);
+                       Decimal20::FromInt64(10).value(), 1000 + static_cast<int64_t>(order), order, {},
+                       priority ? LinkManager::SampleOrigin::ConfirmedWrite : LinkManager::SampleOrigin::Poll);
     };
     feed(9, 50);        // 写前采集的样本可以正常上报，但不能计入本次反馈。
     EXPECT_FALSE(window.followUps.stop_requested());
@@ -1593,7 +1594,7 @@ TEST_F(AgcMqttLinkTest, PowerWriteAndRetryShareDeadlineFromReceipt) {
   EXPECT_EQ(frames[2], frames[1]);
 }
 
-// 验证：同口普通读不能插入写和重试之间，两次超时后立即恢复普通读，故障设备下轮仍可响应。
+// 验证：两次写超时后先读实际功率再恢复普通采集，增量写不重放，未确认的同值实测不带写标识。
 TEST_F(AgcMqttLinkTest, LimitsRetryToOneAbsoluteWriteWithoutBlockingOtherDevices) {
   using namespace std::chrono_literals;
   ASSERT_NO_FATAL_FAILURE(StartPowerLink());
@@ -1611,28 +1612,112 @@ TEST_F(AgcMqttLinkTest, LimitsRetryToOneAbsoluteWriteWithoutBlockingOtherDevices
   ASSERT_EQ(writes.at(2), writes.at(1));
   port.Release();
   ASSERT_TRUE(port.WaitForCalls(4, 1s));
-  const auto frames = port.Frames();
-  EXPECT_EQ(frames.at(3)[0], 8);
-  EXPECT_EQ(frames.at(3)[1], 3);
-  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcFeedback), 0u);
+  EXPECT_EQ(port.Frames().at(3), writes.front());
   port.Release();
-  ASSERT_FALSE(port.WaitForCalls(5, 1800ms));
+  ASSERT_TRUE(port.WaitForCalls(5, 1s));
+  const auto frames = port.Frames();
+  EXPECT_EQ(frames.at(4)[0], 8);
+  EXPECT_EQ(frames.at(4)[1], 3);
+  ASSERT_EQ(state.GetPublishCount(connId, "power"), 2u);
+  const auto updates = state.GetPublishedUpdates(connId, "power");
+  EXPECT_EQ(updates.back().value().decimal_value(), updates.front().value().decimal_value());
+  EXPECT_FALSE(updates.back().has_agc_feedback());
+  EXPECT_EQ(updates.back().quality(), DataCenterProto::QUALITY_GOOD);
+  ModbusRTUProto::LinkInfo link;
+  ASSERT_TRUE(mgr->GetLink("A", &link).ok());
+  EXPECT_FALSE(link.last_error().empty());
+  port.Release();
   port.TimeoutNext();
   state.DeliverUpdate(Command("delta", 5, false));
-  ASSERT_TRUE(port.WaitForCalls(5));
-  EXPECT_EQ(port.Frames().at(4)[5], 5);
+  ASSERT_TRUE(port.WaitForCalls(6));
+  EXPECT_EQ(port.Frames().at(5)[5], 5);
   port.Release();
-  EXPECT_FALSE(port.WaitForCalls(6, 1800ms));
-  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  ASSERT_TRUE(port.WaitForCalls(7));
+  EXPECT_EQ(port.Frames().at(6), frames.front());
+  port.SetReadRegisters({133});
+  port.Release();
+  ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForNoAgcTask(*bus));
+  const auto deltaSamples = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(deltaSamples.size(), 3u);
+  EXPECT_EQ(deltaSamples.back().value().decimal_value(), "14.30000000000000000000");
+  EXPECT_FALSE(deltaSamples.back().has_agc_feedback());
   EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcControl), 3u);
+  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcFeedback), 2u);
+  port.SetReadRegisters({123});
   state.DeliverUpdate(MatchFirstRead(Command("recovered", 30), "30"));
   port.Release(2);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 4, 2s));
+  const auto samples = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(samples.size(), 4u);
+  EXPECT_EQ(samples.back().agc_feedback().token(), "recovered");
+  EXPECT_EQ(port.Frames().at(7)[5], 30);
+  EXPECT_EQ(port.Frames().size(), 9u);
+}
+
+// 验证：直连写未确认也要读配对的显式读块，实测不能继承上次已确认写的关联标识或步长。
+TEST_F(AgcSerialLinkTest, UnconfirmedWriteRefreshesBlockWithoutPreviousFeedback) {
+  using namespace std::chrono_literals;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink(true, 250));
+  auto bus = ModbusRTULinkManagerTestPeer::GetScheduledBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  state.DeliverUpdate(MatchFirstRead(Command("confirmed", 30), "30", true));
+  port.Release(2);
   ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForNoAgcTask(*bus));
+  port.TimeoutNext(2);
+  state.DeliverUpdate(MatchFirstRead(Command("lost", 40), "40", true));
+  port.Release(3);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 3, 4s));
+  ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForNoAgcTask(*bus));
+  const auto frames = port.Frames();
+  ASSERT_EQ(frames.size(), 6u);
+  EXPECT_EQ(frames[4], frames[3]);
+  EXPECT_EQ(frames[5], frames.front());
+  const auto samples = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(samples.size(), 3u);
+  EXPECT_EQ(samples[1].agc_feedback().token(), "confirmed");
+  EXPECT_EQ(samples[2].value().decimal_value(), samples[1].value().decimal_value());
+  EXPECT_GT(samples[2].ts_ms(), samples[1].ts_ms());
+  EXPECT_FALSE(samples[2].has_agc_feedback());
+}
+
+// 验证：写未确认时首读让已确认首读先行，缺测重读让全部首读先行，上送成功后停止且不再重写。
+TEST_F(AgcMqttLinkTest, UnconfirmedWriteRetriesMissingSampleUntilPublished) {
+  using namespace std::chrono_literals;
+  using ModbusRTU::AgcReadStage;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  auto bus = ModbusRTULinkManagerTestPeer::GetScheduledBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  // 同口另一台尚未发起首读，不能妨碍本台写和重试，但应阻止本台提前进入下一阶段。
+  auto other = bus->beginAgcWrite();
+  ASSERT_TRUE(other);
+  other->beginFeedback(AgcReadStage::ConfirmedFirst);
+  state.FailPublishForTag("power");
+  port.TimeoutNext(3);
+  state.DeliverUpdate(Command("lost", 40));
+  port.Release(2);
+  ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForPriorityWaiters(*bus, 0, 1, 0));
+  ASSERT_EQ(port.Frames().size(), 3u);
+  other->beginFeedback(AgcReadStage::UnconfirmedFirst);
+  ASSERT_TRUE(port.WaitForCalls(4));
+  port.Release();
+  ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForPriorityWaiters(*bus, 0, 1, 0));
+  ASSERT_EQ(port.Frames().size(), 4u);
+  other->beginFeedback(AgcReadStage::MissingRetry);
+  port.Release();
+  ASSERT_TRUE(port.WaitForCalls(6));
+  other.reset();
+  EXPECT_EQ(state.GetFailedPublishCount(connId, "power"), 1u);
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  state.AllowPublishForTag("power");
+  port.Release();
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForNoAgcTask(*bus));
   const auto samples = state.GetPublishedUpdates(connId, "power");
   ASSERT_EQ(samples.size(), 2u);
-  EXPECT_EQ(samples.back().agc_feedback().token(), "recovered");
-  EXPECT_EQ(port.Frames().at(5)[5], 30);
-  EXPECT_EQ(port.Frames().size(), 7u);
+  EXPECT_FALSE(samples.back().has_agc_feedback());
+  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcControl), 2u);
+  EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcFeedback), 3u);
 }
 
 // 验证：一台写成功但连续三次读超时后释放本口，普通采集恢复且不能伪造反馈或再次下发。
@@ -1657,6 +1742,60 @@ TEST_F(AgcMqttLinkTest, ThreeMissingReadbacksReleasePortWithoutRewriting) {
   EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
   EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcControl), 1u);
   EXPECT_EQ(ModbusRTU::ScheduledBusTestAccess::Submitted(*bus, ModbusRTU::BusPriority::AgcFeedback), 3u);
+}
+
+// 验证：连续两轮写读均无应答时只限制后续读次数，每轮继续写和重试，读到实测后恢复补读。
+TEST_F(AgcMqttLinkTest, RepeatedMissingPowerLimitsReadsAndRecoversAfterOneSample) {
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  auto bus = ModbusRTULinkManagerTestPeer::GetScheduledBus(*mgr, "A");
+  ASSERT_NE(bus, nullptr);
+  size_t count = 1;
+  const auto run = [&](uint16_t target, size_t reads, bool hasSample) {
+    const auto first = count;
+    count += 2 + reads;
+    port.TimeoutNext(2 + reads - (hasSample ? 1 : 0));
+    state.DeliverUpdate(Command(std::to_string(target), target));
+    port.Release(2 + reads);
+    ASSERT_TRUE(port.WaitForCalls(count));
+    ASSERT_TRUE(ModbusRTU::ScheduledBusTestAccess::WaitForNoAgcTask(*bus));
+    const auto frames = port.Frames();
+    ASSERT_EQ(frames.size(), count);
+    EXPECT_EQ(frames[first][1], 6);
+    EXPECT_EQ(frames[first], frames[first + 1]);
+    for (auto i = first + 2; i < count; ++i) EXPECT_EQ(frames[i], frames.front());
+  };
+  ASSERT_NO_FATAL_FAILURE(run(10, 3, false));
+  ASSERT_NO_FATAL_FAILURE(run(20, 3, false));
+  ASSERT_NO_FATAL_FAILURE(run(30, 1, false));
+  EXPECT_EQ(state.GetPublishCount(connId, "power"), 1u);
+  ASSERT_NO_FATAL_FAILURE(run(40, 1, true));
+  ASSERT_NO_FATAL_FAILURE(run(50, 3, true));
+  const auto samples = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(samples.size(), 3u);
+  EXPECT_FALSE(samples[1].has_agc_feedback());
+  EXPECT_FALSE(samples[2].has_agc_feedback());
+}
+
+// 验证：未确认写的实测请求已发出时收到新目标，旧回包不能作为新功率发布，后续目标照常执行。
+TEST_F(AgcMqttLinkTest, NewTargetDiscardsInFlightUnconfirmedRead) {
+  using namespace std::chrono_literals;
+  ASSERT_NO_FATAL_FAILURE(StartPowerLink());
+  port.TimeoutNext(2);
+  state.DeliverUpdate(Command("old", 40));
+  port.Release(2);
+  ASSERT_TRUE(port.WaitForCalls(4));
+  ASSERT_EQ(port.Frames().at(3)[1], 3);
+  ASSERT_TRUE(DeliverAndWaitForWithdrawal(MatchFirstRead(Command("new", 50), "50")));
+  port.Release(3);
+  ASSERT_TRUE(state.WaitForPublishCount(connId, "power", 2, 2s));
+  const auto frames = port.Frames();
+  ASSERT_EQ(frames.size(), 6u);
+  EXPECT_EQ(frames[4][1], 6);
+  EXPECT_EQ(frames[4][5], 50);
+  EXPECT_EQ(frames[5], frames.front());
+  const auto samples = state.GetPublishedUpdates(connId, "power");
+  ASSERT_EQ(samples.size(), 2u);
+  EXPECT_EQ(samples.back().agc_feedback().token(), "new");
 }
 
 // 验证：同连接新写接替旧补读时普通请求不能插队，重复快照不取消补读，同值两次后恢复普通读。
@@ -1850,7 +1989,7 @@ void AgcRtuLinkTest<Fixture>::CheckRejectedFeedback() {
   EXPECT_EQ(updates.back().agc_feedback().token(), "success");
 }
 
-// 验证：写超时不触发读，读超时不以旧值补齐，错误配对不访问另一台设备。
+// 验证：新命令撤销旧写的待发回读，读超时不以旧值补齐，错误配对不访问另一台设备。
 TEST_F(AgcMqttLinkTest, FailedOrMismatchedDispatchCannotConfirmPower) {
   CheckRejectedFeedback();
 }

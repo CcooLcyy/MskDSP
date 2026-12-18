@@ -57,6 +57,11 @@ TEST_F(ModbusRtuScheduledPtyTest, FirstFeedbackThenFollowUpsPrecedeNormalTraffic
   cases.FirstFeedbackThenFollowUpsPrecedeNormalTraffic();
 }
 
+// 验证直连串口等待未确认首读和缺测重读时，后续补读不能提前取得总线。
+TEST_F(ModbusRtuScheduledPtyTest, FeedbackStagesReserveTurnsUntilTheNextRequestIsReady) {
+  cases.FeedbackStagesReserveTurnsUntilTheNextRequestIsReady();
+}
+
 // 直连串口空闲、等待写重试及等待回读期间仍按任务阶段调度，最后一笔结束后恢复普通读写。
 TEST_F(ModbusRtuScheduledPtyTest, AgcTasksHoldThePortAcrossRetryAndFeedbackGaps) {
   cases.AgcTasksHoldThePortAcrossRetryAndFeedbackGaps();

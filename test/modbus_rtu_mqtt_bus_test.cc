@@ -12,6 +12,7 @@
 #include "support/ModbusRtuScheduledBusCases.hpp"
 
 namespace {
+using ModbusRTU::AgcReadStage;
 using ModbusRTU::BusPriority;
 using ModbusRTU::MqttBusTestAccess;
 using ModbusRTU::test::ReleaseBeforeJoin;
@@ -21,16 +22,23 @@ TEST(ModbusRtuBusTargetTest, CapsOnlyAgcResponseTimeout) {
   ModbusRTU::BusTarget target{1};
   EXPECT_EQ(target.responseTimeoutMs(0), 0u);
   EXPECT_EQ(target.responseTimeoutMs(3000), 3000u);
-  for (auto priority : {BusPriority::AgcControl, BusPriority::AgcFeedback}) {
-    target.priority = priority;
-    for (bool repeated : {false, true}) {
-      target.retryWrite = repeated && priority == BusPriority::AgcControl;
-      target.followUpRead = repeated && priority == BusPriority::AgcFeedback;
-      EXPECT_EQ(target.responseTimeoutMs(0), 1000u);
-      EXPECT_EQ(target.responseTimeoutMs(500), 500u);
-      EXPECT_EQ(target.responseTimeoutMs(1000), 1000u);
-      EXPECT_EQ(target.responseTimeoutMs(3000), 1000u);
-    }
+  const auto check = [&] {
+    EXPECT_EQ(target.responseTimeoutMs(0), 1000u);
+    EXPECT_EQ(target.responseTimeoutMs(500), 500u);
+    EXPECT_EQ(target.responseTimeoutMs(1000), 1000u);
+    EXPECT_EQ(target.responseTimeoutMs(3000), 1000u);
+  };
+  target.priority = BusPriority::AgcControl;
+  for (bool retry : {false, true}) {
+    target.retryWrite = retry;
+    check();
+  }
+  target.retryWrite = false;
+  target.priority = BusPriority::AgcFeedback;
+  for (auto stage : {AgcReadStage::ConfirmedFirst, AgcReadStage::UnconfirmedFirst,
+                     AgcReadStage::MissingRetry, AgcReadStage::FollowUp}) {
+    target.readStage = stage;
+    check();
   }
 }
 
@@ -91,6 +99,11 @@ TEST_F(ModbusRtuMqttBusTest, RetriesAndWritesPrecedeAllReadsWithoutQuotas) {
 // MQTT 串口优先处理首读，补读仍优先于普通读写，已在途补读不被抢占。
 TEST_F(ModbusRtuMqttBusTest, FirstFeedbackThenFollowUpsPrecedeNormalTraffic) {
   cases.FirstFeedbackThenFollowUpsPrecedeNormalTraffic();
+}
+
+// 验证 MQTT 串口从首读转入缺测重读时仍保持阶段优先级，未确认首读完成后才放行重读。
+TEST_F(ModbusRtuMqttBusTest, FeedbackStagesReserveTurnsUntilTheNextRequestIsReady) {
+  cases.FeedbackStagesReserveTurnsUntilTheNextRequestIsReady();
 }
 
 // MQTT 串口空闲、等待写重试及等待回读期间仍按任务阶段调度，最后一笔结束后恢复普通读写。

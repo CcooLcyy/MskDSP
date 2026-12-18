@@ -197,6 +197,7 @@ private:
       return submitted ? current >= submitted : current > preceding;
     }
   };
+  enum class SampleOrigin { Poll, ConfirmedWrite, UnconfirmedWrite };
   struct PollSample {
     using Value = std::variant<bool, mskdsp::numeric::Decimal20>;
     Value value;
@@ -211,7 +212,7 @@ private:
     DataCenterProto::AgcPowerFeedback feedback;
     std::string writeTag;
     uint64_t writeOrder = 0;
-    std::chrono::steady_clock::time_point acknowledgedAt;
+    std::optional<std::chrono::steady_clock::time_point> acknowledgedAt;
     std::chrono::steady_clock::time_point expires;
     std::stop_token superseded;
     std::stop_source firstRead{std::nostopstate};
@@ -232,6 +233,8 @@ private:
     std::mutex mu;
     std::unordered_map<std::string, PollSample> values;
     std::unordered_map<std::string, FeedbackWindow> feedbackByTag;
+    // 只记录用尽读机会仍未取得实测的连续轮数，普通读和优先读均可解除限制。
+    std::unordered_map<std::string, unsigned> missedPowerRounds;
     // 线程开始之前填充，连接运行期间只更新各写点的原子序号。
     std::unordered_map<std::string, std::atomic<uint64_t>> writeOrders;
 
@@ -318,9 +321,9 @@ private:
                                                          const PollSample& sample);
   bool publishSampleLocked(const std::string& connName, uint32_t connId, const std::string& tag,
                            PollSample& sample, const DataCenterProto::AgcPowerFeedback* feedback);
-  void acceptSample(const std::string& connName, uint32_t connId, PollSamples& samples,
+  bool acceptSample(const std::string& connName, uint32_t connId, PollSamples& samples,
                     const std::string& tag, PollSample::Value value, const mskdsp::numeric::Decimal20& deadband,
-                    int64_t tsMs, uint64_t order, std::stop_token stopToken, bool priorityRead);
+                     int64_t tsMs, uint64_t order, std::stop_token stopToken, SampleOrigin origin);
   void readPowerFeedback(const std::string& connName, const ModbusRTUProto::LinkConfig& config,
                          const PendingWriteCommand& command, Bus& bus,
                          PollSamples& samples, FeedbackWindow window, std::stop_token stopToken);

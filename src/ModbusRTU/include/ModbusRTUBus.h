@@ -30,6 +30,19 @@ inline bool IsReadExceptionStatus(const grpc::Status& status) {
 // 直连与 MQTT 透传共用业务优先级，未关联的读写共用普通队列。
 enum class BusPriority { Normal, AgcControl, AgcFeedback };
 
+// 按优先级从高到低连续排列。前两级保证先覆盖所有设备，再集中重读缺少实测的设备。
+enum class AgcReadStage { ConfirmedFirst, UnconfirmedFirst, MissingRetry, FollowUp };
+
+inline std::string_view agcReadStageName(AgcReadStage stage) {
+  switch (stage) {
+    case AgcReadStage::ConfirmedFirst: return "写已确认首读";
+    case AgcReadStage::UnconfirmedFirst: return "写未确认首读";
+    case AgcReadStage::MissingRetry: return "缺测重读";
+    case AgcReadStage::FollowUp: return "已有实测补读";
+  }
+  return "未知阶段";
+}
+
 struct BusTarget {
   BusTarget(uint8_t deviceId, std::string_view connName = {}, std::stop_token stopToken = {},
             BusPriority priority = BusPriority::Normal)
@@ -42,8 +55,8 @@ struct BusTarget {
   BusPriority priority;
   // 仅对已配对的有功写生效，已排队的失败重试先于后续首次写。
   bool retryWrite = false;
-  // 仅对有功反馈读生效。首次回读使用默认值，第 2、3 次补读让已排队的首读先执行。
-  bool followUpRead = false;
+  // 仅对有功优先读生效，阶段与当前任务的 beginFeedback 参数一致。
+  AgcReadStage readStage = AgcReadStage::ConfirmedFirst;
   // 仅在同步调用内写入当前串口的事务提交序号，未提交为 0。
   uint64_t *transactionOrder = nullptr;
   // 取得总线时最后一笔已提交序号。发帧前失败也能据此辨别后续成功的回读。
@@ -65,7 +78,8 @@ struct BusTarget {
 class AgcTask {
 public:
   virtual ~AgcTask() = default;
-  virtual void beginFeedback() = 0;
+  // 每笔读前切换到对应阶段，重复登记同一阶段不增加任务数。
+  virtual void beginFeedback(AgcReadStage stage = AgcReadStage::ConfirmedFirst) = 0;
 };
 
 class Bus {
