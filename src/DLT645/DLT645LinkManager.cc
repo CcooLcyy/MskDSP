@@ -2366,6 +2366,8 @@ void LinkManager::startPollingLocked(const std::string &connName, const std::sha
   link->pollThread = ModuleManager::StartModuleThread(
       moduleName_,
       [this, connName, link, roundInterval, itemInterval, statusErrorInterval](std::stop_token st) {
+        // 运行中的连接不能改点表，只需在轮询线程创建时按 DI 分组一次。
+        const auto readGroups = link->pointTable.ReadGroups();
         auto nextRequestGap = std::chrono::milliseconds::zero();
         auto waitBeforeNextRequest = [&nextRequestGap, st]() {
           if (nextRequestGap <= std::chrono::milliseconds::zero()) {
@@ -2429,26 +2431,16 @@ void LinkManager::startPollingLocked(const std::string &connName, const std::sha
           if (st.stop_requested()) {
             break;
           }
-          const auto points = link->pointTable.Points();
-          const auto &blockTags = link->pointTable.BlockTags();
-          for (const auto &point : points) {
-            if (st.stop_requested()) {
-              break;
-            }
-            if (point.access == DLT645Proto::ACCESS_WRITE_ONLY) {
-              continue;
-            }
-            if (blockTags.find(point.tag) != blockTags.end()) {
-              continue;
-            }
+          for (const auto &group : readGroups) {
             if (!waitBeforeNextRequest()) {
               break;
             }
+            const auto &point = group.front();
             std::vector<uint8_t> di = encodeDi(point, link->config);
             std::vector<uint8_t> data = di;
             addOffset33(&data);
             auto frame = buildFrame(encodeAddress(link->config.meter_addr()), kReadControl, data);
-            LOG_INFO("DLT645 发送读请求: conn_name={}, tag={}, frame={}", connName, point.tag, formatHex(frame));
+            LOG_INFO("DLT645 发送读请求: conn_name={}, tag={}, DI={}, 点数={}, frame={}", connName, point.tag, point.diText, group.size(), formatHex(frame));
 
             std::string payloadBase64;
             int32_t status = 0;
@@ -2471,13 +2463,11 @@ void LinkManager::startPollingLocked(const std::string &connName, const std::sha
               continue;
             }
             std::string error;
-            bool validPoint = false;
-            sendStatus = handleMonitorResponse(link.get(), payloadBase64, point, &error, &validPoint);
-            if (validPoint) {
-              roundSuccessCount += 1;
-            }
+            size_t validPointCount = 0;
+            sendStatus = handleMonitorResponse(link.get(), payloadBase64, group, &error, &validPointCount);
+            roundSuccessCount += validPointCount;
             if (!sendStatus.ok()) {
-              LOG_WARNING("DLT645 解析响应失败: conn_name={}, tag={}, 原因={}", connName, point.tag, error);
+              LOG_WARNING("DLT645 解析响应失败: conn_name={}, DI={}, 原因={}", connName, point.diText, error);
               continue;
             }
           }
@@ -3096,7 +3086,15 @@ grpc::Status LinkManager::decodeAndPublish(LinkRuntime *link,
 
   if (point.type == DLT645Proto::DATA_TYPE_BOOL) {
     bool value = false;
-    if (point.bitIndex.has_value()) {
+    if (point.enumMask.has_value()) {
+      if (point.dataLen != 2 || !point.enumValue.has_value()) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "枚举遥信长度或比较值无效");
+      }
+      const auto word = static_cast<uint32_t>(payload[0]) | (static_cast<uint32_t>(payload[1]) << 8);
+      value = (word & *point.enumMask) == *point.enumValue;
+      LOG_DEBUG("DLT645 解析枚举遥信: conn_name={}, tag={}, 原始字=0x{:04X}, 掩码=0x{:04X}, 比较值=0x{:04X}, 结果={}",
+                link->config.conn_name(), point.tag, word, *point.enumMask, *point.enumValue, value);
+    } else if (point.bitIndex.has_value()) {
       const uint32_t byteIndex = point.byteIndex.value_or(0);
       if (byteIndex >= point.dataLen || point.bitIndex.value() >= 8) {
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "BOOL bit 位置超出数据域范围");
@@ -3401,9 +3399,9 @@ std::vector<uint8_t> LinkManager::encodeData(const PointTable::Point &point, con
   out.reserve(point.dataLen);
 
   if (point.type == DLT645Proto::DATA_TYPE_BOOL) {
-    if (point.bitIndex.has_value()) {
+    if (point.bitIndex.has_value() || point.enumMask.has_value()) {
       if (error != nullptr) {
-        *error = "BOOL bit 点位不支持写入";
+        *error = "BOOL 位遥信或枚举遥信不支持写入";
       }
       return {};
     }
@@ -3660,12 +3658,13 @@ void LinkManager::subOffset33(std::vector<uint8_t> *data) {
 
 grpc::Status LinkManager::handleMonitorResponse(LinkRuntime *link,
                                                 const std::string &payloadBase64,
-                                                const PointTable::Point &point,
+                                                const std::vector<PointTable::Point> &points,
                                                 std::string *error,
-                                                bool *outValidPoint) {
-  if (outValidPoint != nullptr) {
-    *outValidPoint = false;
+                                                size_t *outValidPointCount) {
+  if (outValidPointCount != nullptr) {
+    *outValidPointCount = 0;
   }
+  const auto &point = points.front();
   Frame frame;
   auto status = parseResponsePayload(payloadBase64, &frame, error);
   if (!status.ok()) {
@@ -3718,8 +3717,24 @@ grpc::Status LinkManager::handleMonitorResponse(LinkRuntime *link,
     }
   }
   std::vector<uint8_t> payload(frame.data.begin() + diLen, frame.data.begin() + diLen + point.dataLen);
-  LOG_INFO("DLT645 收到响应: conn_name={}, tag={}, payload={}", link->config.conn_name(), point.tag, formatHex(payload));
-  return decodeAndPublish(link, point, payload, nowMs(), false, outValidPoint);
+  LOG_INFO("DLT645 收到响应: conn_name={}, tag={}, DI={}, 点数={}, payload={}", link->config.conn_name(), point.tag, point.diText, points.size(), formatHex(payload));
+  const auto tsMs = nowMs();
+  for (const auto &item : points) {
+    bool valid = false;
+    auto result = decodeAndPublish(link, item, payload, tsMs, false, &valid);
+    if (valid && outValidPointCount != nullptr) {
+      ++*outValidPointCount;
+    }
+    if (!result.ok()) {
+      LOG_WARNING("DLT645 解析或发布单点失败: conn_name={}, DI={}, tag={}, 原因={}",
+                  link->config.conn_name(), point.diText, item.tag, result.error_message());
+      if (error != nullptr) {
+        *error = result.error_message();
+      }
+      status = result;
+    }
+  }
+  return status;
 }
 
 grpc::Status LinkManager::handleMonitorResponse(LinkRuntime *link,

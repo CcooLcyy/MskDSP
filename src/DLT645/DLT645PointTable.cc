@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
 
 #include "Logger.h"
 
@@ -52,6 +53,34 @@ struct DiPoint {
   uint32_t dataLen;
   uint32_t byteIndex;
   std::optional<uint32_t> bitIndex;
+  std::optional<uint32_t> enumMask;
+  std::optional<uint32_t> enumValue;
+
+  explicit DiPoint(const DLT645::PointTable::Point& point)
+      : dataLen(point.dataLen), byteIndex(point.byteIndex.value_or(0)),
+        bitIndex(point.type == DLT645Proto::DATA_TYPE_BOOL ? point.bitIndex : std::nullopt),
+        enumMask(point.enumMask), enumValue(point.enumValue) {}
+
+  explicit DiPoint(const DLT645Proto::Point& point)
+      : dataLen(point.data_len()), byteIndex(point.byte_index()) {
+    if (isBitBool(point)) {
+      bitIndex = point.bit_index();
+    }
+    if (point.has_enum_mask()) {
+      enumMask = point.enum_mask();
+      enumValue = point.enum_value();
+    }
+  }
+
+  bool conflictsWith(const DiPoint& other) const {
+    if ((!bitIndex && !enumMask) || (!other.bitIndex && !other.enumMask)) {
+      return true;
+    }
+    if (enumMask || other.enumMask) {
+      return enumMask == other.enumMask && enumValue == other.enumValue;
+    }
+    return byteIndex == other.byteIndex && bitIndex == other.bitIndex;
+  }
 };
 
 template <typename Point>
@@ -143,9 +172,7 @@ grpc::Status PointTable::Append(
   std::unordered_map<std::string, std::vector<DiPoint>> pointsByDi;
   for (const auto& [tag, point] : byTag_) {
     tags.insert(tag);
-    pointsByDi[normalizeDi(point.diText)].push_back(
-        {point.dataLen, point.byteIndex.value_or(0),
-         point.type == DLT645Proto::DATA_TYPE_BOOL ? point.bitIndex : std::nullopt});
+    pointsByDi[normalizeDi(point.diText)].emplace_back(point);
   }
   std::unordered_set<std::string> blockDis;
   for (const auto& block : blocks_) {
@@ -163,17 +190,14 @@ grpc::Status PointTable::Append(
     if (blockDis.contains(di)) {
       return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "单点 DI 已被数据块使用: " + di);
     }
-    const DiPoint candidate{
-        point.data_len(), point.byte_index(),
-        isBitBool(point) ? std::optional<uint32_t>(point.bit_index()) : std::nullopt};
+    const DiPoint candidate(point);
     auto& existingPoints = pointsByDi[di];
     for (const auto& existing : existingPoints) {
-      if (!candidate.bitIndex || !existing.bitIndex ||
-          (candidate.byteIndex == existing.byteIndex && candidate.bitIndex == existing.bitIndex)) {
-        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "单点 DI 或位位置已存在: " + di);
+      if (candidate.conflictsWith(existing)) {
+        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "单点 DI、位位置或枚举条件已存在: " + di);
       }
       if (candidate.dataLen != existing.dataLen) {
-        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "同 DI 位点的字节数冲突: " + di);
+        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "同 DI 遥信的字节数冲突: " + di);
       }
     }
     existingPoints.push_back(candidate);
@@ -214,6 +238,23 @@ std::vector<PointTable::Point> PointTable::Points() const {
   std::sort(points.begin(), points.end(),
             [](const Point& lhs, const Point& rhs) { return lhs.tag < rhs.tag; });
   return points;
+}
+
+std::vector<std::vector<PointTable::Point>> PointTable::ReadGroups() const {
+  // 沿用首个可读标签的轮询顺序，同一 DI 的其他遥信共享本次应答。
+  std::vector<std::vector<Point>> groups;
+  std::unordered_map<std::string, size_t> groupByDi;
+  for (auto& point : Points()) {
+    if (point.access == DLT645Proto::ACCESS_WRITE_ONLY || blockTags_.contains(point.tag)) {
+      continue;
+    }
+    const auto [it, inserted] = groupByDi.try_emplace(normalizeDi(point.diText), groups.size());
+    if (inserted) {
+      groups.emplace_back();
+    }
+    groups[it->second].push_back(std::move(point));
+  }
+  return groups;
 }
 
 const std::vector<PointTable::Block>& PointTable::Blocks() const {
@@ -277,6 +318,10 @@ void PointTable::ToProto(const std::string& connName, DLT645Proto::PointTable* o
     if (point.bitIndex.has_value()) {
       outPoint->set_bit_index(point.bitIndex.value());
     }
+    if (point.enumMask.has_value()) {
+      outPoint->set_enum_mask(point.enumMask.value());
+      outPoint->set_enum_value(point.enumValue.value());
+    }
   }
   for (const auto& block : blocks_) {
     auto* outBlock = out->add_blocks();
@@ -322,7 +367,9 @@ bool PointTable::isSameDefinition(const Point& lhs, const Point& rhs) {
       lhs.offset == rhs.offset &&
       lhs.deadband == rhs.deadband &&
       lhs.byteIndex == rhs.byteIndex &&
-      lhs.bitIndex == rhs.bitIndex;
+      lhs.bitIndex == rhs.bitIndex &&
+      lhs.enumMask == rhs.enumMask &&
+      lhs.enumValue == rhs.enumValue;
 }
 
 grpc::Status PointTable::validatePoint(const DLT645Proto::Point& point) {
@@ -364,7 +411,19 @@ grpc::Status PointTable::validatePoint(const DLT645Proto::Point& point) {
   if (!decimalStatus.ok()) {
     return decimalStatus;
   }
-  if (isBitBool(point)) {
+  if (point.has_enum_mask() || point.has_enum_value()) {
+    if (point.type() != DLT645Proto::DATA_TYPE_BOOL ||
+        point.access() != DLT645Proto::ACCESS_READ_ONLY || point.data_len() != 2) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "枚举遥信仅支持两字节只读 BOOL 单点");
+    }
+    if (point.has_byte_index() || point.has_bit_index()) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "枚举遥信不能同时配置字节或位索引");
+    }
+    if (!point.has_enum_mask() || !point.has_enum_value() || point.enum_mask() == 0 ||
+        point.enum_mask() > 0xFFFFu || (point.enum_value() & ~point.enum_mask()) != 0) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "枚举遥信必须同时配置掩码和匹配值，掩码为 1 至 65535，匹配值不能包含掩码外的位");
+    }
+  } else if (isBitBool(point)) {
     const uint32_t byteIndex = point.has_byte_index() ? point.byte_index() : 0;
     if (!validateBitPosition(point.data_len(), byteIndex, point.bit_index())) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "BOOL 点位 bit 位置超出 data_len 范围");
@@ -512,13 +571,14 @@ grpc::Status PointTable::insertOrUpdatePoint(const DLT645Proto::Point& point) {
 
   auto existingTag = byTag_.find(point.tag());
   if (existingTag != byTag_.end()) {
-    if (existingTag->second.diText != point.di()) {
+    if (existingTag->second.diBytes != di) {
       return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "tag 已映射到其他 di");
     }
   }
-  auto existingDi = tagsByDi_.find(point.di());
+  const auto normalizedDi = normalizeDi(point.di());
+  auto existingDi = tagsByDi_.find(normalizedDi);
   if (existingDi != tagsByDi_.end()) {
-    const bool nextBitPoint = point.has_bit_index();
+    const DiPoint candidate(point);
     for (const auto& tag : existingDi->second) {
       if (tag == point.tag()) {
         continue;
@@ -528,16 +588,11 @@ grpc::Status PointTable::insertOrUpdatePoint(const DLT645Proto::Point& point) {
         continue;
       }
       const auto& existingPoint = tagIt->second;
-      if (!nextBitPoint || !existingPoint.bitIndex.has_value()) {
-        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "di 已映射到非 bit 点位");
-      }
-      const uint32_t nextByteIndex = point.has_byte_index() ? point.byte_index() : 0;
-      if (existingPoint.byteIndex.value_or(0) == nextByteIndex &&
-          existingPoint.bitIndex.value() == point.bit_index()) {
-        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "di 的同一 bit 已映射到其他 tag");
+      if (candidate.conflictsWith(DiPoint(existingPoint))) {
+        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "同一 DI 不能重复映射整字、相同位或相同枚举条件");
       }
       if (existingPoint.dataLen != point.data_len()) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "同 DI bit 点位 data_len 必须一致");
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "同 DI 遥信 data_len 必须一致");
       }
     }
   }
@@ -566,6 +621,10 @@ grpc::Status PointTable::insertOrUpdatePoint(const DLT645Proto::Point& point) {
     p.byteIndex = point.has_byte_index() ? point.byte_index() : 0;
     p.bitIndex = point.bit_index();
   }
+  if (point.has_enum_mask()) {
+    p.enumMask = point.enum_mask();
+    p.enumValue = point.enum_value();
+  }
 
   auto blockIt = blockItemByTag_.find(p.tag);
   if (blockIt != blockItemByTag_.end()) {
@@ -576,17 +635,19 @@ grpc::Status PointTable::insertOrUpdatePoint(const DLT645Proto::Point& point) {
   }
 
   byTag_[p.tag] = p;
-  auto& tags = tagsByDi_[p.diText];
+  auto& tags = tagsByDi_[normalizedDi];
   if (std::find(tags.begin(), tags.end(), p.tag) == tags.end()) {
     tags.push_back(p.tag);
   }
-  LOG_DEBUG("DLT645 点表写入点位: tag={}, 配置DI={}, 发送DI={}, data_len={}, byte_index={}, bit_index={}, scale={}, offset={}, deadband={}",
+  LOG_DEBUG("DLT645 点表写入点位: tag={}, 配置DI={}, 发送DI={}, data_len={}, byte_index={}, bit_index={}, enum_mask={}, enum_value={}, scale={}, offset={}, deadband={}",
             p.tag,
             p.diText,
             formatHex(p.diBytes),
             p.dataLen,
             p.byteIndex.has_value() ? std::to_string(p.byteIndex.value()) : "-",
             p.bitIndex.has_value() ? std::to_string(p.bitIndex.value()) : "-",
+            p.enumMask.has_value() ? std::to_string(p.enumMask.value()) : "-",
+            p.enumValue.has_value() ? std::to_string(p.enumValue.value()) : "-",
             p.scale.ToString(),
             p.offset.ToString(),
             p.deadband.ToString());

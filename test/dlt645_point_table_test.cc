@@ -130,6 +130,89 @@ TEST(Dlt645PointTableTest, RejectsInvalidBoolBitPoints) {
   EXPECT_EQ(st.error_code(), grpc::StatusCode::ALREADY_EXISTS);
 }
 
+// 验证：状态字可混合枚举与位遥信，追加和覆盖均拒绝重复条件、长度冲突和整字混用。
+TEST(Dlt645PointTableTest, ChecksSharedStatusWordSelectors) {
+  using namespace DLT645Proto;
+  DLT645::PointTable table;
+  auto normal = MakePoint("正常", "02F10005", 2, DATA_TYPE_BOOL, ACCESS_READ_ONLY);
+  normal.set_enum_mask(15);
+  normal.set_enum_value(0);
+  UpsertPointTableRequest initial;
+  *initial.add_points() = normal;
+  ASSERT_TRUE(table.Upsert(initial.points(), initial.blocks(), true).ok());
+
+  AppendPointTableRequest additions;
+  auto off = normal;
+  off.set_di("02f10005");
+  off.set_tag("关机");
+  off.set_enum_value(15);
+  *additions.add_points() = off;
+  auto exact = normal;
+  exact.set_tag("全零");
+  exact.set_enum_mask(65535);
+  *additions.add_points() = exact;
+  auto online = MakePoint("在线", "02F10005", 2, DATA_TYPE_BOOL, ACCESS_READ_ONLY);
+  online.set_bit_index(4);
+  *additions.add_points() = online;
+  ASSERT_TRUE(table.Append(additions.points(), additions.blocks()).ok());
+
+  DLT645Proto::PointTable out;
+  table.ToProto("conn-status", &out);
+  DLT645::PointTable restored;
+  ASSERT_TRUE(restored.Upsert(out.points(), out.blocks(), true).ok());
+  ASSERT_EQ(restored.Points().size(), 4u);
+  const auto normalPoint = restored.FindByTag("正常");
+  ASSERT_TRUE(normalPoint.has_value());
+  EXPECT_EQ(normalPoint->enumMask, 15u);
+  EXPECT_EQ(normalPoint->enumValue, 0u);
+  EXPECT_FALSE(normalPoint->bitIndex.has_value());
+
+  auto duplicate = normal;
+  duplicate.set_di("02f10005");
+  duplicate.set_tag("重复");
+  auto shorter = MakePoint("短数据", "02F10005", 1, DATA_TYPE_BOOL, ACCESS_READ_ONLY);
+  shorter.set_bit_index(5);
+  auto word = MakePoint("整字", "02F10005", 2, DATA_TYPE_UINT16, ACCESS_READ_ONLY);
+  for (const auto& conflict : {duplicate, shorter, word}) {
+    SCOPED_TRACE(conflict.tag());
+    AppendPointTableRequest batch;
+    *batch.add_points() = conflict;
+    EXPECT_EQ(restored.Append(batch.points(), batch.blocks()).error_code(), grpc::StatusCode::ALREADY_EXISTS);
+    EXPECT_FALSE(restored.FindByTag(conflict.tag()).has_value());
+    *batch.add_points() = normal;
+    DLT645::PointTable other;
+    EXPECT_FALSE(other.Upsert(batch.points(), batch.blocks(), true).ok());
+  }
+}
+
+// 验证：掩码与比较值成对出现，限两字节只读 BOOL，禁止越界值和位索引混用。
+TEST(Dlt645PointTableTest, RejectsInvalidStatusWordSelectors) {
+  using namespace DLT645Proto;
+  auto valid = MakePoint("状态", "02F10005", 2, DATA_TYPE_BOOL, ACCESS_READ_ONLY);
+  valid.set_enum_mask(15);
+  valid.set_enum_value(0);
+  const auto reject = [&](auto mutate) {
+    DLT645::PointTable table;
+    AppendPointTableRequest req;
+    auto* point = req.add_points();
+    *point = valid;
+    mutate(*point);
+    SCOPED_TRACE(point->ShortDebugString());
+    EXPECT_EQ(table.Append(req.points(), req.blocks()).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(table.Upsert(req.points(), req.blocks(), true).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  };
+  reject([](auto& p) { p.clear_enum_mask(); });
+  reject([](auto& p) { p.clear_enum_value(); });
+  reject([](auto& p) { p.set_enum_mask(0); });
+  reject([](auto& p) { p.set_enum_mask(65536); });
+  reject([](auto& p) { p.set_enum_value(16); });
+  reject([](auto& p) { p.set_type(DATA_TYPE_UINT16); });
+  reject([](auto& p) { p.set_data_len(1); });
+  reject([](auto& p) { p.set_access(ACCESS_READ_WRITE); });
+  reject([](auto& p) { p.set_byte_index(0); });
+  reject([](auto& p) { p.set_bit_index(0); });
+}
+
 // 验证：数据块长度与子项长度之和不一致时拒绝。
 TEST(Dlt645PointTableTest, RejectsBlockLengthMismatch) {
   PointTable table;
@@ -199,6 +282,7 @@ TEST(Dlt645PointTableTest, AllowsReadBlockWritePointWithSameDefinition) {
   ASSERT_TRUE(table.Upsert(req.points(), req.blocks(), req.replace()).ok());
   EXPECT_TRUE(table.FindByTag("A").has_value());
   EXPECT_TRUE(table.BlockTags().find("A") != table.BlockTags().end());
+  EXPECT_TRUE(table.ReadGroups().empty());
 }
 
 // 验证：追加比较 DI 时忽略十六进制字母大小写，保留已有数据，且同一 DI 可追加不同位。

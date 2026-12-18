@@ -31,6 +31,8 @@ public:
     mskdsp::numeric::Decimal20 deadband;
     std::optional<uint32_t> byteIndex;
     std::optional<uint32_t> bitIndex;
+    std::optional<uint32_t> enumMask;
+    std::optional<uint32_t> enumValue;
   };
 
   struct BlockItem {
@@ -53,6 +55,7 @@ public:
                       const google::protobuf::RepeatedPtrField<DLT645Proto::Block>& blocks);
   std::optional<Point> FindByTag(const std::string& tag) const;
   std::vector<Point> Points() const;
+  std::vector<std::vector<Point>> ReadGroups() const;
   const std::vector<Block>& Blocks() const;
   std::vector<std::string> Tags() const;
   const std::unordered_set<std::string>& BlockTags() const;

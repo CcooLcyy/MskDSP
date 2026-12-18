@@ -168,9 +168,9 @@ private:
 
   grpc::Status handleMonitorResponse(LinkRuntime *link,
                                      const std::string &payloadBase64,
-                                     const PointTable::Point &point,
+                                     const std::vector<PointTable::Point> &points,
                                      std::string *error,
-                                     bool *outValidPoint = nullptr);
+                                     size_t *outValidPointCount = nullptr);
   grpc::Status handleMonitorResponse(LinkRuntime *link,
                                      const std::string &payloadBase64,
                                      const PointTable::Block &block,

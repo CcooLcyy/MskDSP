@@ -244,7 +244,8 @@ DLT645Proto::BlockItem MakeBlockItemProto(const char *tag, uint32_t dataLen, DLT
 
 void InstallSuccessfulSerialMqttStub(
     MQTTManagerProto::MockMQTTManagerServiceStub *mqttStub,
-    std::function<void(const MQTTManagerProto::RequestAndWaitRequest &)> onRequest = {}) {
+    std::function<void(const MQTTManagerProto::RequestAndWaitRequest &)> onRequest = {},
+    const std::string &responseData = "AQ==") {
   EXPECT_CALL(*mqttStub, SubscribeRaw(_, _))
       .Times(::testing::AnyNumber())
       .WillRepeatedly([](grpc::ClientContext *, const MQTTManagerProto::SubscribeRequest &) {
@@ -252,7 +253,7 @@ void InstallSuccessfulSerialMqttStub(
       });
   EXPECT_CALL(*mqttStub, RequestAndWait(_, _, _))
       .Times(::testing::AnyNumber())
-      .WillRepeatedly(::testing::Invoke([onRequest = std::move(onRequest)](
+      .WillRepeatedly(::testing::Invoke([onRequest = std::move(onRequest), responseData](
                                             grpc::ClientContext *,
                                             const MQTTManagerProto::RequestAndWaitRequest &req,
                                             MQTTManagerProto::RequestAndWaitResponse *resp) {
@@ -264,7 +265,7 @@ void InstallSuccessfulSerialMqttStub(
         }
         resp->set_ok(true);
         resp->set_message("成功");
-        resp->set_payload("{\"status\":0,\"data\":\"AQ==\"}");
+        resp->set_payload("{\"status\":0,\"data\":\"" + responseData + "\"}");
         return grpc::Status::OK;
       }));
 }
@@ -1218,6 +1219,71 @@ TEST(Dlt645LinkManagerTest, StartLinkSerialModeStartsSuccessfully) {
   ASSERT_TRUE(mgr.GetLink("conn-serial", &got).ok());
   EXPECT_EQ(got.state(), DLT645Proto::LINK_STATE_RUNNING);
   ASSERT_TRUE(mgr.StopLink("conn-serial").ok());
+}
+
+// 验证：同一 PCD 状态字只抄一次，单项发布失败仍用同一数据和时间戳发布其余遥信。
+TEST(Dlt645LinkManagerTest, PollsStatusWordOnceForMixedSelectors) {
+  using namespace DLT645Proto;
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  state.FailPublishForTag("A");
+  std::atomic<int> reads{0};
+  auto mqttStub = std::make_shared<MQTTManagerProto::MockMQTTManagerServiceStub>();
+  LinkManager mgr("DLT645", dir.path() / "config.db");
+  mgr.setDataCenterStub(MakeStub(&state));
+  mgr.setMqttStub(mqttStub);
+  UpsertLinkRequest linkReq;
+  auto *config = linkReq.mutable_config();
+  *config = MakeValidLinkConfig("conn-status", COMM_MODE_SERIAL);
+  config->set_protocol_variant(PROTOCOL_VARIANT_DLT645_PCD);
+  config->set_device_no("01");
+  config->set_poll_interval_ms(60000);
+  LinkInfo link;
+  ASSERT_TRUE(mgr.UpsertLink(linkReq, &link).ok());
+
+  UpsertPointTableRequest req;
+  req.set_conn_name(config->conn_name());
+  auto status = MakePointProto("A", "02F10005", 2, DATA_TYPE_BOOL);
+  status.set_bit_index(4);
+  *req.add_points() = status;
+  status.clear_bit_index();
+  status.set_tag("B");
+  status.set_enum_mask(15);
+  status.set_enum_value(0);
+  *req.add_points() = status;
+  status.set_tag("C");
+  status.set_enum_value(15);
+  *req.add_points() = status;
+  auto outage = MakePointProto("D", "02f10005", 2, DATA_TYPE_BOOL);
+  outage.set_byte_index(1);
+  outage.set_bit_index(4);
+  *req.add_points() = outage;
+  ASSERT_TRUE(mgr.UpsertPointTable(req).ok());
+
+  const auto addr = DLT645LinkManagerTestPeer::EncodeAddress(config->meter_addr());
+  std::vector<uint8_t> data = {0x05, 0x00, 0xF1, 0x02, 0x01, 0x1F, 0x10};
+  DLT645LinkManagerTestPeer::AddOffset33(&data);
+  const auto frame = DLT645LinkManagerTestPeer::BuildFrame(addr, 0x91, data);
+  InstallSuccessfulSerialMqttStub(mqttStub.get(), [&](const auto &) { ++reads; }, Base64Encode(frame));
+  UpdateConfigResponse resp;
+  ASSERT_TRUE(mgr.UpdateConfig(MakeMqttUpdateRequest("127.0.0.1", 1883, "c-status"), &resp).ok());
+  ASSERT_TRUE(mgr.StartLink(config->conn_name()).ok());
+  EXPECT_TRUE(state.WaitForPublishCount(link.conn_id(), "D", 1, std::chrono::seconds(3)));
+  ASSERT_TRUE(mgr.StopLink(config->conn_name()).ok());
+  EXPECT_EQ(reads.load(), 1);
+  EXPECT_EQ(state.GetFailedPublishCount(link.conn_id(), "A"), 1u);
+  const auto normal = state.GetPublishedUpdates(link.conn_id(), "B");
+  const auto off = state.GetPublishedUpdates(link.conn_id(), "C");
+  const auto powerLoss = state.GetPublishedUpdates(link.conn_id(), "D");
+  ASSERT_EQ(normal.size(), 1u);
+  ASSERT_EQ(off.size(), 1u);
+  ASSERT_EQ(powerLoss.size(), 1u);
+  EXPECT_FALSE(normal.front().value().bool_value());
+  EXPECT_TRUE(off.front().value().bool_value());
+  EXPECT_TRUE(powerLoss.front().value().bool_value());
+  EXPECT_GT(off.front().ts_ms(), 0);
+  EXPECT_EQ(normal.front().ts_ms(), off.front().ts_ms());
+  EXPECT_EQ(powerLoss.front().ts_ms(), off.front().ts_ms());
 }
 
 // 验证：配置 poll_item_interval_ms 后，单次点抄收发之间会按配置等待。
@@ -2471,6 +2537,10 @@ TEST(Dlt645LinkManagerTest, AppendPointTableChecksIdentityAndPersistsMixedBatch)
   additions.set_expected_conn_id(link.conn_id());
   *additions.mutable_expected_link_config() = link.config();
   *additions.add_points() = MakePointProto("新点", "02010100", 2, DATA_TYPE_UINT16);
+  auto *normal = additions.add_points();
+  *normal = MakePointProto("正常发电", "02F10005", 2, DATA_TYPE_BOOL);
+  normal->set_enum_mask(15);
+  normal->set_enum_value(0);
   auto *block = additions.add_blocks();
   block->set_block_di("0202FF00");
   block->set_block_data_len(2);
@@ -2498,7 +2568,13 @@ TEST(Dlt645LinkManagerTest, AppendPointTableChecksIdentityAndPersistsMixedBatch)
   ASSERT_TRUE(DLT645::DLT645PointTableStore(db).Load(&persisted).ok());
   ASSERT_EQ(persisted.point_tables_size(), 1);
   const auto &table = persisted.point_tables(0);
-  EXPECT_EQ(table.points_size(), 2);
+  EXPECT_EQ(table.points_size(), 3);
+  DLT645::PointTable restored;
+  ASSERT_TRUE(restored.Upsert(table.points(), table.blocks(), true).ok());
+  const auto stored = restored.FindByTag("正常发电");
+  ASSERT_TRUE(stored.has_value());
+  EXPECT_EQ(stored->enumMask, 15u);
+  EXPECT_EQ(stored->enumValue, 0u);
   ASSERT_EQ(table.blocks_size(), 1);
   EXPECT_EQ(table.blocks(0).items(0).tag(), "新块子项");
 }
@@ -2617,6 +2693,48 @@ TEST(Dlt645LinkManagerTest, DecodeAndPublishAllFF) {
   ASSERT_TRUE(state.GetLatest(req, &resp).ok());
   ASSERT_EQ(resp.updates_size(), 1);
   EXPECT_EQ(resp.updates(0).quality(), DataCenterProto::QUALITY_BAD);
+}
+
+// 验证：低四位的五种状态互斥，保留值不命中，全 FF 仍为坏质量且不允许写入枚举点。
+TEST(Dlt645LinkManagerTest, DecodesReadOnlyStatusWordIncludingZeroAndReservedCodes) {
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  LinkManager mgr("DLT645", dir.path() / "config.db");
+  mgr.setDataCenterStub(MakeStub(&state));
+  DLT645Proto::UpsertLinkRequest linkReq;
+  *linkReq.mutable_config() = MakeValidLinkConfig("conn-mask", DLT645Proto::COMM_MODE_SERIAL);
+  DLT645Proto::LinkInfo link;
+  ASSERT_TRUE(mgr.UpsertLink(linkReq, &link).ok());
+  auto status = MakePoint("状态", 2, DLT645Proto::DATA_TYPE_BOOL, "1", "0", "0");
+  status.enumMask = 15;
+  for (const uint32_t code : {0u, 1u, 2u, 3u, 15u}) {
+    status.tag = "状态" + std::to_string(code);
+    status.enumValue = code;
+    for (uint32_t raw = 0; raw < 16; ++raw) {
+      const std::vector<uint8_t> payload = {static_cast<uint8_t>(0x70 | raw), 0x10};
+      ASSERT_TRUE(DLT645LinkManagerTestPeer::DecodeAndPublish(mgr, "conn-mask", status, payload, raw + 1, false).ok());
+    }
+    const auto results = state.GetPublishedUpdates(link.conn_id(), status.tag);
+    ASSERT_EQ(results.size(), 16u);
+    for (size_t raw = 0; raw < results.size(); ++raw) {
+      EXPECT_EQ(results[raw].quality(), DataCenterProto::QUALITY_GOOD);
+      EXPECT_EQ(results[raw].value().bool_value(), raw == code) << "枚举值=" << code << "，低四位=" << raw;
+    }
+  }
+  status.tag = "跨字节状态";
+  status.enumMask = 0x100F;
+  status.enumValue = 0x100F;
+  ASSERT_TRUE(DLT645LinkManagerTestPeer::DecodeAndPublish(mgr, "conn-mask", status, {0x1F, 0x10}, 2, false).ok());
+  ASSERT_TRUE(DLT645LinkManagerTestPeer::DecodeAndPublish(mgr, "conn-mask", status, {0xFF, 0xFF}, 3, false).ok());
+  const auto values = state.GetPublishedUpdates(link.conn_id(), status.tag);
+  ASSERT_EQ(values.size(), 2u);
+  EXPECT_TRUE(values[0].value().bool_value());
+  EXPECT_EQ(values[0].quality(), DataCenterProto::QUALITY_GOOD);
+  EXPECT_FALSE(values[1].value().bool_value());
+  EXPECT_EQ(values[1].quality(), DataCenterProto::QUALITY_BAD);
+  std::string error;
+  EXPECT_TRUE(DLT645LinkManagerTestPeer::EncodeData(status, values[0].value(), &error).empty());
+  EXPECT_FALSE(error.empty());
 }
 
 // 验证：decodeAndPublish 支持字符串裁剪与数值死区边界发布。
