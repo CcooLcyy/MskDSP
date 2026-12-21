@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stop_token>
 #include <string>
+#include <string_view>
 
 #include <grpcpp/support/status.h>
 
@@ -48,6 +49,8 @@ private:
                 std::string detail);
   FailureKind ReportFailure(CellularDialerProto::DialerStatus& status, FailureKind kind,
                             std::string error, std::string code = {});
+  FailureKind ReportSimFailure(CellularDialerProto::DialerStatus& status, std::string_view error,
+                               std::string_view code);
   void Publish(const CellularDialerProto::DialerStatus& status);
   void Wait(std::stop_token stopToken, std::chrono::milliseconds duration);
 
@@ -57,6 +60,7 @@ private:
   CellularDialerProto::DialerStatus status_;
   bool hasSavedConfig_{false};
   std::stop_source sessionStop_{std::nostopstate};
+  std::chrono::steady_clock::time_point nextFailureLog_{};
   std::shared_ptr<CellularDialerGrpcServiceImpl> service_;
 };
 

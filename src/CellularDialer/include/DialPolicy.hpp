@@ -17,36 +17,64 @@
 
 namespace CellularDialer {
 
-enum class FailureKind { Local, Network, LinkLost };
+inline constexpr auto kStatusPoll = std::chrono::seconds(1);
+inline constexpr auto kAddressPoll = std::chrono::milliseconds(250);
+inline constexpr auto kOnlinePoll = std::chrono::milliseconds(500);
+
+inline std::chrono::milliseconds RemainingWait(std::chrono::steady_clock::time_point deadline,
+                                               std::chrono::steady_clock::time_point now) {
+  using namespace std::chrono;
+  return std::max(milliseconds::zero(), ceil<milliseconds>(deadline - now));
+}
+
+// 一次注册查询超时不能重启本制式的总时限。
+class RegistrationWindow {
+  using Clock = std::chrono::steady_clock;
+
+public:
+  static constexpr auto kTimeout = std::chrono::seconds(45);
+  explicit RegistrationWindow(Clock::time_point start) : start_(start) {}
+
+  Clock::time_point deadline() const { return start_ + kTimeout; }
+  std::chrono::milliseconds QueryTimeout(Clock::time_point now) const {
+    return std::min(std::chrono::milliseconds(3000), RemainingWait(deadline(), now));
+  }
+  std::chrono::milliseconds Elapsed() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_);
+  }
+
+private:
+  Clock::time_point start_;
+};
+
+enum class FailureKind { Local, PppStartup, Network, LinkLost };
 
 class DialPolicy {
 public:
   CellularDialerProto::NetworkMode mode() const { return kModes[modeIndex_]; }
 
-  void Connected() { backoff_ = kInitialBackoff; }
-
   std::chrono::seconds Fail(FailureKind kind) {
+    using namespace std::chrono_literals;
     if (kind == FailureKind::LinkLost) {
-      return std::chrono::seconds(2);
+      return 0s;
+    }
+    if (kind == FailureKind::Local) {
+      return kStatusPoll;
     }
     if (kind == FailureKind::Network) {
-      if (modeIndex_ + 1 < kModes.size()) {
-        ++modeIndex_;
-        return std::chrono::seconds(2);
+      modeIndex_ = (modeIndex_ + 1) % kModes.size();
+      if (modeIndex_ == 0) {
+        return 5s;
       }
-      modeIndex_ = 0;
     }
-    const auto delay = backoff_;
-    backoff_ = std::min(backoff_ * 2, std::chrono::seconds(60));
-    return delay;
+    // 仅切换制式和组件启动失败需要额外间隔，避免连续创建 PPP 子进程。
+    return 2s;
   }
 
 private:
   static constexpr std::array kModes{
       CellularDialerProto::MODE_SA, CellularDialerProto::MODE_NSA, CellularDialerProto::MODE_LTE};
-  static constexpr auto kInitialBackoff = std::chrono::seconds(5);
   std::size_t modeIndex_{0};
-  std::chrono::seconds backoff_{kInitialBackoff};
 };
 
 inline bool IsApnAlnum(char ch) {

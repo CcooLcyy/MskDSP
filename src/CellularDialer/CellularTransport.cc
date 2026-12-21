@@ -26,7 +26,9 @@
 #include <thread>
 #include <utility>
 
+#include "CellularSim.hpp"
 #include "Logger.h"
+#include "PppSerialLock.hpp"
 
 namespace CellularDialer {
 namespace {
@@ -106,53 +108,13 @@ fs::path PppSerialLockPath(const std::string &path) {
   return fs::path("/var/lock") / ("LCK.." + fs::path(path).filename().string());
 }
 
-bool HasPppSerialLock(const std::string &path) {
-  const auto lock = PppSerialLockPath(path);
-  std::error_code error;
-  if (!fs::exists(lock, error)) {
-    return static_cast<bool>(error);
-  }
-  std::ifstream file(lock);
-  pid_t owner = 0;
-  return !(file >> owner) || owner <= 0 || ::kill(owner, 0) == 0 || errno != ESRCH;
+bool SerialAvailable(int fd, const std::string &path) {
+  struct stat serial{};
+  struct stat node{};
+  return ::fstat(fd, &serial) == 0 && ::stat(path.c_str(), &node) == 0 &&
+         serial.st_dev == node.st_dev && serial.st_ino == node.st_ino && serial.st_rdev == node.st_rdev &&
+         ::if_nametoindex(kPppInterface) == 0 && errno == ENODEV;
 }
-
-// 退出数据模式前使用与 pppd 兼容的锁文件，释放时只移除自己创建的锁。
-class PppSerialRecoveryLock {
-public:
-  ~PppSerialRecoveryLock() {
-    if (IsHeld()) {
-      ::unlink(path_.c_str());
-    }
-  }
-
-  bool Acquire(const std::string &port) {
-    char temporary[] = "/var/lock/mskdsp-ppp.XXXXXX";
-    const auto path = PppSerialLockPath(port);
-    const auto pid = std::format("{:>10}\n", ::getpid());
-    const Fd file(::mkostemp(temporary, O_CLOEXEC));
-    if (file.Get() < 0) {
-      return false;
-    }
-    const bool locked = ::write(file.Get(), pid.data(), pid.size()) == static_cast<ssize_t>(pid.size()) &&
-                        ::fstat(file.Get(), &identity_) == 0 && ::link(temporary, path.c_str()) == 0;
-    ::unlink(temporary);
-    if (locked) {
-      path_ = path;
-    }
-    return locked;
-  }
-
-  bool IsHeld() const {
-    struct stat current{};
-    return !path_.empty() && ::lstat(path_.c_str(), &current) == 0 &&
-           current.st_dev == identity_.st_dev && current.st_ino == identity_.st_ino;
-  }
-
-private:
-  fs::path path_;
-  struct stat identity_{};
-};
 
 std::string_view TrimLine(std::string_view line) {
   const auto first = line.find_first_not_of(" \t\r");
@@ -210,7 +172,7 @@ std::string_view AtLineForLog(std::string_view command, std::string_view line) {
     return "+CGDCONT:（参数已脱敏）";
   }
   if (line.starts_with("+CPIN:")) {
-    for (const auto status : {"READY"sv, "SIM PIN"sv, "SIM PUK"sv, "SIM PIN2"sv, "SIM PUK2"sv}) {
+    for (const auto status : {"READY"sv, "NOT READY"sv, "SIM PIN"sv, "SIM PUK"sv, "SIM PIN2"sv, "SIM PUK2"sv}) {
       if (TrimLine(line.substr(6)) == status) {
         return line;
       }
@@ -271,7 +233,7 @@ int SpawnPpp(const std::string &modem, int writeFd, pid_t &pid) {
       kPppd, modem, "115200", "nodetach", "lock", "modem", "nocrtscts",
       "noauth", "noipdefault", "ipcp-accept-local", "ipcp-accept-remote",
       "nodefaultroute", "noproxyarp", "nomultilink", "noipv6", "nopersist", "maxfail", "1",
-      "lcp-echo-interval", "10", "lcp-echo-failure", "3", "unit", "0", "ifname", kPppInterface,
+      "lcp-echo-interval", "3", "lcp-echo-failure", "3", "unit", "0", "ifname", kPppInterface,
       "logfd", "2", "connect", kConnectScript};
   std::array<char *, arguments.size() + 1> argv{};
   for (size_t i = 0; i < arguments.size(); ++i) {
@@ -408,10 +370,10 @@ void AtRecoveryCooldown::Sent(std::string_view usbInstance, Clock::time_point no
 }
 
 bool AtPort::Open(const std::string &path, std::string &error) {
-  return OpenSerial(path, error, false);
+  return OpenSerial(path, error, {});
 }
 
-bool AtPort::OpenSerial(const std::string &path, std::string &error, bool pppLockHeld) {
+bool AtPort::OpenSerial(const std::string &path, std::string &error, const std::function<bool()> &ownsLock) {
   Close();
   error.clear();
   Fd fd(::open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC));
@@ -421,10 +383,6 @@ bool AtPort::OpenSerial(const std::string &path, std::string &error, bool pppLoc
   }
   if (::flock(fd.Get(), LOCK_EX | LOCK_NB) < 0) {
     error = SystemError("AT 串口已占用或无法锁定", errno);
-    return false;
-  }
-  if (!pppLockHeld && HasPppSerialLock(path)) {
-    error = "AT 串口已被 PPP 锁定或无法确认锁状态";
     return false;
   }
   int exclusive = 0;
@@ -445,6 +403,19 @@ bool AtPort::OpenSerial(const std::string &path, std::string &error, bool pppLoc
     error = "AT 串口尚未释放数据线路规程";
     return false;
   }
+  const auto lockPath = PppSerialLockPath(path);
+  if (!SerialAvailable(fd.Get(), path) || (!ownsLock && !PppSerialRecoveryLock::PrepareForOpen(lockPath))) {
+    error = "AT 串口已被 PPP 锁定或无法确认设备状态";
+    return false;
+  }
+  const auto canConfigure = [&] {
+    return SerialAvailable(fd.Get(), path) &&
+           (ownsLock ? ownsLock() : !PppSerialRecoveryLock::IsBusy(lockPath));
+  };
+  if (!canConfigure()) {
+    error = kRecoveryUnsafe;
+    return false;
+  }
   if (::tcgetattr(fd.Get(), &original_) < 0 || ::ioctl(fd.Get(), TIOCEXCL) < 0) {
     error = SystemError("无法配置 AT 串口独占访问", errno);
     return false;
@@ -456,19 +427,31 @@ bool AtPort::OpenSerial(const std::string &path, std::string &error, bool pppLoc
   settings.c_cflag |= CLOCAL | CREAD;
   ::cfsetispeed(&settings, B115200);
   ::cfsetospeed(&settings, B115200);
-  if (::tcsetattr(fd.Get(), TCSANOW, &settings) < 0 || ::tcflush(fd.Get(), TCIOFLUSH) < 0) {
-    error = SystemError("无法设置 AT 串口波特率或清空缓冲区", errno);
-    ::tcsetattr(fd.Get(), TCSANOW, &original_);
+  if (!canConfigure() || ::tcsetattr(fd.Get(), TCSANOW, &settings) < 0 ||
+      !canConfigure() || ::tcflush(fd.Get(), TCIOFLUSH) < 0) {
+    const int number = errno;
+    const bool stillOwned = canConfigure();
+    error = stillOwned ? SystemError("无法设置 AT 串口波特率或清空缓冲区", number) : kRecoveryUnsafe;
+    if (stillOwned) {
+      ::tcsetattr(fd.Get(), TCSANOW, &original_);
+    }
     ::ioctl(fd.Get(), TIOCNXCL);
     return false;
   }
   fd_ = fd.Release();
-  LOG_INFO("已打开蜂窝模组 AT 串口 {}", path);
+  path_ = path;
+  ownsLock_ = ownsLock;
+  LOG_DEBUG("已打开蜂窝模组 AT 串口 {}", path);
   return true;
 }
 
+bool AtPort::CanUseSerial() const {
+  return SerialAvailable(fd_, path_) &&
+         (ownsLock_ ? ownsLock_() : !PppSerialRecoveryLock::IsBusy(PppSerialLockPath(path_)));
+}
+
 AtResponse AtPort::Command(std::string_view command, std::stop_token stop, std::chrono::milliseconds timeout) {
-  return Exchange(command, stop, timeout);
+  return Exchange(command, stop, timeout, [this] { return CanUseSerial(); });
 }
 
 AtResponse AtPort::Exchange(std::string_view command, std::stop_token stop, std::chrono::milliseconds timeout,
@@ -506,6 +489,9 @@ AtResponse AtPort::Exchange(std::string_view command, std::stop_token stop, std:
     return stop.stop_requested() ? fail("AT 命令已取消", "AT_CANCELLED", true)
                                 : fail("AT 命令等待超时", "AT_TIMEOUT", incompleteWrite);
   };
+  if (canWrite && !canWrite()) {
+    return fail(kRecoveryUnsafe, "AT_RECOVERY_UNSAFE", false);
+  }
   if (::tcflush(fd_, TCIFLUSH) < 0) {
     return fail(SystemError("无法清空 AT 串口接收缓冲区", errno), "AT_IO_ERROR", true);
   }
@@ -586,7 +572,9 @@ AtResponse AtPort::Exchange(std::string_view command, std::stop_token stop, std:
           const auto name = prefix.substr(0, prefix.size() - 1);
           if (value == name || value.starts_with(prefix)) {
             const auto code = AtErrorCode(value, prefix);
-            return fail(std::string("模组返回 ") + std::string(name), std::string(code.empty() ? name : code), false);
+            // 短信错误与设备错误使用不同编码，避免把同号 CMS 错误解释成 SIM 故障。
+            const auto identifier = code.empty() ? name : (name == "+CMS ERROR" ? value : code);
+            return fail(std::string("模组返回 ") + std::string(name), std::string(identifier), false);
           }
         }
         if (value != command) {
@@ -603,16 +591,40 @@ AtResponse AtPort::Exchange(std::string_view command, std::stop_token stop, std:
 
 bool AtPort::CanRecover(const ModemPort &port) const {
   std::string error;
-  const auto current = FindModem(error);
-  struct stat serial{};
-  struct stat node{};
-  return current && *current == port && ::fstat(fd_, &serial) == 0 && ::stat(port.node.c_str(), &node) == 0 &&
-         serial.st_dev == node.st_dev && serial.st_ino == node.st_ino && serial.st_rdev == node.st_rdev &&
-         ::if_nametoindex(kPppInterface) == 0 && errno == ENODEV;
+  return SerialAvailable(fd_, port.node) && FindModem(error) == port;
+}
+
+bool AtPort::CanControl(const ModemPort &port) const {
+  std::string error;
+  return CanUseSerial() && FindModem(error) == port;
+}
+
+AtResponse AtPort::WaitForSim(std::stop_token stop, const std::function<bool()> &canQuery,
+                              const std::function<void(const AtResponse &)> &onRetry) {
+  while (!stop.stop_requested()) {
+    if (!canQuery()) {
+      return {.error = kRecoveryUnsafe, .errorCode = "AT_PORT_BUSY"};
+    }
+    // 单次 CPIN 查询允许慢响应，查询未结束时不补发，也不重复初始化串口。
+    const auto next = Clock::now() + kStatusPoll;
+    auto response = Command("AT+CPIN?", stop, 5s);
+    if (const auto problem = SimProblemIn(response, true)) {
+      response.ok = false;
+      response.error = problem->reason;
+      response.errorCode = problem->code;
+    } else if (response.ok || response.errorCode.starts_with("AT_")) {
+      return response;
+    }
+    if (!stop.stop_requested()) {
+      onRetry(response);
+      WaitFor(-1, 0, next, stop);
+    }
+  }
+  return {.error = "已取消 SIM 卡检查", .errorCode = "AT_CANCELLED"};
 }
 
 AtResponse AtPort::PrepareDialing(const ModemPort &port, AtRecoveryCooldown &cooldown, std::stop_token stop) {
-  auto attention = Command("AT", stop);
+  auto attention = Command("AT", stop, kStatusPoll);
   if (attention.ok || attention.errorCode != "AT_TIMEOUT" || stop.stop_requested() || fd_ < 0) {
     return attention;
   }
@@ -621,7 +633,7 @@ AtResponse AtPort::PrepareDialing(const ModemPort &port, AtRecoveryCooldown &coo
     return attention;
   }
   PppSerialRecoveryLock lock;
-  if (!CanRecover(port) || !lock.Acquire(port.node)) {
+  if (!CanRecover(port) || !lock.Acquire(PppSerialLockPath(port.node))) {
     LOG_WARNING("跳过拨号启动串口恢复，无法确认设备实例、PPP 锁或 ppp0 空闲，串口={}", port.node);
     return attention;
   }
@@ -660,21 +672,28 @@ AtResponse AtPort::EscapeToCommandMode(std::stop_token stop, const std::function
   return attention;
 }
 
-AtResponse AtPort::RecoverCommandMode(const std::string &path) {
+AtResponse AtPort::RecoverCommandMode(const ModemPort &port) {
+  std::string error;
   PppSerialRecoveryLock lock;
-  if (!lock.Acquire(path) || ::if_nametoindex(kPppInterface) != 0) {
+  if (FindModem(error) != port || ::if_nametoindex(kPppInterface) != 0 ||
+      !lock.Acquire(PppSerialLockPath(port.node))) {
     return {.error = "无法独占拨号串口执行恢复", .errorCode = "AT_PORT_BUSY"};
   }
   AtPort at;
-  std::string error;
-  if (!at.OpenSerial(path, error, true)) {
+  // lock 的生存期覆盖 at，关闭串口还原配置时也必须仍持有本次锁。
+  if (!at.OpenSerial(port.node, error, [&lock, &port] {
+        std::string detail;
+        return lock.IsHeld() && FindModem(detail) == port;
+      })) {
     return {.error = std::move(error), .errorCode = "AT_PORT_CLOSED"};
   }
+  // 恢复或挂断期间也可能发生串口热插拔、锁替换或新 PPP 会话接管。
+  const auto canContinue = [&] { return at.CanUseSerial(); };
   const auto attention = at.Command("AT", {}, 1500ms);
   if (attention.ok || attention.errorCode != "AT_TIMEOUT") {
     return attention;
   }
-  const auto ready = at.EscapeToCommandMode({});
+  const auto ready = at.EscapeToCommandMode({}, canContinue);
   if (!ready.ok) {
     return ready;
   }
@@ -687,9 +706,13 @@ AtResponse AtPort::RecoverCommandMode(const std::string &path) {
 
 void AtPort::Close() {
   if (fd_ >= 0) {
-    ::tcsetattr(fd_, TCSANOW, &original_);
+    if (CanUseSerial()) {
+      ::tcsetattr(fd_, TCSANOW, &original_);
+    }
     ::ioctl(fd_, TIOCNXCL);
     ::close(std::exchange(fd_, -1));
+    ownsLock_ = {};
+    path_.clear();
   }
 }
 
@@ -851,6 +874,7 @@ std::optional<std::string> PppProcess::Ipv4() {
 }
 
 void PppProcess::Stop() {
+  CancelProbe();
   if (!IsRunning()) {
     return;
   }
@@ -870,9 +894,40 @@ std::string PppProcess::LastError() const {
   return lastError_;
 }
 
-bool PppProcess::ProbePeer(const std::string &address, uint16_t port, std::stop_token stop) {
-  if (stop.stop_requested() || !Ipv4()) {
+void PppProcess::CancelProbe() {
+  if (probeFd_ >= 0) {
+    ::close(std::exchange(probeFd_, -1));
+  }
+}
+
+std::optional<bool> PppProcess::ProbePeer(const std::string &address, uint16_t port, std::stop_token stop) {
+  if (stop.stop_requested() || pid_ <= 0 || interfaceIndex_ == 0 || !IsPppOwner(pid_) ||
+      ::if_nametoindex(kPppInterface) != interfaceIndex_) {
+    CancelProbe();
     return false;
+  }
+  if (probeFd_ >= 0) {
+    // 在线检查不能为一次 TCP 连接阻塞三秒。只收割已就绪的结果，超时由同一个截止点控制。
+    pollfd descriptor{probeFd_, POLLOUT, 0};
+    const auto events = ::poll(&descriptor, 1, 0);
+    if ((events == 0 || (events < 0 && errno == EINTR)) && Clock::now() < probeDeadline_) {
+      return std::nullopt;
+    }
+    const Fd socket(std::exchange(probeFd_, -1));
+    if (events <= 0) {
+      LOG_DEBUG("PPP 专网探测等待连接结果超时或失败");
+      return false;
+    }
+    int socketError = 0;
+    socklen_t length = sizeof(socketError);
+    if (::getsockopt(socket.Get(), SOL_SOCKET, SO_ERROR, &socketError, &length) < 0) {
+      socketError = errno;
+    }
+    if (socketError != 0 || (descriptor.revents & POLLOUT) == 0) {
+      LOG_DEBUG("{}", SystemError("PPP 专网探测连接失败", socketError));
+      return false;
+    }
+    return !stop.stop_requested() && Ipv4().has_value();
   }
   sockaddr_in peer{};
   peer.sin_family = AF_INET;
@@ -881,7 +936,7 @@ bool PppProcess::ProbePeer(const std::string &address, uint16_t port, std::stop_
     LOG_DEBUG("PPP 专网探测地址或端口无效");
     return false;
   }
-  const Fd socket(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+  Fd socket(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   if (socket.Get() < 0) {
     LOG_DEBUG("{}", SystemError("无法创建 PPP 专网探测套接字", errno));
     return false;
@@ -900,20 +955,9 @@ bool PppProcess::ProbePeer(const std::string &address, uint16_t port, std::stop_
       LOG_DEBUG("{}", SystemError("PPP 专网探测连接失败", errno));
       return false;
     }
-    const auto events = WaitFor(socket.Get(), POLLOUT, Clock::now() + 3s, stop);
-    if (events <= 0 || stop.stop_requested()) {
-      LOG_DEBUG("PPP 专网探测{}", stop.stop_requested() ? "已取消" : "等待连接结果超时或失败");
-      return false;
-    }
-    int socketError = 0;
-    socklen_t length = sizeof(socketError);
-    if (::getsockopt(socket.Get(), SOL_SOCKET, SO_ERROR, &socketError, &length) < 0) {
-      socketError = errno;
-    }
-    if (socketError != 0 || (events & POLLOUT) == 0) {
-      LOG_DEBUG("{}", SystemError("PPP 专网探测连接失败", socketError));
-      return false;
-    }
+    probeFd_ = socket.Release();
+    probeDeadline_ = Clock::now() + 3s;
+    return std::nullopt;
   }
   const bool connected = !stop.stop_requested() && Ipv4().has_value();
   LOG_DEBUG("PPP 专网探测{}", connected ? "成功" : "结束时链路已变化或操作已取消");
@@ -983,7 +1027,7 @@ void PppProcess::HandleOutput(std::string_view line) {
   }
 
   // 只转写已识别的诊断，避免原样记录模组回包、认证信息或运行环境参数。
-  if (line == "Failed (+CME ERROR)") {
+  if (line == "Failed (+CME ERROR)" && lastError_.find("+CME ERROR:") == std::string::npos) {
     lastError_ = "模组拨号返回 +CME ERROR";
   } else if (line.starts_with("chat: ")) {
     constexpr auto marker = "+CME ERROR:"sv;
@@ -1015,6 +1059,7 @@ void PppProcess::HandleOutput(std::string_view line) {
 }
 
 void PppProcess::ClearProcess() {
+  CancelProbe();
   pid_ = -1;
   interfaceIndex_ = 0;
   if (outputFd_ >= 0) {

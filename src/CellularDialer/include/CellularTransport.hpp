@@ -50,18 +50,24 @@ public:
   AtResponse Command(std::string_view command, std::stop_token stop,
                      std::chrono::milliseconds timeout = std::chrono::seconds(3));
   AtResponse PrepareDialing(const ModemPort &port, AtRecoveryCooldown &cooldown, std::stop_token stop);
+  bool CanControl(const ModemPort &port) const;
+  AtResponse WaitForSim(std::stop_token stop, const std::function<bool()> &canQuery,
+                        const std::function<void(const AtResponse &)> &onRetry);
   AtResponse EscapeToCommandMode(std::stop_token stop, const std::function<bool()> &canContinue = {},
                                  const std::function<void()> &onEscapeSent = {});
-  static AtResponse RecoverCommandMode(const std::string &path);
+  static AtResponse RecoverCommandMode(const ModemPort &port);
   void Close();
 
 private:
-  bool OpenSerial(const std::string &path, std::string &error, bool pppLockHeld);
+  bool OpenSerial(const std::string &path, std::string &error, const std::function<bool()> &ownsLock);
+  bool CanUseSerial() const;
   bool CanRecover(const ModemPort &port) const;
   AtResponse Exchange(std::string_view command, std::stop_token stop, std::chrono::milliseconds timeout,
                       const std::function<bool()> &canWrite = {}, const std::function<void()> &onFirstWrite = {});
 
   int fd_{-1};
+  std::string path_;
+  std::function<bool()> ownsLock_;
   termios original_{};
 };
 
@@ -79,7 +85,9 @@ public:
   std::optional<std::string> Ipv4();
   void Stop();
   std::string LastError() const;
-  bool ProbePeer(const std::string &address, uint16_t port, std::stop_token stop);
+  // 无结果表示正在连接，下次链路检查时继续，当前调用不等待网络。
+  std::optional<bool> ProbePeer(const std::string &address, uint16_t port, std::stop_token stop);
+  void CancelProbe();
 
 private:
   void ReadOutput();
@@ -89,6 +97,8 @@ private:
 
   pid_t pid_{-1};
   int outputFd_{-1};
+  int probeFd_{-1};
+  std::chrono::steady_clock::time_point probeDeadline_{};
   unsigned int interfaceIndex_{};
   int chatStatus_{-1};
   bool dialCommandSent_{false};
