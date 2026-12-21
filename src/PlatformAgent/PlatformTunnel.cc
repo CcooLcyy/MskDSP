@@ -118,7 +118,7 @@ void ReportFailure(const std::shared_ptr<ControlConnection> &control, const remo
   remote::DeviceMessage message;
   message.mutable_tunnel_failure()->set_tunnel_id(request.tunnel_id());
   message.mutable_tunnel_failure()->set_message(reason);
-  LOG_WARNING("平台接入发送隧道失败通知，隧道={}，原因={}", request.tunnel_id(), reason);
+  LOG_WARNING("平台接入发送隧道失败通知，隧道={}，服务={}，原因={}", request.tunnel_id(), request.service(), reason);
   control->Send(message);
 }
 }  // namespace

@@ -95,6 +95,27 @@ TEST(PlatformAgentTargets, AnnouncesOnlyCurrentAllowedServices) {
   EXPECT_EQ(agent::AvailableServices(config, {}), (std::vector<std::string>{"ModuleManager", "ssh", "vertical-security"}));
 }
 
+// 验证默认允许远程管理运行中的蜂窝拨号模块，服务上报与隧道解析均受运行状态、监听地址和白名单限制。
+TEST(PlatformAgentTargets, CellularDialerUsesDefaultModuleTunnelWithoutSsh) {
+  agent::Config config;
+  config.sshEnabled = false;
+  const std::vector<agent::RunningModule> running{{"CellularDialer", "0.0.0.0:17323"}};
+  EXPECT_EQ(agent::AvailableServices(config, running), (std::vector<std::string>{"ModuleManager", "CellularDialer"}));
+  const auto target = agent::ResolveEndpoint(config, "CellularDialer", running);
+  ASSERT_TRUE(target);
+  EXPECT_EQ(target->host, "127.0.0.1");
+  EXPECT_EQ(target->port, 17323);
+
+  const auto expectUnavailable = [&](const std::vector<agent::RunningModule> &modules) {
+    EXPECT_EQ(agent::AvailableServices(config, modules), (std::vector<std::string>{"ModuleManager"}));
+    EXPECT_FALSE(agent::ResolveEndpoint(config, "CellularDialer", modules));
+  };
+  expectUnavailable({});
+  expectUnavailable({{"CellularDialer", "10.0.0.1:17323"}});
+  config.allowedModules.erase("CellularDialer");
+  expectUnavailable(running);
+}
+
 // 验证纵密维护能力由 SSH 维护开关控制，且始终解析到固定管理服务。
 TEST(PlatformAgentTargets, VerticalSecurityUsesFixedMaintenanceEndpoint) {
   agent::Config config;

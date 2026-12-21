@@ -22,7 +22,7 @@ struct Config {
   uint16_t managerPort{17000};
   uint16_t sshPort{10022};
   OrdinaryNetworkConfig networkConfig;
-  std::set<std::string> allowedModules{"DataCenter", "IEC104", "IEC61850", "ModbusRTU", "ModbusTCP", "DLT645", "AGC", "AVC", "Calc", "ControlOrchestrator", "ConfigPusher", "MQTTManager", "BoardIO", "DeviceInfo"};
+  std::set<std::string> allowedModules{"DataCenter", "IEC104", "IEC61850", "ModbusRTU", "ModbusTCP", "DLT645", "AGC", "AVC", "Calc", "ControlOrchestrator", "ConfigPusher", "MQTTManager", "BoardIO", "DeviceInfo", "CellularDialer"};
 };
 
 struct RunningModule {
