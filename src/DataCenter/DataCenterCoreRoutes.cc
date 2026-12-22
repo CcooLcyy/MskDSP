@@ -38,6 +38,7 @@ void DataCenterCore::rebuildAgcPowerRoutes() {
   ++agcRouteRevision_;
   decltype(agcCommandRoutes_) commands;
   decltype(agcMeasurementRoutes_) measurements;
+  std::unordered_map<EndpointKey, size_t, EndpointKeyHash> writerCounts;
   for (const auto &[src, destinations] : routes_) {
     if (src.moduleName == "AGC" && destinations.size() == 1) {
       const auto &dst = *destinations.begin();
@@ -54,6 +55,10 @@ void DataCenterCore::rebuildAgcPowerRoutes() {
       }
     }
     for (const auto &dst : destinations) {
+      if (dst.moduleName == "ModbusRTU") {
+        uint32_t deviceId = 0;
+        if (tryResolveConnId(dst, &deviceId)) ++writerCounts[{deviceId, dst.tag}];
+      }
       uint32_t groupId = 0;
       if (dst.moduleName != "AGC" || !tryResolveConnId(dst, &groupId)) continue;
       auto [it, unique] = measurements.try_emplace(EndpointKey{groupId, dst.tag});
@@ -72,6 +77,20 @@ void DataCenterCore::rebuildAgcPowerRoutes() {
   }
   agcCommandRoutes_ = std::move(commands);
   agcMeasurementRoutes_ = std::move(measurements);
+
+  // 仅向分档计算暴露唯一的设备写入来源，不改变普通转发与写后反馈的语义。
+  std::vector<mskdsp::agc::WriteRoute> writes, reads;
+  const auto append = [this](auto &out, const EndpointKey &key, const AgcRoute &route) {
+    const auto it = connections_.find(route.device.connId);
+    if (it != connections_.end()) {
+      out.push_back({key.connId, key.tag, route.device.connId, it->second.conn_name(), route.device.tag, route.revision});
+    }
+  };
+  for (const auto &[key, write] : agcCommandRoutes_) {
+    if (writerCounts[write.device] == 1) append(writes, key, write);
+  }
+  for (const auto &[key, read] : agcMeasurementRoutes_) append(reads, key, read.source);
+  agcWriteRoutes_.Replace(std::move(writes), std::move(reads));
 
   // 配对失效时丢弃整条命令，避免重订阅把旧设点当普通写重放。
   const auto removed = std::erase_if(latestByDst_, [this](const auto &entry) {

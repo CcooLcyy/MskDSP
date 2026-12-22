@@ -47,11 +47,18 @@ struct PowerObservation {
   std::optional<PowerWriteGrid> writeGrid;
   bool invalidWriteGrid{false};
   std::optional<Decimal> firstAdjustedKw;
+  // 编码基准用于恢复设点，首次补偿前的实测用于判断补偿实际生效了多少。
+  std::optional<Decimal> adjustmentBaselineKw;
 
   void RecordWriteGrid(const DataCenterProto::AgcPowerFeedback &feedback, const Decimal &requestedKw);
+  bool ConfirmsAdjustment(const Decimal &encoded, const Decimal &measured) const;
 
   const Decimal &OriginalEncodedKw() const {
     return writeGrid ? writeGrid->originalEncodedKw : originalKw;
+  }
+
+  const Decimal &AdjustmentBaselineKw() const {
+    return adjustmentBaselineKw ? *adjustmentBaselineKw : OriginalEncodedKw();
   }
 
   const Decimal &EncodedKw(const Decimal &publishedKw) const {
@@ -63,6 +70,8 @@ struct PowerObservation {
   uint32_t sourceConnId{0};
   std::string sourceTag;
   uint64_t routeRevision{0};
+  int64_t previousObservedAtMs{0};
+  Decimal previousObservedKw;
   int64_t observedAtMs{0};
   Decimal observedKw;
   bool stationary{false};
@@ -113,6 +122,10 @@ struct PowerObservation {
     sourceConnId = update.src_conn_id();
     sourceTag = update.src_tag();
     stationary = RepeatedFreshValue(measured, nowMs, validityMs);
+    // 只保留同一路由、带写点信息的连续关联实测。普通采样不能提供近稳证据。
+    previousObservedAtMs = !interrupted && sameSource && writeGrid && !invalidWriteGrid && feedback.has_write_grid()
+                               ? observedAtMs : 0;
+    if (previousObservedAtMs != 0) previousObservedKw = observedKw;
     interrupted = false;
     observedAtMs = update.ts_ms();
     observedKw = measured;
@@ -122,6 +135,8 @@ struct PowerObservation {
 
 struct PowerFeedbackRound {
   uint64_t revision{0};
+  uint64_t writePointRevision{0};
+  std::optional<Decimal> detectedStepKw;
   Decimal desiredTotalKw;
   Decimal programmedTotalKw;
   std::chrono::steady_clock::time_point startedAt{};

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "AgcWriteRegistry.h"
 #include "DataCenterCore.h"
 
 namespace {
@@ -137,6 +138,109 @@ protected:
   DataCenterCore core;
   std::vector<DataCenterProto::PointUpdate> updates;
 };
+
+// 验证：首次下发前就能配对，无关路由不破坏原版本，双来源、跨设备和多出口不能分档。
+TEST_P(AgcPowerRoutingTest, ResolvesWritePointsBeforeDispatchAndInvalidatesAmbiguousRoutes) {
+  using namespace mskdsp::agc;
+  const WritePointSpec spec{*mskdsp::numeric::Decimal20::Parse("0.66"), {}, 0, 65535};
+  WriteTableSource tables;
+  tables.Replace({{2, "逆变器甲", {{"设备写点", spec}}, {"设备实测"}},
+                  {3, "逆变器乙", {{"设备写点", spec}}, {"设备实测"}}});
+  const auto resolve = [] { return ResolveWritePoints(1, {{"成员设点", "成员量测"}}); };
+  const auto first = resolve();
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->points.size(), 1u);
+  EXPECT_EQ(first->points.front().stepKw, spec.stepKw);
+  DataCenterProto::UpsertRoutesRequest routes;
+  *routes.add_routes() = MakeRoute(3, "设备实测", 4, "另一路遥测");
+  ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  EXPECT_TRUE(WritePointsCurrent(first->revision));
+  *routes.add_routes() = MakeRoute(3, "设备实测", 1, "成员量测");
+  ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  EXPECT_FALSE(WritePointsCurrent(first->revision));
+  EXPECT_FALSE(resolve());
+  routes.set_replace(true);
+  *routes.add_routes() = MakeRoute(1, "成员设点", 2, "设备写点");
+  ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  EXPECT_FALSE(resolve());
+  *routes.add_routes() = MakeRoute(1, "成员设点", 3, "设备写点");
+  ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  EXPECT_FALSE(resolve());
+  routes.clear_routes();
+  *routes.add_routes() = MakeRoute(1, "成员设点", 2, "设备写点");
+  *routes.add_routes() = MakeRoute(2, "设备实测", 1, "成员量测");
+  *routes.add_routes() = MakeRoute(4, "旁路命令", 2, "设备写点");
+  ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  EXPECT_FALSE(resolve());
+}
+
+// 验证：整组解析拒绝同设备重复分配与缺点，模块重叠时停用，释放后不能复用旧版本。
+TEST(AgcWriteRegistryTest, IsolatesOwnersAndOnlyInvalidatesAffectedGroups) {
+  using namespace mskdsp::agc;
+  const WritePointSpec spec{*mskdsp::numeric::Decimal20::Parse("0.66"), {}, 0, 65535};
+  const WriteTable table{2, "甲", {{"写", spec}, {"写二", spec}}, {"读", "读二"}};
+  const auto resolve = [] { return ResolveWritePoints(1, {{"设点", "量测"}}); };
+  WriteRouteSource routes;
+  routes.Replace({{1, "设点", 2, "甲", "写"}, {1, "设点二", 2, "甲", "写二"}},
+                 {{1, "量测", 2, "甲", "读"}, {1, "量测二", 2, "甲", "读二"}});
+  EXPECT_FALSE(WritePointsCurrent(0));
+  EXPECT_FALSE(resolve());
+  {
+    WriteTableSource tables;
+    tables.Replace({table});
+    const auto first = resolve();
+    ASSERT_TRUE(first);
+    EXPECT_FALSE(ResolveWritePoints(1, {{"设点", "量测"}, {"设点二", "量测二"}}));
+    EXPECT_FALSE(ResolveWritePoints(1, {{"设点", "量测"}, {"缺失", "量测二"}}));
+    tables.Upsert(table);
+    tables.Upsert({3, "乙", {{"写", spec}}, {"读"}});
+    EXPECT_TRUE(WritePointsCurrent(first->revision));
+    {
+      WriteTableSource duplicate;
+      duplicate.Replace({table});
+      EXPECT_FALSE(resolve());
+      EXPECT_FALSE(WritePointsCurrent(first->revision));
+      duplicate.Erase(2);
+      EXPECT_TRUE(resolve());
+    }
+    const auto restored = resolve();
+    ASSERT_TRUE(restored);
+    EXPECT_NE(first->revision, restored->revision);
+    tables.Erase(2);
+    EXPECT_FALSE(WritePointsCurrent(restored->revision));
+    EXPECT_FALSE(resolve());
+    tables.Upsert(table);
+    ASSERT_TRUE(resolve());
+    {
+      WriteRouteSource duplicate;
+      duplicate.Replace({{1, "设点", 2, "甲", "写"}}, {{1, "量测", 2, "甲", "读"}});
+      EXPECT_FALSE(resolve());
+      duplicate.Replace({}, {});
+      EXPECT_TRUE(resolve());
+    }
+    EXPECT_TRUE(resolve());
+  }
+  EXPECT_FALSE(resolve());
+}
+
+// 验证：同串口同从站的两个逻辑连接不能重复分配；不同串口允许复用从站地址。
+TEST(AgcWriteRegistryTest, RejectsRepeatedPhysicalDeviceAcrossDifferentConnections) {
+  using namespace mskdsp::agc;
+  const WritePointSpec spec{*mskdsp::numeric::Decimal20::Parse("0.66"), {}, 0, 65535};
+  WriteRouteSource routes;
+  routes.Replace({{1, "设点甲", 2, "甲", "写"}, {1, "设点乙", 3, "乙", "写"}},
+                 {{1, "量测甲", 2, "甲", "读"}, {1, "量测乙", 3, "乙", "读"}});
+  const auto resolve = [] { return ResolveWritePoints(1, {{"设点甲", "量测甲"}, {"设点乙", "量测乙"}}); };
+  WriteTableSource tables;
+  WriteTable a{2, "甲", {{"写", spec}}, {"读"}};
+  WriteTable b{3, "乙", {{"写", spec}}, {"读"}};
+  a.physicalDevice = b.physicalDevice = "1/7/RS485-1";
+  tables.Replace({a, b});
+  EXPECT_FALSE(resolve());
+  b.physicalDevice = "1/7/RS485-2";
+  tables.Upsert(b);
+  ASSERT_TRUE(resolve());
+}
 
 // 验证：单点和批量下发只采信当前路由，重订阅能恢复命令，反馈标识和写点参数只实时返回配对成员。
 TEST_P(AgcPowerRoutingTest, ResolvesMeasurementAndOnlyForwardsLiveFeedbackToItsMember) {

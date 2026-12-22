@@ -1649,6 +1649,8 @@ mskdsp_add_isolated_test(agvcStrategy_test)
 
 add_executable(agcGroupManager_test
   agc_group_manager_test.cc
+  ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCAutoAllocation.cc
+  ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCStepAllocation.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCGroupManager.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCGroupStore.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCDefaultPoints.cc
@@ -1730,6 +1732,8 @@ mskdsp_add_isolated_test(agcControlProfileStore_test)
 
 add_executable(agcControl_test
   agc_control_test.cc
+  agc_step_allocation_test.cc
+  ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCStepAllocation.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCControl.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCDefaultPoints.cc
   ${CMAKE_SOURCE_DIR}/src/AGVC/AGC/AGCGroupValidation.cc

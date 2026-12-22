@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "AGCGroupManager.h"
+#include "AgcWriteRegistry.h"
 #include "DataCenter_mock.grpc.pb.h"
 #include "mskdsp/AgvcControlMode.hpp"
 #include "support/AgvcSetpoint.hpp"
@@ -1139,6 +1140,196 @@ TEST(AgcGroupManagerTest, SharedMeasurementTagOmitsReadTarget) {
     EXPECT_FALSE(writes.front().agc_dispatch().has_read_target());
   }
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+struct FourInverterTables {
+  mskdsp::agc::WriteRouteSource routes;
+  mskdsp::agc::WriteTableSource tables;
+
+  void Bind(uint32_t group, const AGCProto::GroupConfig &config, const char *step) {
+    using namespace mskdsp::agc;
+    const WritePointSpec point{AGC::Decimal::Parse(step).value(), {}, 0, 65535};
+    std::vector<WriteRoute> writes, measurements;
+    std::vector<WriteTable> devices;
+    uint32_t id = 100;
+    for (const auto &member : config.members()) {
+      writes.push_back({group, member.p_set().signal().tag(), id, member.member_name(), "写"});
+      measurements.push_back({group, member.p_meas().tag(), id, member.member_name(), "读"});
+      devices.push_back({id, member.member_name(), {{"写", point}}, {"读"}});
+      ++id;
+    }
+    routes.Replace(std::move(writes), std::move(measurements));
+    tables.Replace(std::move(devices));
+  }
+};
+
+// 验证：即使读写路由完整，旧组、周期、增量、单位不明、二次换算和固定参数都保留原输出。
+TEST(AgcGroupManagerTest, MatchedWriteTablesDoNotOverrideExistingControlPolicies) {
+  FourInverterTables source;
+  auto request = MakeFourMemberGroupReq("g-legacy-grid");
+  auto *config = request.mutable_config();
+  config->set_control_mode(AGCProto::CONTROL_MODE_PI_EVENT);
+  source.Bind(1, *config, "0.66");
+  AGC::ControlInput input;
+  input.hasCmdRaw = true;
+  input.cmdRaw = AGC::Decimal::Parse("9.24").value();
+  const auto original = AGC::ComputeControlOutput(*config, input, AGVC::WeightedStrategy{});
+  ASSERT_TRUE(original);
+  const auto check = [&](bool expected) {
+    auto output = *original;
+    AGC::ApplyAutomaticSteps(1, *config, input, {}, output);
+    EXPECT_EQ(output.writePointRevision != 0, expected);
+    EXPECT_EQ(output.detectedStepKw.has_value(), expected);
+    EXPECT_EQ(output.memberTargetKw != original->memberTargetKw, expected);
+    EXPECT_EQ(output.memberPublishKw, output.memberTargetKw);
+    EXPECT_EQ(output.nextLastMemberTargetKw, output.memberTargetKw);
+  };
+  check(true);
+  config->clear_control_mode();
+  check(false);
+  config->set_control_mode(AGVC::kPeriodicAllocation<AGCProto::ControlMode>);
+  check(false);
+  config->set_control_mode(AGCProto::CONTROL_MODE_PI_EVENT);
+  auto *set = config->mutable_members(2)->mutable_p_set();
+  set->set_mode(AGCProto::VALUE_MODE_DELTA);
+  check(false);
+  set->set_mode(AGCProto::VALUE_MODE_ABSOLUTE);
+  set->mutable_signal()->set_unit("%");
+  check(false);
+  set->mutable_signal()->set_unit("kW");
+  set->mutable_signal()->set_scale_decimal("0.66");
+  check(false);
+  set->mutable_signal()->clear_scale_decimal();
+  input.controlProfile.add_members()->set_max_step_kw(5);
+  check(false);
+  input.controlProfile.Clear();
+  input.controlProfile.set_version(2);
+  check(false);
+  input.controlProfile.Clear();
+  check(true);
+}
+
+// 验证：第一次同步命令就按整数写点分档，同一目标过期重算不轮换，下一目标才轮换。
+TEST(AgcGroupManagerTest, FirstCommandBalancesWriteStepsAndOnlyRotatesOnNewTargets) {
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  FourInverterTables source;
+  GroupManager manager("AGC", dir.path() / "config.db");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-first-grid";
+  auto request = MakeFourMemberGroupReq(kGroup);
+  request.mutable_config()->set_control_mode(AGCProto::CONTROL_MODE_PI_EVENT);
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto id = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, id, 1));
+  source.Bind(id, request.config(), "0.66");
+  for (const auto &m : request.config().members()) PublishDoublePoint(&state, id, m.p_meas().tag().c_str(), 40);
+  ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TOTAL", 160));
+  const auto command = [&](const char *value) {
+    return ExecuteDecimalCommand(&manager, kGroup, id, "P_CMD", value);
+  };
+  const auto first = command("9.24");
+  ASSERT_EQ(first.status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(first.accepted_value_decimal(), "9.24000000000000000000");
+  AGC::GroupManagerTestAccess::AdvanceSetpointTime(manager, kGroup, std::chrono::seconds(65));
+  ASSERT_EQ(command("9.24").status(), DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_EQ(command("601").status(), DataCenterProto::COMMAND_REJECTED);
+  const auto second = command("17.32");
+  ASSERT_EQ(second.status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(second.requested_value_decimal(), "17.32000000000000000000");
+  EXPECT_EQ(second.accepted_value_decimal(), "17.16000000000000000000");
+  for (int i = 0; i < 4; ++i) {
+    const auto history = state.GetPublishedUpdates(id, request.config().members(i).p_set().signal().tag());
+    ASSERT_EQ(history.size(), 2u);
+    EXPECT_EQ(history[0].value().decimal_value(), i < 2 ? "2.64000000000000000000" : "1.98000000000000000000");
+    EXPECT_EQ(history[1].value().decimal_value(), i < 2 ? "3.96000000000000000000" : "4.62000000000000000000");
+  }
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：订阅入口采用相同的分档，点表缺失时整组恢复原分配，换倍率后从下一条命令重新识别。
+TEST(AgcGroupManagerTest, SubscriptionUsesLiveTablesWithoutPartialOptimization) {
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  FourInverterTables source;
+  GroupManager manager("AGC", dir.path() / "config.db");
+  manager.setDataCenterStub(MakeStub(&state));
+  constexpr auto kGroup = "g-live-grid";
+  auto request = MakeFourMemberGroupReq(kGroup);
+  request.mutable_config()->set_control_mode(AGCProto::CONTROL_MODE_PI_EVENT);
+  request.mutable_config()->mutable_outputs()->mutable_p_total_target()->set_tag("P_TARGET");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto id = info.conn_id();
+  ASSERT_TRUE(WaitForSubscriptionCount(state, id, 1));
+  source.Bind(id, request.config(), "0.66");
+  for (const auto &m : request.config().members()) PublishDoublePoint(&state, id, m.p_meas().tag().c_str(), 40);
+  ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TOTAL", 160));
+  PublishDecimalPoint(&state, id, "P_CMD", "17.32");
+  ASSERT_TRUE(WaitForLatestDecimal(state, id, "P_TARGET", "17.16000000000000000000"));
+  ASSERT_TRUE(WaitForLatestDecimal(state, id, "INV4_P_SET", "3.96000000000000000000"));
+  source.tables.Erase(101);
+  PublishDoublePoint(&state, id, "INV1_P_MEAS", 41);
+  ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TOTAL", 161));
+  PublishDecimalPoint(&state, id, "P_CMD", "10");
+  for (const auto &m : request.config().members()) {
+    ASSERT_TRUE(WaitForLatestDecimal(state, id, m.p_set().signal().tag().c_str(), "2.50000000000000000000"));
+    EXPECT_EQ(state.GetPublishCount(id, m.p_set().signal().tag()), 2u);
+  }
+  source.Bind(id, request.config(), "1");
+  PublishDecimalPoint(&state, id, "P_CMD", "18.1");
+  EXPECT_TRUE(WaitForLatestDecimal(state, id, "P_TARGET", "18.00000000000000000000"));
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+}
+
+// 验证：首轮无需重分档也能按两次同档实测补偿，换表后相同回读只能更新汇总。
+TEST(AgcGroupManagerTest, NearSteadyFeedbackCannotAdjustAcrossTableRevisions) {
+  for (const bool rebind : {false, true}) {
+    SCOPED_TRACE(rebind);
+    ScopedTempDir dir;
+    FakeDataCenterState state;
+    FourInverterTables source;
+    GroupManager manager("AGC", dir.path() / "config.db");
+    manager.setDataCenterStub(MakeStub(&state));
+    constexpr auto kGroup = "g-steady-grid";
+    auto request = MakeFourMemberGroupReq(kGroup);
+    request.mutable_config()->set_control_mode(AGCProto::CONTROL_MODE_PI_EVENT);
+    request.mutable_config()->mutable_outputs()->mutable_p_total_target()->set_tag("P_TARGET");
+    AGCProto::GroupInfo info;
+    ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+    const auto id = info.conn_id();
+    ASSERT_TRUE(WaitForSubscriptionCount(state, id, 1));
+    source.Bind(id, request.config(), "0.66");
+    auto stamp = MeasurementTimeMs() - 100;
+    for (const auto &m : request.config().members()) PublishDoublePoint(&state, id, m.p_meas().tag().c_str(), 10, stamp);
+    ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TOTAL", 40));
+    ASSERT_EQ(ExecuteDecimalCommand(&manager, kGroup, id, "P_CMD", "18.48").status(), DataCenterProto::COMMAND_ACCEPTED);
+    for (const char *reading : {"4.43", "4.42"}) {
+      for (const auto &m : request.config().members()) {
+        const auto writes = state.GetPublishedUpdates(id, m.p_set().signal().tag());
+        ASSERT_EQ(writes.size(), 1u);
+        DeliverPowerSample(state, writes.front(), 0, &stamp, [&](auto &sample) {
+          sample.mutable_value()->set_decimal_value(reading);
+          auto *grid = sample.mutable_agc_feedback()->mutable_write_grid();
+          grid->set_step_decimal("0.66");
+          grid->set_setpoint_decimal("4.62");
+          grid->set_increase_steps(65528);
+          grid->set_decrease_steps(7);
+        });
+      }
+      if (std::string_view(reading) == "4.43") {
+        ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TOTAL", 17.72));
+        if (rebind) source.Bind(id, request.config(), "1");
+      }
+    }
+    ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TOTAL", 17.68));
+    if (!rebind) ASSERT_TRUE(WaitForLatestDouble(state, id, "P_TARGET", 19.14));
+    ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+    size_t count = 0;
+    for (const auto &m : request.config().members()) count += state.GetPublishCount(id, m.p_set().signal().tag());
+    EXPECT_EQ(count, rebind ? 4u : 5u);
+  }
 }
 
 // 验证：按写点整步补偿，撤回后即使实测滞后也不重复扣减，受限成员继续恢复时可逐步撤回。

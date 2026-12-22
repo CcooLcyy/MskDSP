@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "AGC.pb.h"
+#include "AGCAutoAllocation.hpp"
 #include "AGCControl.h"
 #include "AGCControlProfileStore.h"
 #include "AGCGroupStore.h"
@@ -137,6 +138,7 @@ private:
     PowerFeedbackRound powerFeedback;
     // 只在成功发出整步余量后轮换同权成员，不改变常规设点分配。
     size_t nextPowerAllocationIndex{0};
+    WriteStepCursor stepCursor;
 
     bool hasLastDesiredTotalKw{false};
     Decimal lastDesiredTotalKw;

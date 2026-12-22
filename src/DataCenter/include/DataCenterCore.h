@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "AgcWriteRegistry.h"
 #include "DataCenter.pb.h"
 
 namespace DataCenter {
@@ -140,6 +141,7 @@ private:
   std::unordered_map<EndpointKey, AgcRoute, EndpointKeyHash> agcCommandRoutes_;
   std::unordered_map<EndpointKey, AgcMeasurementRoute, EndpointKeyHash> agcMeasurementRoutes_;
   uint64_t agcRouteRevision_{0};
+  mskdsp::agc::WriteRouteSource agcWriteRoutes_;
   std::unordered_map<EndpointKey, DataCenterProto::PointUpdate, EndpointKeyHash> latestByDst_;
   std::unordered_map<EndpointKey, DataCenterProto::SourcePointUpdate, EndpointKeyHash> latestBySrc_;
   uint64_t sourceUpdateSequence_{0};

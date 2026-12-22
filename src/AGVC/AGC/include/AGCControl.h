@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -85,6 +86,11 @@ struct ControlOutput {
   std::vector<Decimal> nextLastMemberTargetKw;
 
   std::vector<Decimal> nextIntegralMemoryKw;
+
+  // 只在整组写点和约束核对通过时用于发布和写后观察。
+  uint64_t writePointRevision{0};
+  std::optional<Decimal> detectedStepKw;
+  std::optional<size_t> nextStepIndex;
 };
 
 struct DefaultPointOutput {

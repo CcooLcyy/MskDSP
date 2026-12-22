@@ -21,6 +21,7 @@
 #include <grpcpp/client_context.h>
 #include <grpcpp/support/status.h>
 
+#include "AgcWriteRegistry.h"
 #include "MQTTManager.grpc.pb.h"
 #include "ModbusRTU.pb.h"
 #include "ModbusRTUBus.h"
@@ -281,6 +282,8 @@ private:
     std::jthread dcCommandWriteThread;
   };
 
+  static mskdsp::agc::WriteTable makeAgcWriteTable(const LinkRuntime& link);
+  void updateAgcWriteTableLocked(const LinkRuntime& link);
   static grpc::Status validateConnName(const std::string& connName);
   static grpc::Status normalizeLinkConfig(const ModbusRTUProto::LinkConfig& config, ModbusRTUProto::LinkConfig* out);
   static SerialKey makeSerialKey(const ModbusRTUProto::SerialConfig& serial);
@@ -350,6 +353,7 @@ private:
   std::mutex pointTableMutationMu_;
   std::unordered_set<std::string> stoppingByName_;
   PanelIndicators panel_;
+  mskdsp::agc::WriteTableSource agcWriteTables_;
   std::unordered_map<std::string, LinkRuntime> linksByName_;
   std::unordered_map<SerialKey, BusEntry, SerialKeyHash> buses_;
   std::unordered_map<MqttKey, BusEntry, MqttKeyHash> mqttBuses_;

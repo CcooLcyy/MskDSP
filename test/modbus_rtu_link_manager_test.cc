@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "AgcWriteRegistry.h"
 #include "Alarm.grpc.pb.h"
 #include "AlarmService.h"
 #include "DataCenter_mock.grpc.pb.h"
@@ -2475,6 +2476,66 @@ TEST(ModbusRtuLinkManagerTest, UpsertPointTableKeepsStoppedUntilExplicitStart) {
   ASSERT_TRUE(mgr.StopLink("conn-start-explicit").ok());
 }
 
+// 验证：生效点表直接提供整数档位，失败保存不污染旧版本，换点、改名和删除及时撤回旧绑定。
+TEST(ModbusRtuLinkManagerTest, ExposesOnlyCommittedIntegerWritePointsBeforeFirstCommand) {
+  using namespace mskdsp::agc;
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  LinkManagerTestEnv env;
+  auto& mgr = env.mgr;
+  mgr.setDataCenterStub(stub);
+  ModbusRTUProto::LinkInfo info;
+  ASSERT_TRUE(mgr.UpsertLink(MakeMinimalLinkReq("grid", "/dev/ttyUSB0", 1), &info).ok());
+  const auto id = info.conn_id();
+  WriteRouteSource routes;
+  auto bind = [&](const std::string& name) {
+    routes.Replace({{10, "设点", id, name, "set"}}, {{10, "量测", id, name, "power"}});
+  };
+  bind("grid");
+  const auto resolve = [] { return ResolveWritePoints(10, {{"设点", "量测"}}); };
+  EXPECT_FALSE(resolve());
+  ModbusRTUProto::UpsertPointTableRequest request;
+  request.set_conn_name("grid");
+  request.set_replace(true);
+  *request.add_points() = MakeHoldingRegisterPoint("power", 13);
+  *request.add_points() = MakeWriteSingleRegisterPoint("set", 21);
+  request.mutable_points(1)->set_scale_decimal("0.66");
+  ASSERT_TRUE(mgr.UpsertPointTable(request).ok());
+  const auto first = resolve();
+  ASSERT_TRUE(first);
+  ASSERT_EQ(first->points.size(), 1u);
+  EXPECT_EQ(first->points.front().stepKw.ToString(), "0.66");
+  EXPECT_EQ(first->points.front().minCode, 0);
+  EXPECT_EQ(first->points.front().maxCode, 65535);
+  request.set_expected_revision(1);
+  *request.mutable_points(1) = MakeWriteMultipleRegistersPoint("set", 21);
+  request.mutable_points(1)->set_type(ModbusRTUProto::DATA_TYPE_INT32);
+  request.mutable_points(1)->set_scale_decimal("0.125");
+  request.mutable_points(1)->set_offset_decimal("-1.5");
+  EXPECT_EQ(mgr.UpsertPointTable(request).error_code(), grpc::StatusCode::ABORTED);
+  EXPECT_TRUE(WritePointsCurrent(first->revision));
+  request.clear_expected_revision();
+  ASSERT_TRUE(mgr.UpsertPointTable(request).ok());
+  EXPECT_FALSE(WritePointsCurrent(first->revision));
+  const auto wide = resolve();
+  ASSERT_TRUE(wide);
+  EXPECT_EQ(wide->points.front().stepKw.ToString(), "0.125");
+  EXPECT_EQ(wide->points.front().offsetKw.ToString(), "-1.5");
+  EXPECT_EQ(wide->points.front().minCode, -2147483648LL);
+  EXPECT_EQ(wide->points.front().maxCode, 2147483647);
+  *request.mutable_points(1) = MakeWriteSingleRegisterBoolPoint("set", 21);
+  ASSERT_TRUE(mgr.UpsertPointTable(request).ok());
+  EXPECT_FALSE(resolve());
+  *request.mutable_points(1) = MakeWriteSingleRegisterPoint("set", 21);
+  ASSERT_TRUE(mgr.UpsertPointTable(request).ok());
+  ASSERT_TRUE(mgr.RenameLink("grid", "renamed", &info).ok());
+  EXPECT_FALSE(resolve());
+  bind("renamed");
+  ASSERT_TRUE(resolve());
+  ASSERT_TRUE(mgr.DeleteLink("renamed").ok());
+  EXPECT_FALSE(resolve());
+}
+
 // 验证：停止态且点表已就绪的链路执行 UpsertLink 更新后，仍保持 STOPPED。
 TEST(ModbusRtuLinkManagerTest, UpsertLinkUpdateKeepsStoppedWhenPointTableReady) {
   ScopedPseudoTty pty;
@@ -3772,6 +3833,55 @@ TEST(ModbusRtuLinkManagerTest, LoadPersistedConfigKeepsPointTablesWhenDataCenter
     ASSERT_EQ(pointTable.points_size(), 1);
     EXPECT_EQ(pointTable.points(0).tag(), "coil-keep");
   }
+}
+
+// 验证：显式抄读区间必须完整覆盖反馈点，冷启动后无须先试写或重存点表即可识别。
+TEST(ModbusRtuLinkManagerTest, RestoresWritePointsWithCoveredPowerReadOnly) {
+  using namespace mskdsp::agc;
+  ScopedTempDir dir;
+  const auto configDbPath = dir.path() / "config.db";
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  WriteRouteSource routes;
+  const auto resolve = [] { return ResolveWritePoints(10, {{"设点", "量测"}}); };
+  uint64_t previous = 0;
+  {
+    LinkManager mgr("ModbusRTU", configDbPath);
+    mgr.setDataCenterStub(stub);
+    auto link = MakeMqttLinkReq("grid", "RS485-1", 9);
+    auto* plan = link.mutable_config()->mutable_read_plan();
+    plan->set_mode(ModbusRTUProto::READ_PLAN_MODE_EXPLICIT);
+    auto* block = plan->add_blocks();
+    block->set_function(ModbusRTUProto::FUNCTION_READ_HOLDING_REGISTERS);
+    block->set_start(13);
+    block->set_quantity(1);
+    ModbusRTUProto::LinkInfo info;
+    ASSERT_TRUE(mgr.UpsertLink(link, &info).ok());
+    routes.Replace({{10, "设点", info.conn_id(), "grid", "set"}}, {{10, "量测", info.conn_id(), "grid", "power"}});
+    ModbusRTUProto::UpsertPointTableRequest request;
+    request.set_conn_name("grid");
+    request.set_replace(true);
+    *request.add_points() = MakeHoldingRegisterPoint("power", 13);
+    request.mutable_points(0)->set_type(ModbusRTUProto::DATA_TYPE_INT32);
+    *request.add_points() = MakeWriteSingleRegisterPoint("set", 21);
+    request.mutable_points(1)->set_scale_decimal("0.66");
+    ASSERT_TRUE(mgr.UpsertPointTable(request).ok());
+    EXPECT_FALSE(resolve());
+    block->set_quantity(2);
+    ASSERT_TRUE(mgr.UpsertLink(link, &info).ok());
+    const auto ready = resolve();
+    ASSERT_TRUE(ready);
+    previous = ready->revision;
+  }
+  EXPECT_FALSE(WritePointsCurrent(previous));
+  EXPECT_FALSE(resolve());
+  LinkManager restored("ModbusRTU", configDbPath);
+  restored.setDataCenterStub(stub);
+  restored.LoadPersistedConfig();
+  const auto current = resolve();
+  ASSERT_TRUE(current);
+  EXPECT_NE(current->revision, previous);
+  EXPECT_EQ(current->points.front().stepKw.ToString(), "0.66");
 }
 
 // 验证：链路配置与点表在落盘后可被新 LinkManager 实例恢复，且恢复后会自动启动模块内连接功能。

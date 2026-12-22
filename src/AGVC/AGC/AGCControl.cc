@@ -288,6 +288,54 @@ void PowerObservation::RecordWriteGrid(const DataCenterProto::AgcPowerFeedback &
 
 namespace {
 
+// 对差值放大后再比较，避免对很小的写点步长做除法时舍入放宽判据。
+std::optional<Decimal> tenfoldDifference(const Decimal &a, const Decimal &b) {
+  const auto difference = a.AbsoluteDifference(b);
+  const auto ten = Decimal::FromInt64(10);
+  if (!difference || !ten) return std::nullopt;
+  const auto scaled = difference->Multiply(*ten);
+  if (!scaled) return std::nullopt;
+  return *scaled;
+}
+
+bool insideEncodedStep(const Decimal &value, const PowerWriteGrid &grid) {
+  const auto distance = value.AbsoluteDifference(grid.originalEncodedKw);
+  if (!distance) return false;
+  const auto twice = distance->Add(*distance);
+  return twice && *twice < grid.stepKw;
+}
+
+// 仅在本轮整组写后确认与预识别完全一致时，允许用同档小幅波动代替精确到位。
+// 任一台缺乏证据时，整组仍按原有稳定和候选规则处理。
+bool useNearSteadyFeedback(const AGCProto::GroupConfig &config, const ControlInput &input,
+                           const PowerFeedbackRound &round, const std::vector<Decimal> &publishedKw,
+                           int64_t nowMs) {
+  if (!round.writePointRevision || !round.detectedStepKw || *round.detectedStepKw <= Decimal{} ||
+      round.adjustmentUsed || round.closed || round.published != round.members.size() ||
+      round.received != round.published || config.control_mode() != AGCProto::CONTROL_MODE_PI_EVENT ||
+      config.p_cmd().mode() != AGCProto::VALUE_MODE_ABSOLUTE) return false;
+  bool needsTolerance = false;
+  for (size_t i = 0; i < round.members.size(); ++i) {
+    const auto &member = config.members(static_cast<int>(i));
+    const auto &sample = round.members[i];
+    if (!memberParticipates(config, input, i) || member.p_set().mode() != AGCProto::VALUE_MODE_ABSOLUTE ||
+        sample.token.empty() || !sample.routeRevision || !sample.writeGrid || sample.invalidWriteGrid ||
+        sample.writeGrid->stepKw != *round.detectedStepKw || sample.originalKw != publishedKw[i] ||
+        !insideEncodedStep(publishedKw[i], *sample.writeGrid)) {
+      return false;
+    }
+    // 原分配已经最优时仍可能发布连续值，实际到位按 RTU 确认的整数码判断。
+    if (sample.stationary && sample.observedKw == sample.OriginalEncodedKw()) continue;
+    if (!FreshPowerSample(sample.previousObservedAtMs, nowMs, member.measurement_validity_ms()) ||
+        !insideEncodedStep(sample.previousObservedKw, *sample.writeGrid) ||
+        !insideEncodedStep(sample.observedKw, *sample.writeGrid)) return false;
+    const auto movement = tenfoldDifference(sample.observedKw, sample.previousObservedKw);
+    if (!movement || *movement > *round.detectedStepKw) return false;
+    needsTolerance = true;
+  }
+  return needsTolerance;
+}
+
 // 量值、步长均为非负工程量。除法末位可能四舍五入到下一整数，乘回后须严格不超额。
 std::optional<Decimal> wholeSteps(const Decimal &amount, const Decimal &step) {
   if (amount < step) return Decimal{};
@@ -358,6 +406,17 @@ bool distributeWholeSteps(const PowerFeedbackRound &round,
 
 }  // namespace
 
+bool PowerObservation::ConfirmsAdjustment(const Decimal &encoded, const Decimal &measured) const {
+  const auto &base = OriginalEncodedKw();
+  const auto &prior = AdjustmentBaselineKw();
+  if (!((encoded > base && measured > std::max(base, prior)) ||
+        (encoded < base && measured < std::min(base, prior)))) return false;
+  if (prior == base) return true;
+  // 近稳时不能把补偿前已有的静差或同等幅度的测量抖动算作补偿生效。
+  const auto change = tenfoldDifference(measured, prior);
+  return writeGrid && !invalidWriteGrid && change && *change > writeGrid->stepKw;
+}
+
 std::optional<PowerAdjustment> PlanPowerAdjustment(
     const AGCProto::GroupConfig &config, const ControlInput &input,
     const PowerFeedbackRound &round, const std::vector<Decimal> &publishedKw,
@@ -368,6 +427,7 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
       (!round.adjustmentUsed && round.incomplete)) return std::nullopt;
   auto gap = round.desiredTotalKw.Subtract(totalMeasuredKw);
   if (!gap) return std::nullopt;
+  const bool nearSteady = useNearSteadyFeedback(config, input, round, publishedKw, nowMs);
   for (size_t index = 0; index < count; ++index) {
     if (!memberParticipates(config, input, index)) continue;
     const auto &sample = round.members[index];
@@ -377,7 +437,7 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
     if (!measured) return std::nullopt;
     if (!round.adjustmentUsed) {
       // 量测仍在跟随、缺少本轮样本或其后收到不同的普通量测时，继续观察。
-      if (!sample.stationary || sample.interrupted || *measured != sample.observedKw ||
+      if ((!sample.stationary && !nearSteady) || sample.interrupted || *measured != sample.observedKw ||
           !FreshPowerSample(sample.observedAtMs, nowMs, member.measurement_validity_ms())) {
         return std::nullopt;
       }
@@ -391,7 +451,7 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
     const auto &current = sample.EncodedKw(publishedKw[index]);
     const auto applied = current.Subtract(base);
     const auto initial = sample.firstAdjustedKw.value_or(current).Subtract(base);
-    const auto measuredChange = measured->Subtract(base);
+    const auto measuredChange = measured->Subtract(sample.AdjustmentBaselineKw());
     if (!applied || !initial || !measuredChange) return std::nullopt;
     // 用首次补偿幅度作为可见量的边界。回撤已发、出力仍滞后时 pending 可与补偿反向，
     // 即使该台已经回到原设点，也须抵扣这部分尚未反映在总实测中的回撤。
@@ -410,6 +470,7 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
   const auto magnitude = numeric::Absolute(*gap);
   const auto seconds = Decimal::FromDouble(input.controlPeriodSeconds);
   if (!magnitude || !seconds || *seconds < numeric::Zero()) return std::nullopt;
+  if (nearSteady && *magnitude < *round.detectedStepKw) return std::nullopt;
 
   const bool requireGrid = std::ranges::any_of(round.members, [](const PowerObservation &sample) {
     return sample.writeGrid.has_value() || sample.invalidWriteGrid;
@@ -424,7 +485,7 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
     if (requireGrid && (!sample.writeGrid || sample.invalidWriteGrid)) continue;
     if (round.closed && !sample.adjustmentConfirmed) continue;
     if (!round.adjustmentUsed &&
-        (sample.observedKw != current ||
+        ((!nearSteady && sample.observedKw != current) ||
          !FreshPowerSample(sample.beforeAtMs, nowMs, member.measurement_validity_ms()))) continue;
     if (index < input.memberDirectionConstraints.size()) {
       const auto &constraint = input.memberDirectionConstraints[index];
@@ -454,6 +515,7 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
         const auto range = grid.stepKw.Multiply(*steps);
         if (!range) return std::nullopt;
         *room = std::min(*room, *range);
+        if (nearSteady) *room = std::min(*room, grid.stepKw);
       }
       const auto usable = wholeSteps(*room, grid.stepKw);
       if (!usable) return std::nullopt;
@@ -485,6 +547,10 @@ std::optional<PowerAdjustment> PlanPowerAdjustment(
     changed = true;
   }
   if (!changed) return std::nullopt;
+  if (nearSteady) {
+    LOG_INFO("AGC 按整组同档连续实测生成单档补偿: group_name={}, 写点版本={}, 步长_kw={}, 偏差_kw={}",
+             config.group_name(), round.writePointRevision, round.detectedStepKw->ToFixedString(), gap->ToFixedString());
+  }
   return plan;
 }
 

@@ -396,6 +396,45 @@ grpc::Status encodeWriteRegisters(const PointTable::Point& point,
 }
 }  // namespace
 
+mskdsp::agc::WriteTable LinkManager::makeAgcWriteTable(const LinkRuntime& link) {
+  const uint32_t base = link.config.address_base() == ModbusRTUProto::ADDRESS_BASE_ONE ? 1u : 0u;
+  // 本地串口按设备路径区分，MQTT 共用模块级连接，按远端串口标识区分。
+  const auto transport = link.config.transport_type();
+  const auto& port = transport == ModbusRTUProto::TRANSPORT_SERIAL ? link.config.serial().device() : link.config.serial_port();
+  mskdsp::agc::WriteTable table{link.connId, link.config.conn_name(), {}, {}, link.pointTableRevision,
+                                std::format("{}/{}/{}", static_cast<int>(transport), link.config.device_id(), port), base};
+  if (port.empty()) return table;
+  for (const auto& point : link.pointTable.Points()) {
+    if (!isWriteRegisterFunction(point.function)) {
+      // 与写后优先回读共用解析，显式抄读区间未覆盖的量测不能配对。
+      if (PowerRead::Resolve(link.config, point)) table.reads.insert(point.tag);
+      continue;
+    }
+    if (point.scale <= Decimal20{} || point.address < base || point.address - base > 65536u - point.regCount) continue;
+    const auto add = [&]<std::integral Integer>(Integer) {
+      table.writes.emplace(point.tag, mskdsp::agc::WritePointSpec{
+          point.scale, point.offset, std::numeric_limits<Integer>::min(), std::numeric_limits<Integer>::max()});
+    };
+    switch (point.type) {
+      case ModbusRTUProto::DATA_TYPE_UINT16: add(uint16_t{}); break;
+      case ModbusRTUProto::DATA_TYPE_INT16: add(int16_t{}); break;
+      case ModbusRTUProto::DATA_TYPE_UINT32: add(uint32_t{}); break;
+      case ModbusRTUProto::DATA_TYPE_INT32: add(int32_t{}); break;
+      default: break;
+    }
+  }
+  return table;
+}
+
+void LinkManager::updateAgcWriteTableLocked(const LinkRuntime& link) {
+  if (moduleStopping_) return;
+  if (!link.pointTableConfigured || link.state == ModbusRTUProto::LINK_STATE_PENDING_DELETE) {
+    agcWriteTables_.Erase(link.connId);
+    return;
+  }
+  agcWriteTables_.Upsert(makeAgcWriteTable(link));
+}
+
 LinkManager::LinkManager(std::string moduleName,
                          std::filesystem::path configDbPath) :
   dataCenter_(moduleName),
@@ -434,6 +473,7 @@ void LinkManager::RequestStop() {
     std::lock_guard lock(mu_);
     if (moduleStopping_) return;
     moduleStopping_ = true;
+    agcWriteTables_.Replace({});
     pending.reserve(linksByName_.size());
     for (auto& [_, link] : linksByName_) {
       // 单独停止中的连接已经移交给对应调用排空，不能再操作其线程对象。
@@ -520,6 +560,7 @@ void LinkManager::LoadPersistedConfig() {
   }
 
   std::unordered_map<std::string, LinkRuntime> restoredLinks;
+  std::vector<mskdsp::agc::WriteTable> restoredWriteTables;
   restoredLinks.reserve(static_cast<size_t>(linksConfig.links_size()));
   bool needResaveLinks = false;
   bool needResavePointTables = false;
@@ -624,6 +665,8 @@ void LinkManager::LoadPersistedConfig() {
                 normalized.conn_name(),
                 runtime.connId,
                 syncStatus.error_message());
+    } else if (runtime.pointTableConfigured && runtime.state != ModbusRTUProto::LINK_STATE_PENDING_DELETE) {
+      restoredWriteTables.push_back(makeAgcWriteTable(runtime));
     }
 
     if (persistedLink.conn_id() != 0 && persistedLink.conn_id() != runtime.connId) {
@@ -663,6 +706,7 @@ void LinkManager::LoadPersistedConfig() {
   {
     std::lock_guard<std::mutex> lock(mu_);
     linksByName_ = std::move(restoredLinks);
+    if (!moduleStopping_) agcWriteTables_.Replace(std::move(restoredWriteTables));
     buses_.clear();
     mqttBuses_.clear();
     pendingCreateByName_.clear();
@@ -2010,6 +2054,7 @@ grpc::Status LinkManager::UpsertLink(const ModbusRTUProto::UpsertLinkRequest& re
         it->second.pollSamples->values.clear();
       }
       it->second.config = normalized;
+      updateAgcWriteTableLocked(it->second);
       it->second.serialKey = serialKey;
       it->second.mqttKey = mqttKey;
       it->second.communicationState = ModbusRTUProto::COMMUNICATION_STATE_UNSPECIFIED;
@@ -2305,6 +2350,7 @@ grpc::Status LinkManager::RenameLink(const std::string& oldConnName,
     if (!insertResult.inserted) {
       return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "conn_name 已存在");
     }
+    updateAgcWriteTableLocked(insertResult.position->second);
     status = fillLinkInfoLocked(insertResult.position->second, out);
     if (!status.ok()) {
       return status;
@@ -2672,6 +2718,7 @@ grpc::Status LinkManager::DeleteLink(const std::string& connName) {
       auto it = linksByName_.find(connName);
       if (it != linksByName_.end()) {
         it->second.state = ModbusRTUProto::LINK_STATE_PENDING_DELETE;
+        agcWriteTables_.Erase(it->second.connId);
         setLastErrorLocked(&it->second, dc.error_message(), LastErrorSource::kLifecycle);
         linksConfig = dumpLinksConfigLocked();
       }
@@ -2689,7 +2736,10 @@ grpc::Status LinkManager::DeleteLink(const std::string& connName) {
   ModbusRTUProto::PointTablesConfig pointTablesConfig;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    linksByName_.erase(connName);
+    if (auto it = linksByName_.find(connName); it != linksByName_.end()) {
+      agcWriteTables_.Erase(it->second.connId);
+      linksByName_.erase(it);
+    }
     linksConfig = dumpLinksConfigLocked();
     pointTablesConfig = dumpPointTablesConfigLocked();
   }
@@ -2789,6 +2839,7 @@ grpc::Status LinkManager::UpsertPointTable(const ModbusRTUProto::UpsertPointTabl
   link.pointTableConfigured = !link.pointTable.Points().empty();
   link.pointTableRevision = nextRevision;
   link.templateBindingsJson = nextBindings;
+  updateAgcWriteTableLocked(link);
   LOG_INFO("ModbusRTU 点表及来源保存成功，链路内功能保持停止: conn_name={}, 版本={}, 来源字节数={}", request.conn_name(), nextRevision, nextBindings.size());
   return grpc::Status::OK;
 }
