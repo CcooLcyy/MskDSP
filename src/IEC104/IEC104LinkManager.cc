@@ -1397,6 +1397,7 @@ grpc::Status LinkManager::startLink(const std::string &connName, StartMode mode,
   link.lastReportedByTag.clear();
   // 本次启动后，首条点值重新建立变位基线。
   link.lastReportedSingleByTag.clear();
+  link.singleReports = std::make_shared<SinglePointReports>();
   link.connectionState = link.config.role() == IEC104Proto::ROLE_CLIENT
                              ? IEC104Proto::CONNECTION_STATE_CONNECTING
                              : IEC104Proto::CONNECTION_STATE_DISCONNECTED;
@@ -1473,6 +1474,7 @@ grpc::Status LinkManager::StopLink(const std::string &connName) {
   }
 
   std::unique_ptr<TcpLink> transport;
+  std::shared_ptr<SinglePointReports> reports;
   // 与 StartLink 同理：订阅线程的停止必须在锁外完成；且 transport 必须在订阅线程回收之后再析构
   // （订阅线程以裸指针引用 transport，不能先于它释放）。
   SubscribeShutdown dataCenterSubscribe;
@@ -1480,10 +1482,23 @@ grpc::Status LinkManager::StopLink(const std::string &connName) {
   SubscribeShutdown commandSubscribe;
   bool pendingDelete = false;
   {
+    std::lock_guard lock(mu_);
+    const auto it = linksByName_.find(connName);
+    if (it == linksByName_.end()) {
+      return makeNotFound(connName);
+    }
+    reports = it->second.singleReports;
+  }
+  {
+    // 先等本轮 SOE 写库结束再公开停止状态，避免并发改名后旧名称下又写入事件。
+    std::lock_guard reportLock(reports->mutex);
     std::lock_guard<std::mutex> lock(mu_);
     auto it = linksByName_.find(connName);
     if (it == linksByName_.end()) {
       return makeNotFound(connName);
+    }
+    if (it->second.singleReports != reports) {
+      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "停止期间链路已变更，请重试");
     }
     pendingDelete = (it->second.state == IEC104Proto::LINK_STATE_PENDING_DELETE);
     if (it->second.CancelServerBindRetry()) {

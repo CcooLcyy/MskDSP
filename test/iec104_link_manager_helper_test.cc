@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -520,7 +521,7 @@ TEST(IEC104FixedValueTest, BuildsWireValueAndSingleSoeBaseline) {
   value = IEC104::detail::MakeFixedPointValue(point, 1234);
   ASSERT_TRUE(value.has_value());
   EXPECT_FALSE(value->boolValue);
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(value->boolValue,
+  EXPECT_FALSE(IEC104::detail::SinglePointChanged(value->boolValue,
       IEC104::detail::LastReportedSinglePoint{false, DataCenterProto::QUALITY_GOOD}));
   point.fixedValueEnabled = false;
   EXPECT_FALSE(IEC104::detail::MakeFixedPointValue(point, 1234).has_value());
@@ -860,11 +861,11 @@ TEST(IEC104ReportPolicyTest, TelemetryWireQualityChangeBypassesDeadband) {
 
 // 验证：IEC104 链路启动后，遥信首条更新仅建立分合基线。
 TEST(IEC104ReportPolicyTest, SinglePointFirstUpdateDoesNotReport) {
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(false, std::nullopt));
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(true, std::nullopt));
+  EXPECT_FALSE(IEC104::detail::SinglePointChanged(false, std::nullopt));
+  EXPECT_FALSE(IEC104::detail::SinglePointChanged(true, std::nullopt));
 }
 
-// 验证：分合状态不变时，两种历史品质的遥信均不产生 SOE。
+// 验证：分合状态不变时，两种历史品质的遥信均不判为变位。
 TEST(IEC104ReportPolicyTest, SinglePointUnchangedStateIsFiltered) {
   const IEC104::detail::LastReportedSinglePoint lastOff{
       .value = false,
@@ -875,11 +876,11 @@ TEST(IEC104ReportPolicyTest, SinglePointUnchangedStateIsFiltered) {
       .quality = DataCenterProto::QUALITY_BAD,
   };
 
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(false, lastOff));
-  EXPECT_FALSE(IEC104::detail::ShouldReportSoe(true, lastOn));
+  EXPECT_FALSE(IEC104::detail::SinglePointChanged(false, lastOff));
+  EXPECT_FALSE(IEC104::detail::SinglePointChanged(true, lastOn));
 }
 
-// 验证：遥信状态变位（分↔合）时必须形成 SOE 事件。
+// 验证：遥信分转合与合转分都判为变位。
 TEST(IEC104ReportPolicyTest, SinglePointStateChangeReports) {
   const IEC104::detail::LastReportedSinglePoint lastOff{
       .value = false,
@@ -890,8 +891,8 @@ TEST(IEC104ReportPolicyTest, SinglePointStateChangeReports) {
       .quality = DataCenterProto::QUALITY_GOOD,
   };
 
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(true, lastOff));
-  EXPECT_TRUE(IEC104::detail::ShouldReportSoe(false, lastOn));
+  EXPECT_TRUE(IEC104::detail::SinglePointChanged(true, lastOff));
+  EXPECT_TRUE(IEC104::detail::SinglePointChanged(false, lastOn));
 }
 
 // 验证：validateLinkConfig 对缺失/非法字段返回错误。
@@ -1546,8 +1547,8 @@ TEST(IEC104LinkManagerHelperTest, GeneratesAndKeepsSimulationValuesWithoutRoute)
   EXPECT_EQ(loaded.SerializeAsString(), generated.SerializeAsString());
 }
 
-// 验证：应用及重复应用模拟快照均不新增 SOE，仍更新遥信基线，并让清除后的真实变位恢复上报。
-TEST(IEC104LinkManagerHelperTest, ApplySimulationKeepsSoeHistoryAndUpdatesSingleBaseline) {
+// 验证：无会话时手动应用仍对比真实基线并持久化变位，重复发送或仅品质变化不新增 SOE。
+TEST(IEC104LinkManagerHelperTest, ApplySimulationAppendsOneSoePerChangeAndUpdatesSingleBaseline) {
   ScopedSimulationTempDir dir;
   for (const bool pointWithTime : {false, true}) {
     SCOPED_TRACE(pointWithTime);
@@ -1563,6 +1564,8 @@ TEST(IEC104LinkManagerHelperTest, ApplySimulationKeepsSoeHistoryAndUpdatesSingle
     LinkManager::LinkRuntime runtime;
     runtime.config = MakeClientConfig("sim-apply", IEC104Proto::STATION_ROLE_SLAVE);
     runtime.config.set_point_with_time(pointWithTime);
+    runtime.config.set_soe_replay_enabled(true);
+    runtime.soeReplayGeneration = 7;
     runtime.state = IEC104Proto::LINK_STATE_RUNNING;
     runtime.pointTable = MakePointTable();
     runtime.transport = std::make_unique<IEC104::TcpLink>(runtime.config);
@@ -1577,30 +1580,129 @@ TEST(IEC104LinkManagerHelperTest, ApplySimulationKeepsSoeHistoryAndUpdatesSingle
     IEC104Proto::SimulationSnapshot generated;
     ASSERT_TRUE(mgr.GenerateSimulationValues(request, &generated).ok());
     ASSERT_EQ(generated.points_size(), 3);
-    mgr.linksByName_.at("sim-apply").simulationValues.at("single-tag").set_quality(0x80);
+    auto &single = mgr.linksByName_.at("sim-apply").simulationValues.at("single-tag");
+    single.set_quality(0x80);
+    single.set_ts_ms(1710000000123);
+    std::vector<IEC104::SoeRecord> history;
+    ASSERT_TRUE(mgr.soeStore_->LoadRecent("sim-apply", &history).ok());
+    ASSERT_EQ(history.size(), 1);
 
     // 这里只验证应用接口的持久化与基线副作用；实际报文类型由回环连接测试覆盖。
     for (int click = 0; click < 2; ++click) {
       SCOPED_TRACE(click);
       ASSERT_TRUE(mgr.ApplySimulationValues("sim-apply").ok());
-      std::vector<IEC104::SoeRecord> history;
       ASSERT_TRUE(mgr.soeStore_->LoadRecent("sim-apply", &history).ok());
-      ASSERT_EQ(history.size(), 1);
+      ASSERT_EQ(history.size(), 2);
       EXPECT_EQ(history.front().eventSequence, realEvent.record.eventSequence);
       EXPECT_FALSE(history.front().state);
       EXPECT_EQ(history.front().tsMs, 1234);
       EXPECT_FALSE(history.front().acknowledged);
+      EXPECT_GT(history.back().eventSequence, realEvent.record.eventSequence);
+      EXPECT_EQ(history.back().ioa, 200);
+      EXPECT_TRUE(history.back().state);
+      EXPECT_EQ(history.back().tsMs, 1710000000123);
+      EXPECT_EQ(history.back().quality, 0x80);
+      EXPECT_FALSE(history.back().acknowledged);
       const auto baseline = mgr.lastReportedSinglePoint("sim-apply", "single-tag");
       ASSERT_TRUE(baseline.has_value());
       EXPECT_TRUE(baseline->value);
       EXPECT_EQ(baseline->quality, DataCenterProto::QUALITY_BAD);
     }
 
+    single.set_quality(0);
+    ASSERT_TRUE(mgr.ApplySimulationValues("sim-apply").ok());
+    ASSERT_TRUE(mgr.soeStore_->LoadRecent("sim-apply", &history).ok());
+    ASSERT_EQ(history.size(), 2);
+    std::vector<IEC104::SoeRecord> replay;
+    ASSERT_TRUE(mgr.soeStore_->LoadReplayable("sim-apply", 7, &replay).ok());
+    ASSERT_EQ(replay.size(), 1);
+    EXPECT_EQ(replay.front().eventSequence, history.back().eventSequence);
+
     ASSERT_TRUE(mgr.ClearSimulationValues("sim-apply").ok());
     const auto baseline = mgr.lastReportedSinglePoint("sim-apply", "single-tag");
     ASSERT_TRUE(baseline.has_value());
-    EXPECT_TRUE(IEC104::detail::ShouldReportSoe(false, baseline));
+    EXPECT_EQ(baseline->quality, DataCenterProto::QUALITY_GOOD);
+    EXPECT_TRUE(IEC104::detail::SinglePointChanged(false, baseline));
   }
+}
+
+// 验证：首发只建立基线，未激活的周期发送不推进基线，手动变位只为开启 SOE 的点新增事件。
+TEST_F(IEC104ManualSimulationTest, AppliesChangesOnlyToEnabledSoeHistoryAfterInactivePeriodicSend) {
+  ScopedSimulationTempDir dir;
+  mgr.soeStore_ = std::make_unique<IEC104::IEC104SoeStore>(dir.path() / "manual.db");
+  auto &link = mgr.linksByName_.at("manual");
+  link.state = IEC104Proto::LINK_STATE_RUNNING;
+  link.transport = std::make_unique<IEC104::TcpLink>(link.config);
+  IEC104Proto::UpsertPointTableRequest extra;
+  auto *disabled = extra.add_points();
+  disabled->set_tag("no-soe");
+  disabled->set_ioa(203);
+  disabled->set_type(IEC104Proto::POINT_TYPE_SINGLE);
+  disabled->set_business_type(IEC104Proto::POINT_BUSINESS_TYPE_TELEINDICATION);
+  disabled->set_soe_enabled(false);
+  ASSERT_TRUE(link.pointTable.Upsert(extra.points(), false).ok());
+
+  AddSingle(true);
+  AddSingle(true)->set_tag("no-soe");
+  ASSERT_TRUE(mgr.SetSimulationValues(request, &response).ok());
+  EXPECT_TRUE(link.lastReportedSingleByTag.empty());
+  ASSERT_TRUE(mgr.ApplySimulationValues("manual").ok());
+  std::vector<IEC104::SoeRecord> history;
+  ASSERT_TRUE(mgr.soeStore_->LoadRecent("manual", &history).ok());
+  EXPECT_TRUE(history.empty());
+
+  for (auto &point : *request.mutable_points()) {
+    point.set_bool_value(false);
+  }
+  ASSERT_TRUE(mgr.SetSimulationValues(request, &response).ok());
+  {
+    std::lock_guard lock(mgr.mu_);
+    std::vector<PointValue> events;
+    EXPECT_EQ(mgr.sendSimulationValuesLocked("manual", link, true, events).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    EXPECT_TRUE(events.empty());
+  }
+  ASSERT_TRUE(mgr.soeStore_->LoadRecent("manual", &history).ok());
+  EXPECT_TRUE(history.empty());
+  EXPECT_TRUE(link.lastReportedSingleByTag.at("single-tag").value);
+  EXPECT_TRUE(link.lastReportedSingleByTag.at("no-soe").value);
+
+  ASSERT_TRUE(mgr.ApplySimulationValues("manual").ok());
+  ASSERT_TRUE(mgr.soeStore_->LoadRecent("manual", &history).ok());
+  ASSERT_EQ(history.size(), 1);
+  EXPECT_EQ(history.front().ioa, 200);
+  EXPECT_FALSE(history.front().state);
+  EXPECT_FALSE(link.lastReportedSingleByTag.at("single-tag").value);
+  EXPECT_FALSE(link.lastReportedSingleByTag.at("no-soe").value);
+}
+
+// 验证：SOE 写入失败后普通遥信仍推进基线，重试保留最初的变位时标和品质。
+TEST_F(IEC104ManualSimulationTest, RetriesFailedSoeWithoutLosingOriginalEvent) {
+  ScopedSimulationTempDir dir;
+  auto &link = mgr.linksByName_.at("manual");
+  link.state = IEC104Proto::LINK_STATE_RUNNING;
+  link.transport = std::make_unique<IEC104::TcpLink>(link.config);
+  link.lastReportedSingleByTag["single-tag"] = {false, DataCenterProto::QUALITY_GOOD};
+  AddSingle(true);
+  ASSERT_TRUE(mgr.SetSimulationValues(request, &response).ok());
+  auto &point = link.simulationValues.at("single-tag");
+  point.set_ts_ms(1710000000123);
+  point.set_quality(0x80);
+  // 目录不能用作 SQLite 文件。
+  mgr.soeStore_ = std::make_unique<IEC104::IEC104SoeStore>(dir.path());
+  ASSERT_TRUE(mgr.ApplySimulationValues("manual").ok());
+  EXPECT_TRUE(link.lastReportedSingleByTag.at("single-tag").value);
+
+  mgr.soeStore_ = std::make_unique<IEC104::IEC104SoeStore>(dir.path() / "retry.db");
+  point.set_ts_ms(1710000000999);
+  point.set_quality(0);
+  ASSERT_TRUE(mgr.ApplySimulationValues("manual").ok());
+  ASSERT_TRUE(mgr.ApplySimulationValues("manual").ok());
+  std::vector<IEC104::SoeRecord> history;
+  ASSERT_TRUE(mgr.soeStore_->LoadRecent("manual", &history).ok());
+  ASSERT_EQ(history.size(), 1u);
+  EXPECT_TRUE(history.front().state);
+  EXPECT_EQ(history.front().quality, 0x80);
+  EXPECT_EQ(history.front().tsMs, 1710000000123);
 }
 
 // 验证：后续遥测超出短浮点范围时，整批应用失败且不落盘、不更新遥信基线。

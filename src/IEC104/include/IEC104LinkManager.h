@@ -17,6 +17,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "IEC104.pb.h"
 #include "IEC104DataCenterClient.h"
@@ -82,6 +83,13 @@ private:
     uint32_t port = 0;
   };
 
+  // 同一连接按顺序处理真实与模拟变位。先获取此锁再获取 mu_，写库期间仅持有此锁。
+  struct SinglePointReports {
+    std::mutex mutex;
+    std::unordered_map<uint32_t, PointValue> failedSoe;
+    uint64_t volatileSequence = 0;
+  };
+
   struct LinkRuntime {
     LinkRuntime() = default;
     // 析构前必须先摘除传输层回调：连接状态回调会反向获取 LinkManager::mu_，
@@ -106,7 +114,9 @@ private:
     PointTable pointTable;
     bool pointTableConfigured = false;
     std::unordered_map<std::string, mskdsp::numeric::Decimal20> lastReportedByTag;
-    // 遥信 SOE 变位基线。启动链路功能、更新点表与重载配置后，首次点值只建立基线。
+    // 每次启动链路功能更换上报上下文，旧任务不得向新链路提交事件。
+    std::shared_ptr<SinglePointReports> singleReports = std::make_shared<SinglePointReports>();
+    // 真实和模拟遥信共用变位基线，关闭 SOE 的点也要维护。
     std::unordered_map<std::string, detail::LastReportedSinglePoint> lastReportedSingleByTag;
     std::unordered_map<std::string, IEC104Proto::SimulationPoint> simulationValues;
     detail::SimulationPeriodicSchedule simulationPeriodic;
@@ -183,7 +193,10 @@ private:
   void detachCommandSubscribeLocked(LinkRuntime *link, SubscribeShutdown *out);
 
   grpc::Status handleClientPointValue(const std::string &connName, const PointValue &pv);
-  bool storeAndSendSoe(const std::string &connName, const PointValue &pv, TcpLink *transport,
+  std::optional<PointValue> reportSinglePointLocked(LinkRuntime &link, const PointTable::Point &point,
+                                                     const PointValue &value, DataCenterProto::Quality quality,
+                                                     std::optional<uint8_t> wireQuality, bool inSnapshot);
+  void storeAndSendSoe(const std::string &connName, PointValue value, SinglePointReports &reports,
                        uint64_t replayGeneration);
   CommandResult handleCommandValue(const std::string &connName, const CommandValue &cv);
   static grpc::Status setSystemClock(int64_t tsMs);
@@ -201,7 +214,10 @@ private:
                                     std::optional<uint8_t> wireQuality = std::nullopt,
                                     const TcpLink *transport = nullptr);
   grpc::Status fillSimulationSnapshotLocked(const LinkRuntime &link, IEC104Proto::SimulationSnapshot *out) const;
-  grpc::Status sendSimulationValuesLocked(const std::string &connName, LinkRuntime &link, bool activeOnly);
+  grpc::Status sendSimulationValues(const std::string &connName, const std::shared_ptr<SinglePointReports> &reports,
+                                    bool periodic);
+  grpc::Status sendSimulationValuesLocked(const std::string &connName, LinkRuntime &link, bool activeOnly,
+                                         std::vector<PointValue> &events);
   bool simulationPeriodicReadyLocked(const LinkRuntime &link) const;
   void fillSimulationPeriodicStatusLocked(const LinkRuntime &link, IEC104Proto::SimulationPeriodicStatus *out) const;
   void runSimulationPeriodic(std::stop_token stopToken);

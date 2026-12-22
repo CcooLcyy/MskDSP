@@ -81,7 +81,7 @@ inline bool ShouldReportTelemetry(double value,
 }
 
 // 无基线时只记录首次状态，有基线后仅分合变化产生事件。
-inline bool ShouldReportSoe(bool value, const std::optional<LastReportedSinglePoint> &last) {
+inline bool SinglePointChanged(bool value, const std::optional<LastReportedSinglePoint> &last) {
   return last.has_value() && value != last->value;
 }
 

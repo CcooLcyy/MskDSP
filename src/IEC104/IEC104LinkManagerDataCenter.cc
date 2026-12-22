@@ -223,61 +223,82 @@ CommandResult rejectCommand(std::string reason) {
 }
 }  // namespace
 
-bool LinkManager::storeAndSendSoe(const std::string& connName,
-                                  const PointValue& pv,
-                                  TcpLink* transport,
-                                  uint64_t replayGeneration) {
-  if (transport == nullptr) {
-    LOG_ERROR("IEC104 SOE 上送失败: conn_name={}, ioa={}, 原因=传输对象为空", connName, pv.ioa);
-    return false;
+std::optional<PointValue> LinkManager::reportSinglePointLocked(
+    LinkRuntime& link, const PointTable::Point& point, const PointValue& value,
+    DataCenterProto::Quality quality, std::optional<uint8_t> wireQuality, bool inSnapshot) {
+  auto& baselines = link.lastReportedSingleByTag;
+  auto [baseline, first] = baselines.try_emplace(point.tag);
+  const bool changed = !first && detail::SinglePointChanged(value.boolValue, baseline->second);
+  if (first) {
+    LOG_DEBUG("IEC104 建立遥信变位基线: conn_name={}, tag={}, ioa={}, 状态={}",
+              link.config.conn_name(), point.tag, point.ioa, value.boolValue ? "合" : "分");
   }
-  if (!soeStore_) {
-    LOG_WARNING("IEC104 未启用 SOE 持久化，按普通点值上送: conn_name={}, ioa={}", connName, pv.ioa);
-    transport->SendPointValue(pv, kCotSpontaneous);
-    return true;
+  baseline->second = detail::LastReportedSinglePoint{value.boolValue, quality, wireQuality};
+
+  auto& failed = link.singleReports->failedSoe;
+  if (!changed) {
+    // 同值不重复发送普通变位。此前落盘失败时仅重试原 SOE，保留变位时标和品质。
+    const auto retry = failed.find(value.ioa);
+    if (point.soeEnabled && retry != failed.end() && retry->second.boolValue == value.boolValue) {
+      return retry->second;
+    }
+    return std::nullopt;
   }
 
-  PointValue persistedValue = pv;
-  if (persistedValue.tsMs <= 0) {
-    persistedValue.tsMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
+  // 逐次发送，避免同一 IOA 在合包窗口内连续分合时被去重。模拟快照已含普通遥信。
+  if (!inSnapshot) {
+    link.transport->SendPointValuesWithoutTime({value}, kCotSpontaneous, true);
+  }
+  LOG_DEBUG("IEC104 遥信变位: conn_name={}, tag={}, ioa={}, 状态={}, 模拟快照={}, 开启SOE={}, 品质=0x{:02X}",
+            link.config.conn_name(), point.tag, value.ioa, value.boolValue ? "合" : "分",
+            inSnapshot, point.soeEnabled, static_cast<int>(value.quality));
+  if (failed.erase(value.ioa) != 0) {
+    LOG_WARNING("IEC104 上次 SOE 未能落盘，当前点已再次变位: conn_name={}, ioa={}",
+                link.config.conn_name(), value.ioa);
+  }
+  if (!point.soeEnabled) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+void LinkManager::storeAndSendSoe(const std::string& connName, PointValue value,
+                                  SinglePointReports& reports, uint64_t replayGeneration) {
+  if (value.tsMs <= 0) {
+    value.tsMs = currentTimestampMs();
     LOG_WARNING("IEC104 SOE 缺少有效时标，使用当前时间: conn_name={}, ioa={}, ts_ms={}",
-                connName,
-                persistedValue.ioa,
-                persistedValue.tsMs);
-  }
-
-  SoeAppendResult result;
-  auto status = soeStore_->Append(connName,
-                                  persistedValue.ioa,
-                                  persistedValue.boolValue,
-                                  persistedValue.tsMs,
-                                  persistedValue.quality,
-                                  &result,
-                                  replayGeneration);
-  if (!status.ok()) {
-    LOG_ERROR("IEC104 SOE 落盘失败，不执行上送: conn_name={}, ioa={}, ts_ms={}, 原因={}",
-              connName,
-              persistedValue.ioa,
-              persistedValue.tsMs,
-              status.error_message());
-    return false;
+                connName, value.ioa, value.tsMs);
   }
 
   SoeEvent event;
-  event.eventSequence = result.record.eventSequence;
-  event.value = persistedValue;
-  transport->SendSoe(event);
-  LOG_DEBUG("IEC104 SOE 已落盘并提交发送: conn_name={}, event_seq={}, ioa={}, 状态={}, ts_ms={}, 品质={}, 补传批次={}",
-            connName,
-            event.eventSequence,
-            persistedValue.ioa,
-            persistedValue.boolValue ? "合" : "分",
-            persistedValue.tsMs,
-            persistedValue.quality,
-            replayGeneration);
-  return true;
+  event.value = value;
+  if (soeStore_) {
+    SoeAppendResult result;
+    auto status = soeStore_->Append(connName, value.ioa, value.boolValue, value.tsMs, value.quality,
+                                    &result, replayGeneration);
+    if (!status.ok()) {
+      reports.failedSoe[value.ioa] = value;
+      LOG_ERROR("IEC104 SOE 落盘失败，等待该点同值更新重试: conn_name={}, ioa={}, ts_ms={}, 原因={}",
+                connName, value.ioa, value.tsMs, status.error_message());
+      return;
+    }
+    reports.failedSoe.erase(value.ioa);
+    event.eventSequence = result.record.eventSequence;
+  } else {
+    // 未配置数据库的内存链路仍按类型 30 发送，序号仅用于当前链路的会话去重。
+    event.eventSequence = ++reports.volatileSequence;
+    LOG_WARNING("IEC104 未启用 SOE 持久化，仅实时上送: conn_name={}, ioa={}", connName, value.ioa);
+  }
+
+  std::lock_guard lock(mu_);
+  const auto it = linksByName_.find(connName);
+  if (it == linksByName_.end() || it->second.singleReports.get() != &reports || !it->second.transport) {
+    return;
+  }
+  it->second.transport->SendSoe(event);
+  LOG_DEBUG("IEC104 SOE 已提交发送: conn_name={}, event_seq={}, ioa={}, 状态={}, ts_ms={}, 品质={}, 补传批次={}",
+            connName, event.eventSequence, value.ioa, value.boolValue ? "合" : "分", value.tsMs,
+            value.quality, replayGeneration);
 }
 
 void LinkManager::detachDataCenterSubscribeLocked(LinkRuntime* link, SubscribeShutdown* out) {
@@ -322,7 +343,8 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
 
   link->dcSubscribeThread = ModuleManager::StartModuleThread(
       IEC104LibInfo.LIB_NAME,
-      [this, connName, ctx, connId, tags, metaByTag, transport, replayGeneration](std::stop_token st) {
+      [this, connName, ctx, connId, tags, metaByTag, transport, replayGeneration,
+       reports = link->singleReports](std::stop_token st) {
     std::stop_callback cb(st, [&ctx]() { ctx->TryCancel(); });
 
     auto reader = dataCenter_.Subscribe(ctx.get(), connId, tags, false);
@@ -348,11 +370,11 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
                   connName, update.dst_tag(), fixed->ioa);
         continue;
       }
-      if (isSimulationValueActive(connName, update.dst_tag())) {
-        LOG_DEBUG("IEC104 当前 Tag 存在模拟值，忽略 DataCenter 实时值: conn_name={}, tag={}", connName, update.dst_tag());
-        continue;
-      }
       if (it->second.type == IEC104Proto::POINT_TYPE_FLOAT) {
+        if (isSimulationValueActive(connName, update.dst_tag())) {
+          LOG_DEBUG("IEC104 当前 Tag 存在模拟值，忽略 DataCenter 实时值: conn_name={}, tag={}", connName, update.dst_tag());
+          continue;
+        }
         mskdsp::numeric::Decimal20 value;
         if (!pointValueToDecimal(update.value(), &value)) {
           LOG_DEBUG("IEC104 遥测点值类型不匹配: conn_name={}, tag={}", connName, update.dst_tag());
@@ -394,42 +416,34 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
             .tsMs = update.ts_ms(),
             .wireQuality = wireQuality,
         };
-      } else if (it->second.soeEnabled) {
-        bool value = false;
-        if (!pointValueToBool(update.value(), &value)) {
+      } else if (it->second.type == IEC104Proto::POINT_TYPE_SINGLE &&
+                 it->second.businessType == IEC104Proto::POINT_BUSINESS_TYPE_TELEINDICATION) {
+        PointValue pv;
+        if (!pointValueToBool(update.value(), &pv.boolValue)) {
           LOG_DEBUG("IEC104 单点点值类型不匹配: conn_name={}, tag={}", connName, update.dst_tag());
           continue;
         }
-        auto lastSoe = lastReportedSinglePoint(connName, update.dst_tag());
         const auto wireQuality = detail::ExplicitWireQuality(update, detail::kSinglePointQualityMask);
-        if (!detail::ShouldReportSoe(value, lastSoe)) {
-          if (!lastSoe || lastSoe->quality != update.quality() || lastSoe->wireQuality != wireQuality) {
-            rememberReportedSinglePoint(connName, update.dst_tag(), value, update.quality(), wireQuality, transport);
-          }
-          if (!lastSoe) {
-            LOG_DEBUG("IEC104 建立遥信变位基线: conn_name={}, tag={}, ioa={}, 状态={}",
-                      connName, update.dst_tag(), it->second.ioa, value ? "合" : "分");
-          }
-          continue;
-        }
-        PointValue pv;
         pv.ioa = it->second.ioa;
         pv.type = IEC104Proto::POINT_TYPE_SINGLE;
-        pv.boolValue = value;
         pv.quality = detail::WireQuality(update.quality(), wireQuality);
         pv.tsMs = update.ts_ms();
-        if (!storeAndSendSoe(connName, pv, transport, replayGeneration)) {
-          // 落盘失败时不推进基线，下一次相同的变位仍可重试。
-          continue;
+
+        std::lock_guard reportLock(reports->mutex);
+        std::optional<PointValue> event;
+        {
+          // 检查模拟覆盖和更新基线共用管理器锁，防止真实上报与模拟切换交错。
+          std::lock_guard lock(mu_);
+          const auto current = linksByName_.find(connName);
+          if (current == linksByName_.end() || current->second.transport.get() != transport ||
+              current->second.singleReports != reports || current->second.simulationValues.contains(update.dst_tag())) {
+            continue;
+          }
+          event = reportSinglePointLocked(current->second, it->second, pv, update.quality(), wireQuality, false);
         }
-        rememberReportedSinglePoint(connName, update.dst_tag(), value, update.quality(), wireQuality, transport);
-        LOG_DEBUG("IEC104 遥信变位形成 SOE: conn_name={}, tag={}, ioa={}, 状态={}, 品质={}, 报文品质=0x{:02X}",
-                  connName,
-                  update.dst_tag(),
-                  it->second.ioa,
-                  value ? "合" : "分",
-                  static_cast<int>(update.quality()),
-                  static_cast<int>(pv.quality));
+        if (event) {
+          storeAndSendSoe(connName, *event, *reports, replayGeneration);
+        }
       }
     }
 
@@ -1543,15 +1557,62 @@ grpc::Status LinkManager::ApplySimulationValues(const std::string& connName) {
   if (!status.ok()) {
     return status;
   }
-  std::lock_guard<std::mutex> lock(mu_);
-  auto it = linksByName_.find(connName);
-  if (it == linksByName_.end()) {
-    return makeNotFound(connName);
+  std::shared_ptr<SinglePointReports> reports;
+  {
+    std::lock_guard lock(mu_);
+    const auto it = linksByName_.find(connName);
+    if (it == linksByName_.end()) {
+      return makeNotFound(connName);
+    }
+    reports = it->second.singleReports;
   }
-  return sendSimulationValuesLocked(connName, it->second, false);
+  return sendSimulationValues(connName, reports, false);
 }
 
-grpc::Status LinkManager::sendSimulationValuesLocked(const std::string& connName, LinkRuntime& link, bool activeOnly) {
+grpc::Status LinkManager::sendSimulationValues(const std::string& connName,
+                                                const std::shared_ptr<SinglePointReports>& reports,
+                                                bool periodic) {
+  std::unique_lock reportLock(reports->mutex, std::defer_lock);
+  if (periodic) {
+    // 当前连接正在处理变位时保留到期计划，下一轮再试，避免阻塞其他连接的调度。
+    if (!reportLock.try_lock()) {
+      return grpc::Status::OK;
+    }
+  } else {
+    reportLock.lock();
+  }
+  std::vector<PointValue> events;
+  uint64_t replayGeneration = 0;
+  {
+    std::lock_guard lock(mu_);
+    const auto it = linksByName_.find(connName);
+    if (it == linksByName_.end() || it->second.singleReports != reports) {
+      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "发送模拟值期间链路已变更");
+    }
+    auto& link = it->second;
+    if (periodic && !link.simulationPeriodic.ConsumeDue(
+                        detail::SimulationPeriodicSchedule::Clock::now(), simulationPeriodicReadyLocked(link))) {
+      return grpc::Status::OK;
+    }
+    auto status = sendSimulationValuesLocked(connName, link, periodic, events);
+    if (!status.ok()) {
+      return status;
+    }
+    if (periodic) {
+      link.simulationPeriodic.MarkSent(currentTimestampMs());
+      LOG_INFO("IEC104 模拟周期快照已提交发送: conn_name={}, 时间毫秒={}", connName, link.simulationPeriodic.lastSentMs());
+    }
+    replayGeneration = link.config.soe_replay_enabled() ? link.soeReplayGeneration : 0;
+  }
+  // 批量模拟可能同时产生多个事件，逐条写库时不阻塞其他连接的管理操作。
+  for (const auto& event : events) {
+    storeAndSendSoe(connName, event, *reports, replayGeneration);
+  }
+  return grpc::Status::OK;
+}
+
+grpc::Status LinkManager::sendSimulationValuesLocked(const std::string& connName, LinkRuntime& link,
+                                                      bool activeOnly, std::vector<PointValue>& events) {
   if (!isSlaveStation(link.config)) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "仅允许 IEC104 从站应用模拟值");
   }
@@ -1591,7 +1652,7 @@ grpc::Status LinkManager::sendSimulationValuesLocked(const std::string& connName
     }
     values.push_back(pv);
   }
-  // 全部点值校验完成后再提交；模拟遥信作为普通快照发送，不写入 SOE 历史。
+  // 全部点值校验完成后先提交普通快照，再为其中开启 SOE 的变位点追加事件。
   const size_t sentCount = values.size();
   const bool submitted = link.transport->SendPointValuesWithoutTime(values, kCotSpontaneous, activeOnly);
   if (activeOnly && (!submitted || values.empty())) {
@@ -1606,16 +1667,13 @@ grpc::Status LinkManager::sendSimulationValuesLocked(const std::string& connName
     if (!point) {
       continue;
     }
-    // 同步模拟遥信基线，清除模拟值后仍能识别真实值的恢复变位。
-    link.lastReportedSingleByTag[point->tag] = detail::LastReportedSinglePoint{
-        .value = pv.boolValue,
-        .quality = toDataCenterQuality(pv.quality),
-        .wireQuality = pv.quality,
-    };
+    if (auto event = reportSinglePointLocked(link, *point, pv, toDataCenterQuality(pv.quality), pv.quality, true)) {
+      events.push_back(*event);
+    }
     ++singleCount;
-    LOG_INFO("IEC104 模拟遥信已提交不带时标发送并更新变位基线: conn_name={}, tag={}, ioa={}, 状态={}", connName, point->tag, pv.ioa, pv.boolValue ? "合" : "分");
   }
-  LOG_INFO("IEC104 已提交不带时标模拟点值: conn_name={}, 点数={}, 遥信点数={}, 遥测点数={}", connName, sentCount, singleCount, sentCount - singleCount);
+  LOG_INFO("IEC104 应用模拟快照: conn_name={}, 提交会话={}, 遥信点数={}, 遥测点数={}, 待写SOE={}",
+           connName, submitted, singleCount, sentCount - singleCount, events.size());
   return grpc::Status::OK;
 }
 

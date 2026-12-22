@@ -31,7 +31,7 @@ grpc::Status LinkManager::SetSimulationPeriodicReport(const IEC104Proto::Simulat
   if (!out || request.interval_seconds() < 1 || request.interval_seconds() > 3600) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "周期上报间隔必须为 1～3600 秒且响应不能为空");
   }
-  // 串行化线程创建与停止；后台循环只使用 mu_，停机等待时不占用 mu_。
+  // 串行化线程创建与停止。后台循环不获取生命周期锁，停机等待时不占用 mu_。
   std::lock_guard lifecycleLock(simulationLifecycleMu_);
   std::lock_guard lock(mu_);
   auto it = linksByName_.find(request.conn_name());
@@ -77,22 +77,24 @@ void LinkManager::runSimulationPeriodic(std::stop_token stopToken) {
   LOG_INFO("IEC104 模拟周期上报调度线程已启动");
   std::unique_lock lock(mu_);
   while (!stopToken.stop_requested()) {
-    const auto now = detail::SimulationPeriodicSchedule::Clock::now();
-    for (auto &[connName, link] : linksByName_) {
-      if (!link.simulationPeriodic.ConsumeDue(now, simulationPeriodicReadyLocked(link))) {
-        continue;
+    // 只带出连接标识和上报上下文，锁外尝试周期发送，不持有链路引用。
+    std::vector<std::pair<std::string, std::shared_ptr<SinglePointReports>>> candidates;
+    for (const auto &[connName, link] : linksByName_) {
+      if (link.simulationPeriodic.enabled()) {
+        candidates.emplace_back(connName, link.singleReports);
       }
-      const auto status = sendSimulationValuesLocked(connName, link, true);
+    }
+    lock.unlock();
+    for (const auto &[connName, reports] : candidates) {
+      if (stopToken.stop_requested()) {
+        break;
+      }
+      const auto status = sendSimulationValues(connName, reports, true);
       if (!status.ok()) {
         LOG_WARNING("IEC104 模拟周期快照未提交发送: conn_name={}, 原因={}", connName, status.error_message());
-        continue;
       }
-      const auto sentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
-      link.simulationPeriodic.MarkSent(sentMs);
-      LOG_INFO("IEC104 模拟周期快照已提交发送: conn_name={}, 时间毫秒={}", connName, sentMs);
     }
+    lock.lock();
     simulationPeriodicCv_.wait_for(lock, stopToken, std::chrono::milliseconds(100), [] { return false; });
   }
   LOG_INFO("IEC104 模拟周期上报调度线程已退出");

@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -137,6 +138,19 @@ public:
 
   static std::vector<PointValue> BuildInterrogationSnapshot(LinkManager& mgr, const std::string& connName) {
     return mgr.buildInterrogationSnapshot(connName);
+  }
+
+  // 直接推进周期计划并执行一次到期处理，避免依赖后台线程的唤醒时间。
+  static grpc::Status SendDueSimulation(LinkManager& mgr, const std::string& connName) {
+    std::shared_ptr<LinkManager::SinglePointReports> reports;
+    {
+      std::lock_guard lock(mgr.mu_);
+      auto& link = mgr.linksByName_.at(connName);
+      reports = link.singleReports;
+      link.simulationPeriodic.Disable();
+      link.simulationPeriodic.Configure(true, 1, detail::SimulationPeriodicSchedule::Clock::now() - std::chrono::seconds(2));
+    }
+    return mgr.sendSimulationValues(connName, reports, true);
   }
 };
 }  // IEC104 命名空间结束
@@ -1374,43 +1388,87 @@ DataCenterProto::PointUpdate MakeSinglePointUpdate(uint32_t connId, const std::s
   return update;
 }
 
-// TESTFR 确认排在激活阶段发送的报文之后，用它确认完整的补传结果。
-void ExpectSoeOnActivation(uint16_t port, bool expectReplay) {
-  namespace asio = boost::asio;
-  using tcp = asio::ip::tcp;
-  asio::io_context io;
-  tcp::socket client(io);
-  boost::system::error_code ec;
-  client.connect(tcp::endpoint(asio::ip::address_v4::loopback(), port), ec);
-  ASSERT_FALSE(ec) << ec.message();
+// 回环主站按顺序核对普通遥信及 SOE。用 TESTFR 确认界定本批报文，避免靠空闲等待判断是否多发。
+class SinglePointMaster {
+public:
+  struct Frame {
+    uint8_t type;
+    uint32_t ioa;
+    uint8_t siq;
 
-  constexpr std::array<uint8_t, 12> request{
-      0x68, 0x04, 0x07, 0, 0, 0,  // 激活数据传输
-      0x68, 0x04, 0x43, 0, 0, 0,  // 链路测试请求
+    size_t Size() const { return type == 30 ? 23 : 16; }
   };
-  asio::write(client, asio::buffer(request), ec);
-  ASSERT_FALSE(ec) << ec.message();
 
-  constexpr size_t kUFrameSize = 6;
-  constexpr size_t kSoeFrameSize = 23;
-  std::vector<uint8_t> response(2 * kUFrameSize + (expectReplay ? kSoeFrameSize : 0));
-  boost::system::error_code readError = asio::error::timed_out;
-  asio::async_read(client, asio::buffer(response), [&readError](auto error, std::size_t) { readError = error; });
-  io.run_for(std::chrono::seconds(2));
-  client.close(ec);
-  io.restart();
-  io.run();
-  ASSERT_FALSE(readError) << "读取启动确认和补传报文失败：" << readError.message();
-  EXPECT_EQ(response[2], 0x0b);
-  EXPECT_EQ(response[response.size() - kUFrameSize + 2], 0x83);
+  void Connect(uint16_t port) {
+    namespace asio = boost::asio;
+    boost::system::error_code ec;
+    client_.connect(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    constexpr std::array<uint8_t, 6> start{0x68, 0x04, 0x07, 0, 0, 0};
+    asio::write(client_, asio::buffer(start), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    std::vector<uint8_t> response(6);
+    ASSERT_NO_FATAL_FAILURE(Read(response));
+    ASSERT_THAT(response, testing::ElementsAre(0x68, 0x04, 0x0b, 0, 0, 0));
+  }
+
+  void Expect(std::initializer_list<Frame> frames) {
+    size_t size = 0;
+    for (const auto& expected : frames) {
+      size += expected.Size();
+    }
+    std::vector<uint8_t> response(size);
+    if (!response.empty()) {
+      ASSERT_NO_FATAL_FAILURE(Read(response));
+    }
+    const auto* frame = response.data();
+    for (const auto& expected : frames) {
+      SCOPED_TRACE(frame - response.data());
+      ASSERT_EQ(frame[0], 0x68);
+      ASSERT_EQ(frame[1], expected.Size() - 2);
+      EXPECT_EQ(frame[6], expected.type);
+      EXPECT_EQ(frame[7] & 0x7F, 1);
+      EXPECT_EQ(frame[8], 3);
+      EXPECT_EQ(static_cast<uint32_t>(frame[12] | (frame[13] << 8) | (frame[14] << 16)), expected.ioa);
+      EXPECT_EQ(frame[15], expected.siq);
+      frame += expected.Size();
+    }
+    // 收齐预期 I 帧后再发 TESTFR，防止响应先于异步入队的变位报文抵达。
+    constexpr std::array<uint8_t, 6> test{0x68, 0x04, 0x43, 0, 0, 0};
+    boost::system::error_code ec;
+    boost::asio::write(client_, boost::asio::buffer(test), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    std::vector<uint8_t> confirmation(test.size());
+    ASSERT_NO_FATAL_FAILURE(Read(confirmation));
+    EXPECT_THAT(confirmation, testing::ElementsAre(0x68, 0x04, 0x83, 0, 0, 0));
+  }
+
+private:
+  void Read(std::vector<uint8_t>& response) {
+    boost::system::error_code readError = boost::asio::error::timed_out;
+    boost::asio::async_read(client_, boost::asio::buffer(response),
+                            [&readError](auto error, std::size_t) { readError = error; });
+    io_.run_for(std::chrono::seconds(2));
+    if (!io_.stopped()) {
+      boost::system::error_code ec;
+      client_.close(ec);
+      io_.run();
+    }
+    io_.restart();
+    ASSERT_FALSE(readError) << "读取遥信报文失败：" << readError.message();
+  }
+
+  boost::asio::io_context io_;
+  boost::asio::ip::tcp::socket client_{io_};
+};
+
+void ExpectSoeOnActivation(uint16_t port, bool expectReplay) {
+  SinglePointMaster master;
+  ASSERT_NO_FATAL_FAILURE(master.Connect(port));
   if (expectReplay) {
-    const auto* frame = response.data() + kUFrameSize;
-    EXPECT_EQ(frame[0], 0x68);
-    EXPECT_EQ(frame[1], kSoeFrameSize - 2);
-    EXPECT_EQ(frame[6], 30);  // 带时标单点遥信
-    EXPECT_EQ(frame[8], 3);   // 自发上送
-    EXPECT_EQ(frame[12], 9);  // 信息对象地址低字节
-    EXPECT_EQ(frame[15], 0xC1);
+    master.Expect({{30, 9, 0xC1}});
+  } else {
+    master.Expect({});
   }
 }
 
@@ -1486,7 +1544,7 @@ TEST(IEC104LinkManagerTest, SinglePointWireQualityChangeOnlyAppearsInInterrogati
   ASSERT_TRUE(mgr.StopLink("conn-soe-quality").ok());
 }
 
-// 验证：兼容旧点表的遥信双向变位保留原始时标和品质，显式关闭 SOE 的遥信仍可总召。
+// 验证：真实和模拟变位均发普通遥信，兼容旧点表时追加 SOE，显式关闭时仅发普通遥信。
 TEST(IEC104LinkManagerTest, SinglePointChangesFormSoeOnlyForEnabledPoints) {
   ScopedTempDir dir;
   FakeDataCenterState state;
@@ -1496,7 +1554,12 @@ TEST(IEC104LinkManagerTest, SinglePointChangesFormSoeOnlyForEnabledPoints) {
   LinkManager mgr("IEC104", dir.path() / "config.db");
   mgr.setDataCenterStub(stub);
 
-  auto req = MakeServerLinkReq("conn-soe-change", "0.0.0.0", AllocateFreeTcpPort());
+  const auto port = AllocateFreeTcpPort();
+  auto req = MakeServerLinkReq("conn-soe-change", "127.0.0.1", port);
+  req.mutable_config()->set_point_with_time(true);
+  req.mutable_config()->set_point_dedupe(true);
+  req.mutable_config()->set_point_batch_window_ms(500);
+  req.mutable_config()->mutable_apci()->set_k(16);
   IEC104Proto::LinkInfo info;
   ASSERT_TRUE(mgr.UpsertLink(req, &info).ok());
 
@@ -1510,19 +1573,24 @@ TEST(IEC104LinkManagerTest, SinglePointChangesFormSoeOnlyForEnabledPoints) {
   ASSERT_TRUE(mgr.StartLink("conn-soe-change").ok());
 
   ASSERT_TRUE(WaitForSubscriptionCreated(state, info.conn_id()));
+  SinglePointMaster master;
+  ASSERT_NO_FATAL_FAILURE(master.Connect(port));
+  ASSERT_NO_FATAL_FAILURE(master.Expect({}));
 
-  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-2", false, 1000));
-  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-2", true, 1001));
+  constexpr int64_t ts = 1704067200000;
+  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-2", false, ts));
+  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-2", true, ts + 1));
 
   // 开启 SOE 的遥信由合变分，再由分变合，仅两次变位落盘。
-  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", true, 1000));
-  auto off = MakeSinglePointUpdate(info.conn_id(), "DI-1", false, 1001);
+  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", true, ts));
+  auto off = MakeSinglePointUpdate(info.conn_id(), "DI-1", false, ts + 1);
   off.set_quality(DataCenterProto::QUALITY_BAD);
   off.set_quality_flags(0xC1);
   state.DeliverUpdate(off);
-  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", false, 1002));
-  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", true, 1003));
+  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", false, ts + 2));
+  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", true, ts + 3));
   ASSERT_TRUE(progress->WaitForProcessed(6));
+  ASSERT_NO_FATAL_FAILURE(master.Expect({{1, 10, 1}, {1, 9, 0xC0}, {30, 9, 0xC0}, {1, 9, 1}, {30, 9, 1}}));
 
   IEC104Proto::QuerySoeRequest query;
   query.set_conn_name("conn-soe-change");
@@ -1532,17 +1600,52 @@ TEST(IEC104LinkManagerTest, SinglePointChangesFormSoeOnlyForEnabledPoints) {
   ASSERT_EQ(response.events_size(), 2);
   EXPECT_EQ(response.events(0).ioa(), 9u);
   EXPECT_TRUE(response.events(0).state());
-  EXPECT_EQ(response.events(0).ts_ms(), 1003);
+  EXPECT_EQ(response.events(0).ts_ms(), ts + 3);
   EXPECT_EQ(response.events(0).quality(), 0u);
   EXPECT_EQ(response.events(1).ioa(), 9u);
   EXPECT_FALSE(response.events(1).state());
-  EXPECT_EQ(response.events(1).ts_ms(), 1001);
+  EXPECT_EQ(response.events(1).ts_ms(), ts + 1);
   EXPECT_EQ(response.events(1).quality(), 0xC0u);
 
   const auto snapshot = IEC104LinkManagerTestPeer::BuildInterrogationSnapshot(mgr, "conn-soe-change");
   EXPECT_THAT(snapshot, testing::Contains(testing::AllOf(
       testing::Field(&PointValue::ioa, 10u), testing::Field(&PointValue::boolValue, true))));
   EXPECT_EQ(state.GetSubscriptionCount(info.conn_id()), 1u);
+
+  // 从真实合位切到模拟分位，普通报文由快照提供，重复应用不应再产生 SOE。
+  IEC104Proto::SetSimulationValuesRequest simulation;
+  simulation.set_conn_name("conn-soe-change");
+  auto* point = simulation.add_points();
+  point->set_tag("DI-1");
+  point->set_type(IEC104Proto::POINT_TYPE_SINGLE);
+  point->set_bool_value(false);
+  IEC104Proto::SimulationSnapshot simulated;
+  ASSERT_TRUE(mgr.SetSimulationValues(simulation, &simulated).ok());
+  ASSERT_NO_FATAL_FAILURE(master.Expect({}));
+  ASSERT_TRUE(mgr.ApplySimulationValues("conn-soe-change").ok());
+  ASSERT_TRUE(mgr.ApplySimulationValues("conn-soe-change").ok());
+  ASSERT_NO_FATAL_FAILURE(master.Expect({{1, 9, 0}, {30, 9, 0}, {1, 9, 0}}));
+  EXPECT_EQ(QuerySoeTotal(mgr, "conn-soe-change"), 3);
+
+  // 清除模拟后的真实合位相对上一次发送的模拟分位发生变位。
+  ASSERT_TRUE(mgr.ClearSimulationValues("conn-soe-change").ok());
+  state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", true, ts + 4));
+  ASSERT_TRUE(progress->WaitForProcessed(7));
+  ASSERT_NO_FATAL_FAILURE(master.Expect({{1, 9, 1}, {30, 9, 1}}));
+
+  simulation.mutable_points(0)->set_tag("DI-2");
+  ASSERT_TRUE(mgr.SetSimulationValues(simulation, &simulated).ok());
+  ASSERT_TRUE(mgr.ApplySimulationValues("conn-soe-change").ok());
+  ASSERT_NO_FATAL_FAILURE(master.Expect({{1, 10, 0}}));
+  EXPECT_EQ(QuerySoeTotal(mgr, "conn-soe-change"), 4);
+
+  // 周期首次发送变化的快照追加 SOE，后续同值周期只重复普通快照。
+  simulation.mutable_points(0)->set_tag("DI-1");
+  ASSERT_TRUE(mgr.SetSimulationValues(simulation, &simulated).ok());
+  ASSERT_TRUE(IEC104LinkManagerTestPeer::SendDueSimulation(mgr, "conn-soe-change").ok());
+  ASSERT_TRUE(IEC104LinkManagerTestPeer::SendDueSimulation(mgr, "conn-soe-change").ok());
+  ASSERT_NO_FATAL_FAILURE(master.Expect({{1, 9, 0}, {30, 9, 0}, {1, 9, 0}}));
+  EXPECT_EQ(QuerySoeTotal(mgr, "conn-soe-change"), 5);
 
   ASSERT_TRUE(mgr.StopLink("conn-soe-change").ok());
   EXPECT_EQ(state.GetSubscriptionCount(info.conn_id()), 0u);
