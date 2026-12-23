@@ -93,7 +93,7 @@ DataCenter 对外提供一组面向“连接/连接标签注册表/路由/转发
   - 注册/更新某连接的连接标签注册表（`replace=true` 全量覆盖；否则增量追加）。
   - 说明：请求仍使用当前 `conn_id`，DataCenter 会先通过连接注册表解析成 `(module_name, conn_name)`，再按稳定连接主键保存 tags。
   - 说明：`replace=true` 覆盖后，会同步删除引用已移除 tag 的路由，保证连接、tag、路由始终对齐。
-  - 说明：该 RPC 成功后会触发完整状态落盘；若落盘失败会返回 `INTERNAL`（内存中的注册表不会回滚）。
+  - 首次注册（包括空表）、标签集合变化或路由被裁剪时保存完整状态。标签顺序和重复项不影响集合。存储失败返回 `INTERNAL`，内存中的注册表不会回滚，后续重复注册也要重试保存。
 - `GetConnTags(GetConnTagsRequest) -> ConnTags`
   - 获取某连接的连接标签注册表；若未注册返回 `NOT_FOUND`。
   - 说明：连接标签注册表并非硬依赖；但当其存在时，`UpsertRoutes` 会校验 `tag` 必须在注册表中，避免配置错误。
@@ -184,9 +184,10 @@ DataCenter 会将连接注册表、连接标签注册表与路由配置作为同
 
 ### 保存时机与语义
 - `GetOrCreateConnection` 新建连接时保存完整状态；已有连接且无待落盘状态时直接返回，不重复访问数据库。此前完整状态保存失败时，获取已有连接也会重试保存，成功后才恢复免落盘路径。
-- `RenameConnection` / `DeleteConnection` / `UpsertConnection` / `UpsertConnTags` / `UpsertRoutes` / `DeleteRoutes` 成功后自动落盘完整状态。
+- `RenameConnection` / `DeleteConnection` / `UpsertConnection` / `UpsertRoutes` / `DeleteRoutes` 成功后自动落盘完整状态。
 - `DeleteConnection` 会先在内存中同步删除该连接关联的连接标签注册表/路由/源端与目的端最新值缓存，再将完整状态一次落盘。
-- `UpsertConnTags(replace=true)` 会先在内存中同步删除引用已移除 tag 的路由，再将完整状态一次落盘。
+- `UpsertConnTags` 只有在标签注册表及路由均未改变且没有待落盘状态时跳过保存。覆盖时先在内存中同步删除引用已移除 tag 的路由，再将变更一次落盘。
+- 加载和保存日志保留路由摘要、数据库路径、存在性、大小、修改时间和错误信息，避免为日志扫描整个数据库。
 - 落盘失败会返回 `INTERNAL`，但内存中的状态不会回滚（配置端可重试）。
 
 ### 启动恢复

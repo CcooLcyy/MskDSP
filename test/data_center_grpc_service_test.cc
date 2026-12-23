@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <thread>
@@ -262,14 +263,27 @@ protected:
     return resp;
   }
 
-  void UpsertConnTags(uint32_t connId, std::initializer_list<const char*> tags) {
-    grpc::ClientContext ctx;
+  static DataCenterProto::UpsertConnTagsRequest MakeTagRequest(uint32_t connId, std::initializer_list<const char*> tags, bool replace) {
     DataCenterProto::UpsertConnTagsRequest req;
     req.set_conn_id(connId);
-    req.set_replace(true);
+    req.set_replace(replace);
     for (const auto* tag : tags) {
       req.add_tags(tag);
     }
+    return req;
+  }
+
+  static grpc::Status RegisterTags(DataCenter::DataCenterGrpcServiceImpl& target, uint32_t connId,
+                                   std::initializer_list<const char*> tags, bool replace = true) {
+    grpc::ServerContext ctx;
+    const auto req = MakeTagRequest(connId, tags, replace);
+    DataCenterProto::Empty resp;
+    return target.UpsertConnTags(&ctx, &req, &resp);
+  }
+
+  void UpsertConnTags(uint32_t connId, std::initializer_list<const char*> tags) {
+    grpc::ClientContext ctx;
+    const auto req = MakeTagRequest(connId, tags, true);
     DataCenterProto::Empty resp;
     auto status = stub_->UpsertConnTags(&ctx, req, &resp);
     ASSERT_TRUE(status.ok()) << status.error_message();
@@ -654,6 +668,91 @@ TEST_F(DataCenterGrpcServiceTest, ExistingConnectionDoesNotRequireDatabaseWrite)
   EXPECT_EQ(repeated.SerializeAsString(), connection.SerializeAsString());
 }
 
+// 验证：模块重启后，覆盖等价标签、追加已有标签和重复注册空表均不依赖写库，非法请求仍被拒绝。
+TEST_F(DataCenterGrpcServiceTest, RestoredTagSetsDoNotRequireDatabaseWrite) {
+  const auto id = GetOrCreateConnection("ModbusRTU", "恢复连接").conn_id();
+  const auto emptyId = GetOrCreateConnection("ModbusRTU", "空表").conn_id();
+  UpsertConnTags(id, {"A", "B"});
+  UpsertConnTags(emptyId, {});
+
+  DataCenter::DataCenterGrpcServiceImpl restored;
+  ScopedDatabaseBlocker blocker;
+  EXPECT_TRUE(RegisterTags(restored, id, {"B", "A", "A"}).ok());
+  EXPECT_TRUE(RegisterTags(restored, id, {"B"}, false).ok());
+  EXPECT_TRUE(RegisterTags(restored, id, {}, false).ok());
+  EXPECT_TRUE(RegisterTags(restored, emptyId, {}).ok());
+  EXPECT_EQ(RegisterTags(restored, id, {"A", ""}, false).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(RegisterTags(restored, 0, {}).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(RegisterTags(restored, 999, {}).error_code(), grpc::StatusCode::NOT_FOUND);
+  EXPECT_EQ(RegisterTags(restored, id, {"A", "A"}).error_code(), grpc::StatusCode::INTERNAL);
+}
+
+// 验证：追加新标签落盘失败后，重复请求及其他未变注册都须重试整份状态，成功后恢复免写库路径。
+TEST_F(DataCenterGrpcServiceTest, DuplicateTagRegistrationRetriesPendingState) {
+  const auto id = GetOrCreateConnection("ModbusRTU", "甲").conn_id();
+  const auto other = GetOrCreateConnection("ModbusRTU", "乙").conn_id();
+  UpsertConnTags(id, {"A"});
+  UpsertConnTags(other, {"C"});
+  {
+    ScopedDatabaseBlocker blocker;
+    EXPECT_EQ(RegisterTags(*service_, id, {"B", "A"}, false).error_code(), grpc::StatusCode::INTERNAL);
+    EXPECT_EQ(RegisterTags(*service_, id, {""}).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(RegisterTags(*service_, id, {"B"}, false).error_code(), grpc::StatusCode::INTERNAL);
+    EXPECT_EQ(RegisterTags(*service_, other, {"C"}).error_code(), grpc::StatusCode::INTERNAL);
+  }
+  ASSERT_TRUE(RegisterTags(*service_, other, {"C"}).ok());
+  DataCenter::DataCenterGrpcServiceImpl restored;
+  ScopedDatabaseBlocker blocker;
+  EXPECT_TRUE(RegisterTags(restored, id, {"A", "B"}).ok());
+  EXPECT_TRUE(RegisterTags(*service_, id, {"B", "A"}).ok());
+}
+
+// 验证：首次注册空表须落盘，并将引用该连接的路由与标签表一同更新。
+TEST_F(DataCenterGrpcServiceTest, FirstEmptyTagRegistrationPersistsPrunedRoutes) {
+  const auto src = GetOrCreateConnection("ModbusRTU", "源").conn_id();
+  const auto dst = GetOrCreateConnection("IEC104", "目的").conn_id();
+  UpsertRoutes({{src, "A", dst, "B"}});
+  {
+    ScopedDatabaseBlocker blocker;
+    EXPECT_EQ(RegisterTags(*service_, dst, {}).error_code(), grpc::StatusCode::INTERNAL);
+  }
+  ASSERT_TRUE(RegisterTags(*service_, dst, {}).ok());
+  DataCenter::DataCenterStateStore store;
+  DataCenterProto::DataCenterState saved;
+  ASSERT_TRUE(store.Load(&saved).ok());
+  ASSERT_EQ(saved.conn_tags().conn_tags_size(), 1);
+  EXPECT_EQ(saved.conn_tags().conn_tags(0).conn_id(), dst);
+  EXPECT_EQ(saved.conn_tags().conn_tags(0).tags_size(), 0);
+  EXPECT_EQ(saved.routes().routes_size(), 0);
+
+  // 没有可裁剪的路由时，首次增量注册空表本身也必须触发保存。
+  ScopedDatabaseBlocker blocker;
+  EXPECT_EQ(RegisterTags(*service_, src, {}, false).error_code(), grpc::StatusCode::INTERNAL);
+}
+
+// 验证：加载和保存时保留文件元数据与路由摘要，持久化诊断不再输出整库哈希。
+TEST_F(DataCenterGrpcServiceTest, PersistenceLogsKeepMetadataWithoutDatabaseHash) {
+  struct LogCapture {
+    std::ostringstream stream;
+    decltype(boost::log::add_console_log(stream)) sink = boost::log::add_console_log(
+        stream,
+        boost::log::keywords::format = (boost::log::expressions::stream << boost::log::expressions::smessage));
+    ~LogCapture() { boost::log::core::get()->remove_sink(sink); }
+  } logs;
+  const auto id = GetOrCreateConnection("ModbusRTU", "持久化日志").conn_id();
+  DataCenter::DataCenterGrpcServiceImpl restored;
+  ScopedDatabaseBlocker blocker;
+  EXPECT_EQ(RegisterTags(restored, id, {"A"}).error_code(), grpc::StatusCode::INTERNAL);
+
+  const auto messages = logs.stream.str();
+  EXPECT_NE(messages.find("阶段=启动模块 DataCenter 加载完整状态后"), std::string::npos);
+  EXPECT_NE(messages.find("阶段=状态落盘后"), std::string::npos);
+  EXPECT_NE(messages.find("阶段=状态落盘失败后"), std::string::npos);
+  EXPECT_NE(messages.find("数据库大小="), std::string::npos);
+  EXPECT_NE(messages.find("路由hash="), std::string::npos);
+  EXPECT_EQ(messages.find("数据库hash="), std::string::npos);
+}
+
 // 验证：新连接仍保存完整状态，重新构造服务后可读取相同主键及 ID。
 TEST_F(DataCenterGrpcServiceTest, NewConnectionsPersistAcrossServiceRecreation) {
   const auto first = GetOrCreateConnection("ModbusRTU", "first");
@@ -719,13 +818,7 @@ TEST_F(DataCenterGrpcServiceTest, ExistingConnectionRetriesOtherFailedStateChang
   const auto connection = GetOrCreateConnection("ModbusRTU", "with-tags");
   {
     ScopedDatabaseBlocker blocker;
-    grpc::ServerContext context;
-    DataCenterProto::UpsertConnTagsRequest request;
-    request.set_conn_id(connection.conn_id());
-    request.set_replace(true);
-    request.add_tags("功率");
-    DataCenterProto::Empty response;
-    EXPECT_EQ(service_->UpsertConnTags(&context, &request, &response).error_code(), grpc::StatusCode::INTERNAL);
+    EXPECT_EQ(RegisterTags(*service_, connection.conn_id(), {"功率"}).error_code(), grpc::StatusCode::INTERNAL);
 
     grpc::ServerContext retryContext;
     DataCenterProto::GetOrCreateConnectionRequest retryRequest;

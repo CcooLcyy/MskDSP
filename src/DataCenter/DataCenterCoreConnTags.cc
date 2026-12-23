@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,7 +37,7 @@ size_t DataCenterCore::pruneRoutesRejectedByConnTags(const ConnKey &key, const s
   return removed;
 }
 
-grpc::Status DataCenterCore::UpsertConnTags(const DataCenterProto::UpsertConnTagsRequest &request) {
+grpc::Status DataCenterCore::UpsertConnTags(const DataCenterProto::UpsertConnTagsRequest &request, bool *changed) {
   if (request.conn_id() == 0) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "conn_id 不能为空");
   }
@@ -51,20 +52,30 @@ grpc::Status DataCenterCore::UpsertConnTags(const DataCenterProto::UpsertConnTag
     return grpc::Status(grpc::StatusCode::NOT_FOUND, "conn_id 未在连接注册表中找到，无法更新连接标签注册表");
   }
 
-  auto &table = connTagsByKey_[key];
+  auto [it, inserted] = connTagsByKey_.try_emplace(key);
+  auto &table = it->second;
+  bool modified = inserted;
   if (request.replace()) {
-    table.clear();
-  }
-  for (const auto &tag : request.tags()) {
-    table.emplace(tag);
-  }
-  if (request.replace()) {
+    std::unordered_set<std::string> replacement(request.tags().begin(), request.tags().end());
+    if (table != replacement) {
+      table = std::move(replacement);
+      modified = true;
+    }
+    // 增量注册前已有的路由可能不匹配，即使标签集合未变，覆盖时也须清理。
     const auto removed = pruneRoutesRejectedByConnTags(key, table);
     if (removed > 0) {
+      modified = true;
       rebuildAgcPowerRoutes();
       LOG_WARNING("DataCenter 覆盖连接标签注册表时删除不再匹配的路由: module_name={}, conn_name={}, conn_id={}, 删除路由数={}",
                   key.moduleName, key.connName, request.conn_id(), removed);
     }
+  } else {
+    const auto previousSize = table.size();
+    table.insert(request.tags().begin(), request.tags().end());
+    modified = modified || table.size() != previousSize;
+  }
+  if (changed != nullptr) {
+    *changed = modified;
   }
   return grpc::Status::OK;
 }

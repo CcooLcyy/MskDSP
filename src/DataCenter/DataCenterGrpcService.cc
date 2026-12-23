@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <memory>
@@ -230,7 +229,6 @@ struct RouteFileState {
   std::string exists{"未知"};
   std::string size{"未知"};
   std::string writeTimeTicks{"未知"};
-  std::string hash{"未知"};
   std::string error;
   bool existsValue{false};
   bool sizeKnown{false};
@@ -246,31 +244,7 @@ void appendFileStateError(RouteFileState* state, const char* action, const std::
   state->error += ec.message();
 }
 
-std::string fileHashForLog(const std::filesystem::path& path, std::error_code& ec) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.is_open()) {
-    ec = std::make_error_code(std::errc::no_such_file_or_directory);
-    return "未知";
-  }
-
-  uint64_t hash = kFnvOffset;
-  char buffer[4096];
-  while (ifs) {
-    ifs.read(buffer, sizeof(buffer));
-    const auto count = ifs.gcount();
-    for (std::streamsize i = 0; i < count; ++i) {
-      hash ^= static_cast<unsigned char>(buffer[i]);
-      hash *= kFnvPrime;
-    }
-  }
-  if (ifs.bad()) {
-    ec = std::make_error_code(std::errc::io_error);
-    return "未知";
-  }
-  ec.clear();
-  return formatHash(hash);
-}
-
+// 配置库由各模块共享，诊断只取元数据，避免在全局锁内扫描整份文件。
 RouteFileState inspectRouteFileState(const std::filesystem::path& path) {
   RouteFileState state;
   state.path = path.string();
@@ -304,13 +278,6 @@ RouteFileState inspectRouteFileState(const std::filesystem::path& path) {
     state.writeTimeTicks = std::to_string(mtime.time_since_epoch().count());
   }
 
-  ec.clear();
-  auto hash = fileHashForLog(path, ec);
-  if (ec) {
-    appendFileStateError(&state, "计算hash", ec);
-  } else {
-    state.hash = hash;
-  }
   return state;
 }
 
@@ -332,11 +299,12 @@ void logStateStoreTrace(const std::string& source, const RouteSummary& summary, 
            source, summary.total, summary.business, summary.hash, message);
 }
 
-void logStateStoreFiles(const char* phase, const DataCenterStateStore& stateStore, const RouteSummary& summary, const std::string& source = {}) {
-  const auto databaseFile = inspectRouteFileState(stateStore.databasePath());
-  LOG_INFO("DataCenter 状态持久化数据库状态: 阶段={}, 来源={}, routes_size={}, 业务路由数={}, 路由hash={}, 数据库路径={}, 数据库存在={}, 数据库大小={}, 数据库修改时间ticks={}, 数据库hash={}, 数据库状态错误={}",
+RouteFileState logStateStoreFiles(const char* phase, const DataCenterStateStore& stateStore, const RouteSummary& summary, const std::string& source = {}) {
+  auto databaseFile = inspectRouteFileState(stateStore.databasePath());
+  LOG_INFO("DataCenter 状态持久化数据库状态: 阶段={}, 来源={}, routes_size={}, 业务路由数={}, 路由hash={}, 数据库路径={}, 数据库存在={}, 数据库大小={}, 数据库修改时间ticks={}, 数据库状态错误={}",
            phase, source, summary.total, summary.business, summary.hash,
-           databaseFile.path, databaseFile.exists, databaseFile.size, databaseFile.writeTimeTicks, databaseFile.hash, databaseFile.error);
+           databaseFile.path, databaseFile.exists, databaseFile.size, databaseFile.writeTimeTicks, databaseFile.error);
+  return databaseFile;
 }
 
 RouteSummary unknownRouteSummary() {
@@ -603,8 +571,7 @@ struct DataCenterGrpcServiceImpl::Impl {
       logStateStoreFiles("状态落盘失败后", stateStore, summary, source);
     } else {
       stateNeedsPersistence = false;
-      logStateStoreFiles("状态落盘后", stateStore, summary, source);
-      const auto databaseFile = inspectRouteFileState(stateStore.databasePath());
+      const auto databaseFile = logStateStoreFiles("状态落盘后", stateStore, summary, source);
       if (isExistingFileWithSize(databaseFile, 0)) {
         LOG_WARNING("DataCenter 完整状态落盘后数据库文件大小为0: 来源={}, connections={}, conn_tags={}, routes_size={}, 业务路由数={}, 路由hash={}, 数据库路径={}",
                     source, state.connections().conns_size(), state.conn_tags().conn_tags_size(),
@@ -826,11 +793,20 @@ grpc::Status DataCenterGrpcServiceImpl::UpsertConnTags(grpc::ServerContext* cont
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求为空");
   }
   std::lock_guard<std::mutex> lock(impl_->mu);
-  auto status = impl_->core.UpsertConnTags(*request);
+  bool changed = false;
+  auto status = impl_->core.UpsertConnTags(*request, &changed);
   if (!status.ok()) {
     LOG_ERROR("DataCenter 更新连接标签注册表失败: conn_id={}, 标签数={}, replace={}, 原因={}",
               request->conn_id(), request->tags_size(), request->replace(), status.error_message());
     return status;
+  }
+  if (!changed && !impl_->stateNeedsPersistence) {
+    LOG_DEBUG("DataCenter 连接标签和路由无变化，跳过重复落盘: conn_id={}, 标签数={}, replace={}",
+              request->conn_id(), request->tags_size(), request->replace());
+    return grpc::Status::OK;
+  }
+  if (impl_->stateNeedsPersistence) {
+    LOG_INFO("DataCenter 存在未落盘状态，注册连接标签时重试保存: conn_id={}", request->conn_id());
   }
   status = impl_->saveStateLocked("更新连接标签注册表接口 调用方=" + contextPeer(context) +
                                   ", conn_id=" + std::to_string(request->conn_id()) +

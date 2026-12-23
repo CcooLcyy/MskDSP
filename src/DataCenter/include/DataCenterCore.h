@@ -26,7 +26,8 @@ public:
   grpc::Status UpsertConnection(const DataCenterProto::UpsertConnectionRequest &request);
   DataCenterProto::ListConnectionsResponse ListConnections() const;
 
-  grpc::Status UpsertConnTags(const DataCenterProto::UpsertConnTagsRequest &request);
+  // 成功时通过 changed 报告注册表或路由是否变化，首次创建空表也算变化。
+  grpc::Status UpsertConnTags(const DataCenterProto::UpsertConnTagsRequest &request, bool *changed = nullptr);
   grpc::Status GetConnTags(uint32_t connId, DataCenterProto::ConnTags *out) const;
   grpc::Status ReplaceConnTagsConfig(const DataCenterProto::ConnTagsConfig &config);
   DataCenterProto::ConnTagsConfig DumpConnTagsConfig() const;

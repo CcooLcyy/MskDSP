@@ -1343,6 +1343,31 @@ TEST(DataCenterCoreTest, UpsertConnTagsReplacePrunesRoutesReferencingRemovedTags
   EXPECT_EQ(resp.routes(0).dst().tag(), "B");
 }
 
+// 验证：先有路由再增量注册标签时，等价覆盖仍会裁剪不匹配的路由，后续重复覆盖才算无变化。
+TEST(DataCenterCoreTest, EqualTagReplacementReportsPrunedRoutesAsChange) {
+  DataCenterCore core;
+  InstallRouteConnections(core, {1, 2});
+  DataCenterProto::UpsertRoutesRequest routes;
+  *routes.add_routes() = MakeRoute(1, "A", 2, "B");
+  *routes.add_routes() = MakeRoute(1, "C", 2, "D");
+  ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  DataCenterProto::UpsertConnTagsRequest tags;
+  tags.set_conn_id(2);
+  tags.add_tags("B");
+  ASSERT_TRUE(core.UpsertConnTags(tags).ok());
+  ASSERT_EQ(core.DumpRoutesConfig().routes_size(), 2);
+
+  tags.set_replace(true);
+  bool changed = false;
+  ASSERT_TRUE(core.UpsertConnTags(tags, &changed).ok());
+  EXPECT_TRUE(changed);
+  const auto kept = core.DumpRoutesConfig();
+  ASSERT_EQ(kept.routes_size(), 1);
+  EXPECT_EQ(kept.routes(0).dst().tag(), "B");
+  ASSERT_TRUE(core.UpsertConnTags(tags, &changed).ok());
+  EXPECT_FALSE(changed);
+}
+
 // 验证：ReplaceConnTagsConfig 会按稳定连接主键合并并去重 tags。
 TEST(DataCenterCoreTest, ReplaceConnTagsConfigMergesAndDeduplicatesByStableConnectionKey) {
   DataCenterCore core;
