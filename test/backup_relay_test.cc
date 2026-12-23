@@ -1,19 +1,25 @@
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
-#include <memory>
+#include <semaphore>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "BackupCipher.h"
 #include "BackupRelay.h"
 #include "ModbusRTU.pb.h"
 #include "PlatformAccessStore.h"
+#include "PlatformAccessSupervisor.h"
 #include "mskdsp/ConfigDatabase.h"
 
 namespace {
@@ -22,6 +28,15 @@ namespace b = mskdsp::backup;
 namespace rpc = mskdsp::platform::remote::v1;
 namespace pa = mskdsp::platformagent;
 using Frames = std::vector<rpc::BackupFrame>;
+
+bool ReportsBusy(const grpc::ClientContext &context) {
+  const auto &metadata = context.GetServerTrailingMetadata();
+  const auto found = metadata.find("x-mskdsp-backup-reason");
+  if (found == metadata.end()) return false;
+  EXPECT_EQ(metadata.count("x-mskdsp-backup-reason"), 1u);
+  EXPECT_EQ(std::string(found->second.data(), found->second.size()), "busy");
+  return true;
+}
 
 grpc::Status Open(const b::BackupIdentity &identity, const Frames &frames, std::string *plain) {
   rpc::BackupHeader header;
@@ -164,10 +179,7 @@ protected:
     settings.config.token = "test-token";
     settings.config.enabled = true;
     ASSERT_EQ(pa::PlatformAccessStore(dir / "platform_access.json").Save(settings), pa::PlatformAccessSave::Durable);
-    relay = std::make_unique<b::BackupRelay>(b::SnapshotStore(dir),
-        [&] { return b::BackupIdentity{"test-dsp", "test-token", online.load()}; },
-        [&] { return std::unique_lock(access, std::try_to_lock); },
-        [&] { return ready.load(); }, [&] { ++restarts; });
+    ASSERT_NO_FATAL_FAILURE(BuildRelay());
     grpc::ServerBuilder builder;
     int port = 0;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
@@ -180,35 +192,93 @@ protected:
     client = rpc::BackupRelayService::NewStub(channel);
     remote = rpc::BackupService::NewStub(channel);
   }
+  virtual void BuildRelay() {
+    relay = std::make_unique<b::BackupRelay>(b::SnapshotStore(dir),
+        [&] { return b::BackupIdentity{"test-dsp", "test-token", online.load()}; },
+        [&] {
+          std::unique_lock lock(access, std::try_to_lock);
+          if (!lock.owns_lock()) waitingForAccess.release();
+          return lock;
+        },
+        [&] { return ready.load(); }, [&] { ++restarts; });
+  }
   void TearDown() override {
     if (server) server->Shutdown();
     if (!dir.empty()) std::filesystem::remove_all(dir);
   }
-  void ChangeConfig() {
+  void ChangeConfig(const char *host = "broker.local") {
     ModbusRTUProto::MqttConfig cfg;
-    cfg.set_host("broker.local");
+    cfg.set_host(host);
     cfg.set_port(1883);
     cfg.set_client_id("test-client");
     ASSERT_TRUE(mskdsp::ConfigDatabase(dir / "config.db").SaveBlob("ModbusRTU", "mqtt",
                 cfg.GetTypeName(), cfg.SerializeAsString()).ok());
   }
-  grpc::Status Probe(rpc::BackupStatus *response, bool prepare = false) {
+  grpc::Status Probe(rpc::BackupStatus *response, bool prepare = false, bool *busy = nullptr) {
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + 5s);
     rpc::BackupProbe request;
     request.set_prepare_restore(prepare);
-    return client->GetBackupStatus(&ctx, request, response);
+    auto status = client->GetBackupStatus(&ctx, request, response);
+    if (busy) *busy = ReportsBusy(ctx);
+    return status;
   }
-  grpc::Status Apply(const rpc::RestoreConfirmation &confirmation, rpc::RestoreResult *result) {
+  grpc::Status Transfer(const rpc::BackupExport &request, const rpc::BackupStatus &observed) {
     grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + 5s);
+    ctx.set_deadline(std::chrono::system_clock::now() + 10s);
+    auto reader = client->ExportBackup(&ctx, request);
+    rpc::BackupFrame frame;
+    rpc::BackupHeader header;
+    std::size_t frames = 0, ciphertext = 0;
+    while (reader->Read(&frame)) {
+      EXPECT_EQ(frame.SerializeAsString().find("test-token"), std::string::npos);
+      if (frames++ == 0) {
+        EXPECT_TRUE(header.ParseFromString(frame.header()));
+        EXPECT_TRUE(frame.data().empty());
+      } else {
+        EXPECT_TRUE(frame.header().empty());
+        EXPECT_GT(frame.data().size(), 0u);
+        EXPECT_LE(frame.data().size(), b::kFrameBytes);
+        ciphertext += frame.data().size();
+      }
+    }
+    const auto status = reader->Finish();
+    if (status.ok()) {
+      EXPECT_FALSE(ReportsBusy(ctx));
+      EXPECT_GT(frames, 1u);
+      EXPECT_EQ(header.purpose(), "upload");
+      EXPECT_EQ(header.device_id(), observed.device_id());
+      EXPECT_EQ(header.sha256(), observed.sha256());
+      EXPECT_EQ(header.byte_count(), observed.byte_count());
+      EXPECT_EQ(header.section_count(), observed.section_count());
+      EXPECT_EQ(ciphertext, observed.byte_count() + 16);
+    } else {
+      EXPECT_EQ(frames, 0u);
+    }
+    return status;
+  }
+  grpc::Status Apply(const rpc::RestoreConfirmation &confirmation, rpc::RestoreResult *result,
+                     bool *busy = nullptr, grpc::ClientContext *provided = nullptr) {
+    grpc::ClientContext local;
+    auto &ctx = provided ? *provided : local;
+    if (!provided) ctx.set_deadline(std::chrono::system_clock::now() + 5s);
     rpc::RestorePermit permit;
     permit.set_confirmation(confirmation.SerializeAsString());
     auto status = b::PermitMac(identity, permit.confirmation(), permit.mutable_mac());
     if (!status.ok()) return status;
-    return client->ApplyRestore(&ctx, permit, result);
+    status = client->ApplyRestore(&ctx, permit, result);
+    if (busy) *busy = ReportsBusy(ctx);
+    return status;
   }
-  void PreviewReplacement(rpc::RestoreConfirmation *confirmation) {
+  grpc::Status Lookup(const rpc::RestoreConfirmation &confirmation, rpc::RestoreResult *result) {
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + 5s);
+    rpc::RestoreLookup lookup;
+    lookup.set_device_id(identity.device_id);
+    lookup.set_request_id(confirmation.selection().request_id());
+    return client->GetRestoreResult(&ctx, lookup, result);
+  }
+  void PreviewReplacement(rpc::RestoreConfirmation *confirmation, bool probeWhileStreaming = false) {
     b::Snapshot source;
     ASSERT_TRUE(b::SnapshotStore(dir).Capture(&source).ok());
     ChangeConfig();
@@ -230,7 +300,13 @@ protected:
     rpc::RestorePreview preview;
     auto writer = client->PreviewRestore(&ctx, &preview);
     ASSERT_TRUE(b::WriteEncrypted(identity, source, header, [&](const rpc::BackupFrame &frame) {
-      return writer->Write(frame);
+      if (!writer->Write(frame)) return false;
+      if (probeWhileStreaming && !frame.header().empty()) {
+        rpc::BackupStatus concurrent;
+        EXPECT_TRUE(Probe(&concurrent).ok());
+        EXPECT_EQ(concurrent.sha256(), current.sha256());
+      }
+      return true;
     }).ok());
     ASSERT_TRUE(writer->WritesDone());
     const auto status = writer->Finish();
@@ -250,6 +326,7 @@ protected:
   TestPlatform platform;
   std::unique_ptr<b::BackupRelay> relay;
   std::timed_mutex access;
+  std::counting_semaphore<> waitingForAccess{0};
   std::unique_ptr<grpc::Server> server;
   std::unique_ptr<rpc::BackupRelayService::Stub> client;
   std::unique_ptr<rpc::BackupService::Stub> remote;
@@ -259,13 +336,17 @@ protected:
 TEST_F(BackupRelayTest, DirectFirstBackupAndDigestDeduplication) {
   ready = false;
   rpc::BackupStatus current;
-  EXPECT_FALSE(Probe(&current).ok());
+  bool busy = false;
+  EXPECT_EQ(Probe(&current, false, &busy).error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_TRUE(busy);
   ready = true;
   {
     std::unique_lock saving(access);
-    EXPECT_FALSE(Probe(&current).ok());
+    EXPECT_EQ(Probe(&current, false, &busy).error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(busy);
   }
-  EXPECT_TRUE(Probe(&current).ok());
+  EXPECT_TRUE(Probe(&current, false, &busy).ok());
+  EXPECT_FALSE(busy);
   platform.unavailable = true;
   EXPECT_FALSE(relay->SyncOnce(*remote, {}).ok());
   EXPECT_EQ(platform.uploads.load(), 0U);
@@ -299,19 +380,11 @@ TEST_F(BackupRelayTest, OfflineRelayIsBoundToIdentityAndObservedDigest) {
   rpc::BackupExport request;
   request.set_device_id("other");
   request.set_expected_sha256(current.sha256());
-  auto transfer = [&] {
-    grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + 5s);
-    auto reader = client->ExportBackup(&ctx, request);
-    rpc::BackupFrame frame;
-    while (reader->Read(&frame)) EXPECT_EQ(frame.SerializeAsString().find("test-token"), std::string::npos);
-    return reader->Finish();
-  };
-  EXPECT_FALSE(transfer().ok());
+  EXPECT_FALSE(Transfer(request, current).ok());
   request.set_device_id(current.device_id());
-  EXPECT_TRUE(transfer().ok());
+  EXPECT_TRUE(Transfer(request, current).ok());
   ChangeConfig();
-  EXPECT_FALSE(transfer().ok());
+  EXPECT_FALSE(Transfer(request, current).ok());
 }
 
 // 预演不影响运行，换机须再次确认，回环远程通道不能覆盖网络，重复许可不会再次重启。
@@ -320,10 +393,13 @@ TEST_F(BackupRelayTest, RequiresReplacementConfirmationAndSingleUsePermit) {
   ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation));
   rpc::RestoreResult result;
   EXPECT_EQ(restarts.load(), 0U);
-  EXPECT_FALSE(Apply(confirmation, &result).ok());
+  bool busy = false;
+  EXPECT_FALSE(Apply(confirmation, &result, &busy).ok());
+  EXPECT_FALSE(busy);
   confirmation.set_confirm_replacement(true);
   confirmation.set_include_network(true);
-  EXPECT_FALSE(Apply(confirmation, &result).ok());
+  EXPECT_FALSE(Apply(confirmation, &result, &busy).ok());
+  EXPECT_FALSE(busy);
   confirmation.set_include_network(false);
   EXPECT_EQ(restarts.load(), 0U);
   const auto status = Apply(confirmation, &result);
@@ -333,12 +409,7 @@ TEST_F(BackupRelayTest, RequiresReplacementConfirmationAndSingleUsePermit) {
   EXPECT_FALSE(Apply(confirmation, &result).ok());
   EXPECT_EQ(restarts.load(), 1U);
   ASSERT_TRUE(b::SnapshotStore(dir).RecoverPending().ok());
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() + 5s);
-  rpc::RestoreLookup lookup;
-  lookup.set_device_id(identity.device_id);
-  lookup.set_request_id(confirmation.selection().request_id());
-  ASSERT_TRUE(client->GetRestoreResult(&ctx, lookup, &result).ok());
+  ASSERT_TRUE(Lookup(confirmation, &result).ok());
   EXPECT_EQ(result.state(), "applied");
 }
 
@@ -353,5 +424,180 @@ TEST_F(BackupRelayTest, FreshChallengeInvalidatesPreviousPreview) {
   rpc::RestoreResult result;
   EXPECT_FALSE(Apply(confirmation, &result).ok());
   EXPECT_EQ(restarts.load(), 0U);
+}
+
+// 许可核验通过后若当前配置变更，拒绝写入且消费原许可，不能按忙碌重新提交。
+TEST_F(BackupRelayTest, ConfigChangedAfterPreviewIsNotBusyAndSpendsPermit) {
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation));
+  confirmation.set_confirm_replacement(true);
+  ASSERT_NO_FATAL_FAILURE(ChangeConfig("updated.local"));
+  rpc::RestoreResult result;
+  bool busy = false;
+  EXPECT_EQ(Apply(confirmation, &result, &busy).error_code(), grpc::StatusCode::ABORTED);
+  EXPECT_FALSE(busy);
+  ASSERT_NO_FATAL_FAILURE(ChangeConfig());
+  // 后续读取恰好占住工作锁时，已经消费的许可也须直接判失效。
+  std::unique_lock changing(access);
+  rpc::BackupStatus current;
+  std::jthread reading([&] { EXPECT_TRUE(Probe(&current).ok()); });
+  ASSERT_TRUE(waitingForAccess.try_acquire_for(2s));
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + 1s);
+  EXPECT_EQ(Apply(confirmation, &result, &busy, &context).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  changing.unlock();
+  reading.join();
+  EXPECT_FALSE(busy);
+  EXPECT_EQ(restarts.load(), 0u);
+}
+
+// 确认前的接入配置变更尚未完成时返回明确忙碌，保留许可供用户再次确认，成功后不可重放。
+TEST_F(BackupRelayTest, BusyConfirmationHasNoSideEffectsAndDoesNotSpendThePermit) {
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation));
+  confirmation.set_confirm_replacement(true);
+  rpc::RestoreResult result;
+  bool busy = false;
+  {
+    std::unique_lock changing(access);
+    const auto status = Apply(confirmation, &result, &busy);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(busy);
+  }
+  EXPECT_EQ(restarts.load(), 0u);
+  EXPECT_FALSE(std::filesystem::exists(dir / ".snapshot-restore"));
+  EXPECT_EQ(Lookup(confirmation, &result).error_code(), grpc::StatusCode::NOT_FOUND);
+
+  ASSERT_TRUE(Apply(confirmation, &result, &busy).ok());
+  EXPECT_FALSE(busy);
+  EXPECT_EQ(restarts.load(), 1u);
+  EXPECT_FALSE(Apply(confirmation, &result, &busy).ok());
+  EXPECT_FALSE(busy);
+  ASSERT_TRUE(Lookup(confirmation, &result).ok());
+  EXPECT_EQ(result.state(), "pending");
+  EXPECT_EQ(restarts.load(), 1u);
+}
+
+// 两个重复确认同时抵达时，第二个不得被标记为可重新确认的忙碌，首个请求在短暂等待后完成。
+TEST_F(BackupRelayTest, SimultaneousConfirmationsCannotPublishTwice) {
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation));
+  confirmation.set_confirm_replacement(true);
+  rpc::RestoreResult first, duplicate;
+  grpc::Status accepted;
+  bool busy = false;
+  std::unique_lock changing(access);
+  std::jthread applying([&] { accepted = Apply(confirmation, &first); });
+  ASSERT_TRUE(waitingForAccess.try_acquire_for(2s));
+  EXPECT_FALSE(Apply(confirmation, &duplicate, &busy).ok());
+  EXPECT_FALSE(busy);
+  EXPECT_EQ(restarts.load(), 0u);
+  changing.unlock();
+  applying.join();
+  ASSERT_TRUE(accepted.ok()) << accepted.error_message();
+  EXPECT_EQ(first.state(), "pending");
+  EXPECT_EQ(restarts.load(), 1u);
+}
+
+// 等待锁的确认被取消时不得越过取消边界安排重启，原请求编号查不到已写任务。
+TEST_F(BackupRelayTest, CancelWhileWaitingForAccessDoesNotStageTheRestore) {
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation));
+  confirmation.set_confirm_replacement(true);
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + 5s);
+  grpc::Status status;
+  rpc::RestoreResult result;
+  bool busy = false;
+  std::unique_lock changing(access);
+  std::jthread applying([&] { status = Apply(confirmation, &result, &busy, &context); });
+  ASSERT_TRUE(waitingForAccess.try_acquire_for(2s));
+  context.TryCancel();
+  applying.join();
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::CANCELLED);
+  EXPECT_FALSE(busy);
+  // 客户端取消回执可能先于服务端取消通知。查询已取得工作锁时，前一确认才保证已退出。
+  grpc::Status lookup;
+  std::jthread reading([&] { lookup = Lookup(confirmation, &result); });
+  ASSERT_TRUE(waitingForAccess.try_acquire_for(2s));
+  changing.unlock();
+  reading.join();
+  EXPECT_EQ(lookup.error_code(), grpc::StatusCode::NOT_FOUND);
+  EXPECT_EQ(restarts.load(), 0u);
+  EXPECT_FALSE(std::filesystem::exists(dir / ".snapshot-restore"));
+}
+
+// 真实接入控制器保持凭据和修订，测试期间用阻塞的本地回调模拟离线网口检查。
+class OfflineBackupRelayTest : public BackupRelayTest {
+protected:
+  void BuildRelay() override {
+    pa::PlatformAccessStore store(dir / "platform_access.json");
+    auto saved = store.Load().saved;
+    saved.config.enabled = false;
+    saved.config.networkConfig = {"eth0.102", "192.168.2.1", {}};
+    ASSERT_EQ(store.Save(saved), pa::PlatformAccessSave::Durable);
+    control = std::make_unique<pa::PlatformAccessSupervisor>(dir / "platform_access.json",
+        [](const pa::Config &, std::stop_token, pa::PlatformStatusObserver) { ADD_FAILURE() << "设备未开启平台直连"; },
+        [&](const pa::OrdinaryNetworkConfig &) {
+          ++repairs;
+          return pa::OrdinaryNetworkResult{false, "网口不可用", ""};
+        },
+        [&](const pa::OrdinaryNetworkConfig &) {
+          checking.release();
+          releaseCheck.acquire();
+          return pa::OrdinaryNetworkResult{false, "网口不可用", ""};
+        });
+    relay = std::make_unique<b::BackupRelay>(b::SnapshotStore(dir),
+        [&] { return control->ReadBackupIdentity(); },
+        [&] { return control->TryLockForBackup(); },
+        [&] { return ready.load(); }, [&] { control->MarkRestorePending(); ++restarts; });
+  }
+  std::unique_ptr<pa::PlatformAccessSupervisor> control;
+  std::binary_semaphore checking{0}, releaseCheck{0};
+  std::atomic<unsigned> repairs{0};
+};
+
+// 外网检查尚未返回时仍可离线直连预演超过四兆的多帧配置，确认、任务查询和新进程回读均保留本机身份。
+TEST_F(OfflineBackupRelayTest, SlowNetworkCheckDoesNotBlockLargePreviewConfirmationOrLookup) {
+  ModbusRTUProto::PointTablesConfig tables;
+  auto *table = tables.add_point_tables();
+  table->set_conn_name("test-meter");
+  table->set_template_bindings_json(std::string(4 * 1024 * 1024, ' ') + R"({"schema_version":1,"applications":[]})");
+  ASSERT_TRUE(mskdsp::ConfigDatabase(dir / "config.db").SaveBlob("ModbusRTU", "point_tables",
+              tables.GetTypeName(), tables.SerializeAsString()).ok());
+  std::jthread supervisor([&](std::stop_token stop) {
+    std::stop_callback release(stop, [&] { releaseCheck.release(); });
+    control->Run(stop);
+  });
+  ASSERT_TRUE(checking.try_acquire_for(2s));
+  EXPECT_FALSE(control->ReadBackupIdentity().online);
+  EXPECT_FALSE(relay->SyncOnce(*remote, {}).ok());
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation, true));
+  rpc::BackupStatus current;
+  ASSERT_TRUE(Probe(&current).ok());
+  ASSERT_GT(current.byte_count(), 4u * 1024u * 1024u);
+  ASSERT_EQ(current.sha256(), confirmation.selection().current_sha256());
+  rpc::BackupExport request;
+  request.set_device_id(current.device_id());
+  request.set_expected_sha256(confirmation.selection().current_sha256());
+  ASSERT_TRUE(Transfer(request, current).ok());
+  confirmation.set_confirm_replacement(true);
+  rpc::RestoreResult result;
+  ASSERT_TRUE(Apply(confirmation, &result).ok());
+  EXPECT_EQ(restarts.load(), 1u);
+  ASSERT_TRUE(Lookup(confirmation, &result).ok());
+  EXPECT_EQ(result.state(), "pending");
+  supervisor.request_stop();
+  supervisor.join();
+  EXPECT_EQ(repairs.load(), 0u);
+  ASSERT_TRUE(b::SnapshotStore(dir).RecoverPending().ok());
+  ASSERT_TRUE(Lookup(confirmation, &result).ok());
+  EXPECT_EQ(result.state(), "applied");
+  const auto restored = pa::PlatformAccessStore(dir / "platform_access.json").Load();
+  EXPECT_EQ(restored.saved.config.deviceId, identity.device_id);
+  EXPECT_EQ(restored.saved.config.token, identity.token);
+  EXPECT_FALSE(restored.saved.config.enabled);
+  EXPECT_EQ(restored.saved.revision, 1u);
 }
 }  // namespace

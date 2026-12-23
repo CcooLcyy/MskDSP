@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <mutex>
 
+#include "BackupInternal.h"
 #include "Logger.h"
 
 namespace mskdsp::backup {
@@ -26,6 +27,8 @@ struct Exclusive {
   explicit Exclusive(const fs::path &dir) : fd(::open(dir.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)) {
     if (fd < 0 && errno == ENOENT) return;
     if (fd < 0 || ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      const auto error = errno;
+      LOG_WARNING("设备配置目录打开或加锁失败，阶段={}，系统错误码={}", fd < 0 ? "打开目录" : "目录锁", error);
       if (fd >= 0) ::close(fd);
       throw grpc::Status(Code::UNAVAILABLE, "配置目录暂时不可用，请稍后重试");
     }
@@ -68,7 +71,7 @@ void SaveResult(const fs::path &dir, std::string_view id, const char *state, con
   result.set_state(state);
   result.set_message(message);
   WriteRecord(dir, ResultName(id), result);
-  LOG_INFO("设备配置恢复状态已保存，状态={}", state);
+  LOG_INFO("设备配置恢复状态已保存，请求={}，状态={}", RequestTag(id), state);
 }
 
 // 结果先于清理持久化。即使清理中断，下次也以已确认的终态为准，绝不重放。
@@ -89,11 +92,12 @@ bool Completed(const fs::path &dir, std::string_view id) {
 void Rollback(const fs::path &dir, const wire::Undo &undo) {
   try {
     CheckId(undo.request_id());
+    LOG_WARNING("设备开始回滚并核对原有持久配置，请求={}", RequestTag(undo.request_id()));
     ApplyConfiguration(dir, Local{undo.original(), undo.identity_digest()});
     SaveResult(dir, undo.request_id(), "rolled_back", "恢复中断或回读异常，已回滚并核对原有持久配置。");
     Cleanup(dir);
   } catch (...) {
-    LOG_ERROR("配置恢复回滚未确认，保留本机回退记录并阻止业务模块启动");
+    LOG_ERROR("配置恢复回滚未确认，保留本机回退记录并阻止业务模块启动，请求={}", RequestTag(undo.request_id()));
     try {
       SaveResult(dir, undo.request_id(), "rollback_failed", "回滚未完成，已保留原配置，需检查本机配置目录后重试。");
     } catch (...) {
@@ -111,7 +115,7 @@ void Reject(const fs::path &dir, std::string_view id, const char *message) {
     LOG_ERROR("暂存恢复请求已拒绝，无法写入结果");
   }
   Cleanup(dir);
-  LOG_WARNING("未应用暂存的配置恢复请求，原因={}", message);
+  LOG_WARNING("未应用暂存的配置恢复请求，请求={}，原因={}", RequestTag(id), message);
 }
 
 void Recover(const fs::path &dir) {
@@ -154,6 +158,7 @@ void Recover(const fs::path &dir) {
     if (!bytes) return;
     task = Parse<wire::Pending>(*bytes);
     CheckId(task.request_id());
+    LOG_INFO("新进程开始复核已暂存的恢复任务，请求={}", RequestTag(task.request_id()));
     if (const auto result = LoadResult(dir, task.request_id())) {
       // 回退失败后的残留任务不能当成全新的请求，否则可能带着部分配置继续运行。
       lostUndo = result->state() == "rollback_failed";
@@ -178,6 +183,7 @@ void Recover(const fs::path &dir) {
     next.raw = Merge(Decode(task.payload()), current, before.raw, task.include_network());
     expected = Digest(Encode(Project(next.raw)));
     PersistUndo(dir, task.request_id(), before);
+    LOG_INFO("已保存恢复前原始配置，准备写入配置，请求={}", RequestTag(task.request_id()));
   } catch (...) {
     if (lostUndo) throw;
     Reject(dir, task.request_id(), "暂存内容、目标配置或本机回退记录校验失败，本次恢复未执行。");
@@ -189,7 +195,7 @@ void Recover(const fs::path &dir) {
     Require(readback.identity == next.identity && Digest(Encode(Project(readback.raw))) == expected,
             "恢复后的快照摘要与预期不同", Code::DATA_LOSS);
   } catch (...) {
-    LOG_WARNING("配置恢复未完成，开始恢复原有持久配置");
+    LOG_WARNING("配置写入或回读校验未完成，开始恢复原有持久配置，请求={}", RequestTag(task.request_id()));
     wire::Undo undo;
     undo.set_request_id(task.request_id());
     undo.set_identity_digest(before.identity);
@@ -199,6 +205,7 @@ void Recover(const fs::path &dir) {
   }
   // 结果文件替换后，目录同步仍有可能失败。此时不能一边留下成功结果一边回滚。
   // 保留 undo 并停止启动，下次由持久化的结果记录决定完成或回退。
+  LOG_INFO("恢复配置已落盘，回读身份和配置摘要一致，请求={}", RequestTag(task.request_id()));
   SaveResult(dir, task.request_id(), "applied", "配置已落盘并回读一致，请核对业务运行和网络状态。");
   Cleanup(dir);
 }
@@ -290,7 +297,7 @@ grpc::Status SnapshotStore::StageRestore(std::string_view payload, std::string_v
     task.set_include_network(include_network);
     task.set_payload(payload.data(), payload.size());
     WriteRecord(dir_, kPending, task, published);
-    LOG_INFO("已暂存配置恢复请求，等待新进程复核，包含网络={}", include_network);
+    LOG_INFO("已暂存配置恢复请求，等待新进程复核，请求={}，包含网络={}", RequestTag(request_id), include_network);
   });
 }
 

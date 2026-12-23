@@ -114,16 +114,16 @@ void PlatformAccessSupervisor::FillStatus(ModuleManagerProto::PlatformAccessStat
 
 grpc::Status PlatformAccessSupervisor::Get(ModuleManagerProto::PlatformAccessStatus *status) const {
   // 慢保存或后台恢复不能阻塞读取；忙碌时明确表示本次未完成核验。
-  std::unique_lock saveLock(saveMutex_, std::try_to_lock);
+  std::unique_lock networkLock(networkMutex_, std::try_to_lock);
   OrdinaryNetworkConfig config;
   {
     std::lock_guard lock(mutex_);
     FillStatus(status);
     config = saved_.config.networkConfig;
   }
-  if (!saveLock.owns_lock()) {
+  if (!networkLock.owns_lock() || restorePending_) {
     status->set_network_applied(false);
-    status->set_network_error("网络配置正在应用或核验，请稍后重新读取");
+    status->set_network_error(restorePending_ ? "恢复任务已登记，重启后重新核验网络配置" : "网络配置正在应用或核验，请稍后重新读取");
     status->clear_network_source_address();
     return grpc::Status::OK;
   }
@@ -135,11 +135,19 @@ grpc::Status PlatformAccessSupervisor::Get(ModuleManagerProto::PlatformAccessSta
 }
 
 grpc::Status PlatformAccessSupervisor::Set(const ModuleManagerProto::SetPlatformAccessConfigRequest &request, ModuleManagerProto::PlatformAccessStatus *status) {
-  // 不排队等待慢后台恢复，避免累计执行时间超过上位机保存请求期限。
+  // 等待网络检查时不持有身份锁，两处锁共用保存请求的等待期限。
+  if (restorePending_)
+    return {grpc::StatusCode::UNAVAILABLE, "设备正在恢复配置，本次未保存接入设置"};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  std::unique_lock networkLock(networkMutex_, std::defer_lock);
   std::unique_lock saveLock(saveMutex_, std::defer_lock);
-  if (!saveLock.try_lock_for(std::chrono::seconds(1))) {
+  if (!networkLock.try_lock_until(deadline)) {
     LOG_INFO("普通外网执行器繁忙，平台配置本次未保存，请恢复后重试");
     return {grpc::StatusCode::UNAVAILABLE, "普通外网配置正在应用或恢复，本次未保存，请稍后重新读取并重试"};
+  }
+  if (!saveLock.try_lock_until(deadline)) {
+    LOG_INFO("平台接入身份正在由配置快照操作保护，本次未保存");
+    return {grpc::StatusCode::UNAVAILABLE, "设备正在处理配置快照，本次未保存接入设置，请稍后重新读取"};
   }
   if (restorePending_)
     return {grpc::StatusCode::UNAVAILABLE, "设备正在恢复配置，本次未保存接入设置"};
@@ -259,9 +267,11 @@ void PlatformAccessSupervisor::Run(std::stop_token stop) {
     {
       std::unique_lock lock(mutex_);
       // 冷启动时接口或宿主机 DNS 服务可能尚未就绪；失败配置定时重试且可立即停止。
-      event_.wait_for(lock, stop, std::chrono::seconds(5), [&] { return applied != generation_; });
+      event_.wait_for(lock, stop, std::chrono::seconds(5), [&] { return !restorePending_ && applied != generation_; });
       if (stop.stop_requested())
         break;
+      if (restorePending_)
+        continue;
       generation = generation_;
       config = saved_.config;
       if (paused_)
@@ -270,13 +280,16 @@ void PlatformAccessSupervisor::Run(std::stop_token stop) {
     bool networkReady = false;
     // 检查、补齐与保存串行化，防止旧配置的恢复覆盖刚保存的新配置。
     {
-      std::lock_guard saveLock(saveMutex_);
+      std::unique_lock networkLock(networkMutex_, std::defer_lock);
+      while (!stop.stop_requested() && !restorePending_ && !networkLock.try_lock_for(std::chrono::milliseconds(50))) {}
       {
         std::lock_guard lock(mutex_);
-        if (generation != generation_)
+        if (generation != generation_ || stop.stop_requested() || restorePending_)
           continue;
       }
       auto checked = CheckNetwork(config.networkConfig);
+      if (stop.stop_requested() || restorePending_)
+        continue;
       bool previouslyApplied;
       std::string previousError;
       {
@@ -285,7 +298,7 @@ void PlatformAccessSupervisor::Run(std::stop_token stop) {
         previousError = networkError_;
         RecordNetworkResult(checked);
       }
-      if (!checked.applied) {
+      if (!checked.applied && !stop.stop_requested() && !restorePending_) {
         auto restored = ApplyNetwork(config.networkConfig);
         {
           std::lock_guard lock(mutex_);
@@ -311,7 +324,7 @@ void PlatformAccessSupervisor::Run(std::stop_token stop) {
       continue;
     {
       std::lock_guard lock(mutex_);
-      if (generation != generation_ || stop.stop_requested())
+      if (generation != generation_ || stop.stop_requested() || restorePending_)
         continue;
       online_ = false;
     }

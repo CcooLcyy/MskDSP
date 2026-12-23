@@ -6,12 +6,15 @@
 #include <mutex>
 #include <optional>
 #include <stop_token>
+#include <string>
+#include <string_view>
 
 #include <grpcpp/grpcpp.h>
 
 #include "BackupCipher.h"
 
 namespace mskdsp::backup {
+class RpcWait;
 // 同一实例处理两条备份通道。只有被平台许可且与本机预演一致的请求能安排重启。
 class BackupRelay final : public rpc::BackupRelayService::Service {
 public:
@@ -41,8 +44,8 @@ private:
     std::string payload;
     bool loopback{};
   };
-  grpc::Status Capture(const BackupIdentity &identity, Snapshot *snapshot);
-  grpc::Status Check(const BackupIdentity &identity, std::string_view expectedId) const;
+  grpc::Status Capture(const BackupIdentity &identity, Snapshot *snapshot, RpcWait *wait = nullptr);
+  grpc::Status Check(const BackupIdentity &identity, std::string_view expectedId, RpcWait *wait = nullptr) const;
   bool IsCurrent(const BackupIdentity &identity) const;
   grpc::Status Export(const BackupIdentity &identity, const Snapshot &snapshot,
                       const std::string &base, const FrameSink &write);
@@ -54,7 +57,12 @@ private:
   const LockAccess lockAccess_;
   const Ready ready_;
   const Restart restart_;
-  std::mutex work_;
+  // 收发各限制一个长流。工作锁只保护本地快照与预演状态，不跨网络传输。
+  std::timed_mutex incoming_, outgoing_, work_;
+  std::atomic_uint waiting_{0};
+  // 预演可持任一锁读取，修改须同时持有两把锁。确认先独占确认锁，再限时等待工作锁；
+  // 已持工作锁的发布和清理只能尝试确认锁，绝不反向等待。重复确认只能查询。
+  std::mutex confirming_;
   std::optional<Preview> preview_;
   std::atomic_bool restarting_{false};
 };

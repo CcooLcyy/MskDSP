@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <stop_token>
 #include <string_view>
 
 #include "OrdinaryNetworkRuntime.h"
@@ -39,8 +41,11 @@ private:
   OrdinaryNetworkResult ApplyNetwork(const OrdinaryNetworkConfig &config) const;
   OrdinaryNetworkResult CheckNetwork(const OrdinaryNetworkConfig &config) const;
   void RecordNetworkResult(const OrdinaryNetworkResult &result);
+  // 保存按 networkMutex_ → saveMutex_ → mutex_ 的顺序取得锁。网络维护不改身份，
+  // 快照不调用网络执行器，两者只在短暂读取状态时共享 mutex_。
+  mutable std::timed_mutex networkMutex_;
   mutable std::timed_mutex saveMutex_;
-  bool restorePending_{false};
+  std::atomic_bool restorePending_{false};
   mutable std::mutex mutex_;
   std::condition_variable_any event_;
   StoredPlatformAccess saved_;

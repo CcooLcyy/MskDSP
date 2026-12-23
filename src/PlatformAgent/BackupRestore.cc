@@ -29,53 +29,74 @@ bool BackupRelay::ValidChallenge(const BackupIdentity &identity) const {
 }
 
 void BackupRelay::ExpirePreview() {
+  if (waiting_.load() != 0) return;
   std::unique_lock lock(work_, std::try_to_lock);
-  if (lock.owns_lock() && preview_ && !ValidChallenge(readIdentity_())) preview_.reset();
+  if (!lock.owns_lock() || !preview_ || ValidChallenge(readIdentity_())) return;
+  std::unique_lock changing(confirming_, std::try_to_lock);
+  if (changing.owns_lock()) preview_.reset();
 }
 
 grpc::Status BackupRelay::PreviewRestore(grpc::ServerContext *context, grpc::ServerReader<rpc::BackupFrame> *reader,
                                           rpc::RestorePreview *result) try {
-  std::unique_lock lock(work_, std::try_to_lock);
-  if (!lock.owns_lock()) return Busy();
-  const auto identity = readIdentity_();
-  auto status = Check(identity, {});
+  RpcWait wait(context, waiting_, restarting_);
+  std::unique_lock stream(incoming_, std::defer_lock);
+  auto status = wait.Acquire(stream, "预演接收通道");
   if (!status.ok()) return status;
-  if (!ValidChallenge(identity) || preview_->details.has_selection()) return Expired();
+  std::unique_lock lock(work_, std::defer_lock);
+  status = wait.Acquire(lock, "预演接收工作锁");
+  if (!status.ok()) return status;
+  const auto identity = readIdentity_();
+  status = Check(identity, {}, &wait);
+  if (!status.ok()) return Rejected("预演身份和启动状态校验", {}, status);
+  if (!ValidChallenge(identity) || preview_->details.has_selection())
+    return Rejected("预演挑战无效或已经使用", {}, Expired());
+  const auto id = preview_->requestId;
+  lock.unlock();
+  LOG_INFO("设备收到恢复预演请求，开始接收密文，请求={}", RequestTag(id));
   rpc::BackupHeader header;
   std::string payload;
   TransferDeadline deadline(context);
   status = ReadRestore(identity, [&](rpc::BackupFrame *frame) {
     return !context->IsCancelled() && reader->Read(frame);
   }, &header, &payload);
-  if (!status.ok() || context->IsCancelled()) {
-    LOG_WARNING("设备恢复预演密文未通过校验或传输中断，设备={}", identity.device_id);
-    return status.ok() ? grpc::Status(grpc::StatusCode::CANCELLED, "恢复预演已取消") : status;
-  }
+  if (context->IsCancelled()) return Rejected("预演传输取消", id, Cancelled());
+  if (!status.ok()) return Rejected("预演分块和密文校验", id, status);
+  LOG_INFO("恢复预演密文校验通过，请求={}，配置字节={}", RequestTag(id), payload.size());
+  status = wait.Acquire(lock, "预演校验工作锁", id);
+  if (!status.ok()) return status;
   const auto &selection = header.restore();
-  if (!ValidChallenge(identity) || selection.request_id() != preview_->requestId ||
+  if (!ValidChallenge(identity) || preview_->details.has_selection() || preview_->requestId != id ||
+      selection.request_id() != id ||
       selection.current_sha256() != preview_->currentDigest ||
       selection.source_device_id().empty() || selection.source_device_id().size() > 128 ||
-      !HexId(selection.snapshot_id())) return Expired();
-  if (!IsCurrent(identity)) return Changed();
+      !HexId(selection.snapshot_id())) return Rejected("预演请求或目标摘要已失效", id, Expired());
   auto access = lockAccess_();
-  if (!access.owns_lock()) return Busy();
+  status = wait.Acquire(access, "预演接入锁", id);
+  if (!status.ok()) return status;
+  if (!IsCurrent(identity)) return Rejected("预演目标身份已变化", id, Changed());
+  if (!ValidChallenge(identity)) return Rejected("预演挑战过期", id, Expired());
   RestorePlan plan;
   status = store_.ForDevice(identity.device_id, identity.token).Preview(payload, &plan);
-  if (!status.ok()) return status;
-  if (plan.current_sha256 != selection.current_sha256() || !IsCurrent(identity)) return Changed();
+  if (!status.ok()) return Rejected("预演本机配置校验", id, status);
+  if (context->IsCancelled()) return Rejected("预演结果已取消", id, Cancelled());
+  if (!ValidChallenge(identity)) return Rejected("预演挑战过期", id, Expired());
+  if (plan.current_sha256 != selection.current_sha256() || !IsCurrent(identity))
+    return Rejected("预演目标配置已变化", id, Changed());
   if (plan.changes.size() > 128 || std::any_of(plan.changes.begin(), plan.changes.end(),
                                                [](const auto &change) { return change.size() > 256; }))
-    return {grpc::StatusCode::RESOURCE_EXHAUSTED, "配置预演差异超出显示范围"};
+    return Rejected("预演结果超限", id, {grpc::StatusCode::RESOURCE_EXHAUSTED, "配置预演差异超出显示范围"});
   *result->mutable_selection() = selection;
   result->set_source_sn(header.source_sn());
   result->set_target_sn(header.target_sn());
   result->set_network_changed(plan.network_changed);
   for (const auto &change : plan.changes) result->add_changes(change);
+  std::unique_lock changing(confirming_, std::try_to_lock);
+  if (!changing.owns_lock()) return Rejected("恢复确认进行中，未替换预演结果", id, InProgress());
   preview_->details = *result;
   preview_->payload = std::move(payload);
   preview_->loopback = LocalTunnel(*context);
-  LOG_INFO("收到加密恢复包并完成预演，目标={}，差异项={}，网络变化={}",
-           identity.device_id, result->changes_size(), result->network_changed());
+  LOG_INFO("收到加密恢复包并完成预演，请求={}，差异项={}，网络变化={}",
+           RequestTag(id), result->changes_size(), result->network_changed());
   return grpc::Status::OK;
 } catch (...) {
   LOG_ERROR("设备恢复预演异常，未安排写入");
@@ -84,31 +105,44 @@ grpc::Status BackupRelay::PreviewRestore(grpc::ServerContext *context, grpc::Ser
 
 grpc::Status BackupRelay::ApplyRestore(grpc::ServerContext *context, const rpc::RestorePermit *permit,
                                         rpc::RestoreResult *result) try {
-  std::unique_lock lock(work_, std::try_to_lock);
-  if (!lock.owns_lock()) return Busy();
+  RpcWait wait(context, waiting_, restarting_);
   const auto identity = readIdentity_();
-  auto status = Check(identity, {});
-  if (!status.ok()) return status;
-  if (!ValidChallenge(identity) || !preview_->details.has_selection()) return Expired();
+  if (identity.device_id.empty() || identity.token.empty())
+    return Rejected("恢复确认未配置接入身份", {}, Changed());
   rpc::RestoreConfirmation confirmed;
-  status = VerifyPermit(identity, *permit, &confirmed);
-  if (!status.ok()) return status;
-  const auto &details = preview_->details;
+  auto status = VerifyPermit(identity, *permit, &confirmed);
+  if (!status.ok()) return Rejected("恢复确认许可验证", {}, status);
   const auto &selected = confirmed.selection();
+  const auto &id = selected.request_id();
+  LOG_INFO("设备收到恢复确认，许可验证通过，请求={}", RequestTag(id));
+  std::unique_lock applying(confirming_, std::try_to_lock);
+  if (!applying.owns_lock()) return Rejected("其他恢复确认进行中", id, InProgress());
+  if (restarting_.load()) return Rejected("恢复任务已冻结接入", id, InProgress());
+  // 先排除已消费、已失效或不匹配的许可，以免等待无关的本机快照时返回误导性的忙碌。
+  if (!ValidChallenge(identity) || !preview_->details.has_selection())
+    return Rejected("恢复确认预演已过期或失效", id, Expired());
+  const auto &details = preview_->details;
   if (!SameSelection(details.selection(), selected) ||
       details.source_sn() != confirmed.source_sn() || details.target_sn() != confirmed.target_sn())
-    return {grpc::StatusCode::PERMISSION_DENIED, "恢复许可与本机预演不一致"};
+    return Rejected("恢复许可与本机预演比对", id, {grpc::StatusCode::PERMISSION_DENIED, "恢复许可与本机预演不一致"});
   if (selected.source_device_id() != selected.target_device_id() && !confirmed.confirm_replacement())
-    return {grpc::StatusCode::FAILED_PRECONDITION, "换机恢复需要再次确认新旧设备编号"};
+    return Rejected("未确认换机", id, {grpc::StatusCode::FAILED_PRECONDITION, "换机恢复需要再次确认新旧设备编号"});
   if (confirmed.include_network() && (preview_->loopback || LocalTunnel(*context)))
-    return {grpc::StatusCode::PERMISSION_DENIED, "远程恢复必须保留目标设备的网络设置"};
+    return Rejected("远程恢复网络限制", id, {grpc::StatusCode::PERMISSION_DENIED, "远程恢复必须保留目标设备的网络设置"});
 
+  std::unique_lock lock(work_, std::defer_lock);
+  status = wait.Acquire(lock, "恢复确认工作锁", id);
+  if (!status.ok()) return status;
   auto access = lockAccess_();
-  if (!access.owns_lock()) return Busy();
-  if (context->IsCancelled() || !IsCurrent(identity) || !ValidChallenge(identity)) return Expired();
+  status = wait.Acquire(access, "恢复确认接入锁", id);
+  if (!status.ok()) return status;
+  if (!IsCurrent(identity)) return Rejected("恢复确认目标身份或启动状态已变化", id, Changed());
+  if (!ValidChallenge(identity)) return Rejected("恢复确认预演过期", id, Expired());
+  if (context->IsCancelled()) return Rejected("恢复确认取消", id, Cancelled());
   // 先消费挑战。暂存失败或回执丢失都不能重用原许可，结果由请求编号查询。
   auto pending = std::move(*preview_);
   preview_.reset();
+  LOG_INFO("设备已消费恢复许可，开始校验并暂存任务，请求={}", RequestTag(id));
   result->set_device_id(identity.device_id);
   result->set_request_id(selected.request_id());
   result->set_state("pending");
@@ -117,14 +151,16 @@ grpc::Status BackupRelay::ApplyRestore(grpc::ServerContext *context, const rpc::
   status = store_.ForDevice(identity.device_id, identity.token)
                .StageRestore(pending.payload, selected.current_sha256(), confirmed.include_network(),
                              selected.request_id(), &published);
-  if (!status.ok() && !published) return status;
+  if (!status.ok() && !published)
+    return Rejected(status.error_code() == grpc::StatusCode::ABORTED ? "恢复确认目标配置已变化" : "恢复任务暂存",
+                    id, status);
   restarting_.store(true);
   restart_();
   if (!status.ok()) {
-    LOG_ERROR("恢复任务文件已替换，但未能确认目录同步，重启后按原任务编号核实");
+    LOG_ERROR("恢复任务文件已替换，接入已冻结，目录同步未确认，重启后按原编号核实，请求={}", RequestTag(id));
     return {grpc::StatusCode::UNKNOWN, "恢复任务持久性未确认，请按原编号查询"};
   }
-  LOG_INFO("恢复许可已核验并暂存，目标设备={}，换机={}，覆盖网络={}", identity.device_id,
+  LOG_INFO("恢复任务已暂存，接入已冻结，等待应用重启，请求={}，换机={}，覆盖网络={}", RequestTag(id),
            selected.source_device_id() != identity.device_id, confirmed.include_network());
   return grpc::Status::OK;
 } catch (...) {
@@ -132,22 +168,27 @@ grpc::Status BackupRelay::ApplyRestore(grpc::ServerContext *context, const rpc::
   return {grpc::StatusCode::INTERNAL, "恢复结果暂不确定，请查询原任务"};
 }
 
-grpc::Status BackupRelay::GetRestoreResult(grpc::ServerContext *, const rpc::RestoreLookup *lookup,
+grpc::Status BackupRelay::GetRestoreResult(grpc::ServerContext *context, const rpc::RestoreLookup *lookup,
                                             rpc::RestoreResult *result) try {
   if (!HexId(lookup->request_id()) || lookup->device_id().empty())
     return {grpc::StatusCode::INVALID_ARGUMENT, "恢复请求编号或设备身份无效"};
-  std::unique_lock lock(work_, std::try_to_lock);
-  if (!lock.owns_lock()) return Busy();
-  auto access = lockAccess_();
-  if (!access.owns_lock()) return Busy();
-  const auto identity = readIdentity_();
-  if (lookup->device_id() != identity.device_id || identity.token.empty()) return Changed();
-  auto status = store_.ForDevice(identity.device_id, identity.token)
-                    .RestoreResult(lookup->request_id(), result->mutable_state(), result->mutable_message());
+  const auto &id = lookup->request_id();
+  RpcWait wait(context, waiting_, restarting_);
+  std::unique_lock lock(work_, std::defer_lock);
+  auto status = wait.Acquire(lock, "恢复结果工作锁", id);
   if (!status.ok()) return status;
+  auto access = lockAccess_();
+  status = wait.Acquire(access, "恢复结果接入锁", id);
+  if (!status.ok()) return status;
+  const auto identity = readIdentity_();
+  if (lookup->device_id() != identity.device_id || identity.token.empty())
+    return Rejected("恢复结果身份比对", id, Changed());
+  status = store_.ForDevice(identity.device_id, identity.token)
+               .RestoreResult(id, result->mutable_state(), result->mutable_message());
+  if (!status.ok()) return Rejected("恢复结果读取", id, status);
   result->set_request_id(lookup->request_id());
   result->set_device_id(identity.device_id);
-  LOG_DEBUG("收到恢复结果查询，目标设备={}，状态={}", identity.device_id, result->state());
+  LOG_INFO("设备已读取恢复结果，请求={}，状态={}", RequestTag(id), result->state());
   return grpc::Status::OK;
 } catch (...) {
   LOG_ERROR("设备恢复结果查询异常");

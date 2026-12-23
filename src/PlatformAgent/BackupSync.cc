@@ -45,8 +45,9 @@ grpc::Status BackupRelay::SyncOnce(rpc::BackupService::StubInterface &client, st
 
   Snapshot current;
   {
+    if (waiting_.load() != 0 || stop.stop_requested()) return Busy();
     std::unique_lock lock(work_, std::try_to_lock);
-    if (!lock.owns_lock()) return Busy();
+    if (!lock.owns_lock() || waiting_.load() != 0) return Busy();
     auto status = Capture(id, &current);
     if (!status.ok()) return status;
   }

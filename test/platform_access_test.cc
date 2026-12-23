@@ -11,6 +11,8 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <semaphore>
+#include <stop_token>
 #include <thread>
 
 #include "ModuleManagerGrpcService.h"
@@ -639,11 +641,37 @@ TEST_F(PlatformAccessTest, ReadDoesNotWaitForSlowNetworkApply) {
   EXPECT_LT(std::chrono::steady_clock::now() - started, 500ms);
   EXPECT_FALSE(status.network_applied());
   EXPECT_FALSE(status.network_error().empty());
+  EXPECT_FALSE(control.TryLockForBackup().owns_lock());
   {
     std::lock_guard lock(mutex);
     release = true;
   }
   condition.notify_all();
+}
+
+// 普通读取占用网络执行器时，备份仍可保护设备身份并冻结后续接入写入。
+TEST_F(PlatformAccessTest, SlowStatusReadDoesNotPinBackupIdentity) {
+  std::binary_semaphore checking{0}, release{0};
+  pa::PlatformAccessSupervisor control(path, {}, {}, [&](const pa::OrdinaryNetworkConfig &) {
+    checking.release();
+    release.acquire();
+    return pa::OrdinaryNetworkResult{false, "外网断开", ""};
+  });
+  std::jthread reader([&](std::stop_token stop) {
+    std::stop_callback unblock(stop, [&] { release.release(); });
+    EXPECT_FALSE(Read(control).network_applied());
+  });
+  ASSERT_TRUE(checking.try_acquire_for(2s));
+  {
+    auto identity = control.TryLockForBackup();
+    ASSERT_TRUE(identity.owns_lock());
+    control.MarkRestorePending();
+  }
+  reader.request_stop();
+  reader.join();
+  ModuleManagerProto::PlatformAccessStatus status;
+  EXPECT_EQ(control.Set(Request(), &status).error_code(), grpc::StatusCode::UNAVAILABLE);
+  EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 // 周期核验修复规则丢失且不重启正在工作的健康平台连接任务。
@@ -704,6 +732,7 @@ TEST_F(PlatformAccessTest, SaveDoesNotQueueBehindSlowBackgroundRepair) {
     EXPECT_TRUE(condition.wait_for(lock, 2s, [&] { return entered; }));
   }
   ModuleManagerProto::PlatformAccessStatus status;
+  EXPECT_TRUE(control.TryLockForBackup().owns_lock());
   const auto started = std::chrono::steady_clock::now();
   const auto result = control.Set(Request(1), &status);
   EXPECT_EQ(result.error_code(), grpc::StatusCode::UNAVAILABLE);
