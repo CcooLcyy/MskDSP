@@ -47,6 +47,8 @@ public:
 
   // 模块退出时只广播停止信号，服务处理完在途调用后由析构统一回收。
   void RequestStop();
+  // 在开放查询接口前标记恢复中，避免首次查询把尚未读取的配置当作空表。
+  void PrepareLinkRestore();
   void LoadPersistedConfig();
 
   void setDataCenterServerAddress(std::string address);
@@ -73,6 +75,9 @@ public:
 
 private:
   friend class ModbusRTULinkManagerTestPeer;
+
+  // 调用方持有变更锁。返回 true 表示已发布恢复后的连接列表，可以尝试自动轮询。
+  bool restorePersistedLinks();
 
   enum class LastErrorSource {
     kNone,
@@ -349,6 +354,8 @@ private:
 
   mutable std::mutex mu_;
   bool moduleStopping_ = false;
+  // 与已发布的连接列表共用 mu_，进度缺席时列表才是最终结果。
+  std::optional<ModbusRTUProto::LinkRestoreProgress> restoreProgress_;
   // 变更锁保护名称预留和整表快照直至落盘。先取变更锁再取 mu_，等待线程退出时两者均释放。
   std::mutex pointTableMutationMu_;
   std::unordered_set<std::string> stoppingByName_;

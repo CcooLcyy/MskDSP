@@ -123,8 +123,11 @@ grpc::Status ModbusRTUGrpcServiceImpl::ListLinkChanges(
   auto status = readLinks(&all);
   if (!status.ok()) return status;
   linkSnapshots_.Build(request->cursor(), all.links(), *response);
-  LOG_DEBUG("ModbusRTU 连接列表同步完成: 全量={}, 返回连接数={}, 删除数={}",
-            response->full(), response->links_size(), response->removed_conn_ids_size());
+  // 快照游标只比较连接行，空增量也要传递本次读取时的恢复进度。
+  if (all.has_restore_progress()) *response->mutable_restore_progress() = all.restore_progress();
+  LOG_DEBUG("ModbusRTU 连接列表同步完成: 全量={}, 返回连接数={}, 删除数={}, 恢复中={}, 已处理={}, 总数={}",
+            response->full(), response->links_size(), response->removed_conn_ids_size(),
+            all.has_restore_progress(), all.restore_progress().processed(), all.restore_progress().total());
   if (context) mskdsp::display::PrepareResponse(context, *response, "ModbusRTU.ListLinkChanges");
   return grpc::Status::OK;
 }

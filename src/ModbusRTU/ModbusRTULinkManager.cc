@@ -473,6 +473,7 @@ void LinkManager::RequestStop() {
     std::lock_guard lock(mu_);
     if (moduleStopping_) return;
     moduleStopping_ = true;
+    restoreProgress_.reset();
     agcWriteTables_.Replace({});
     pending.reserve(linksByName_.size());
     for (auto& [_, link] : linksByName_) {
@@ -494,16 +495,33 @@ void LinkManager::RequestStop() {
   LOG_INFO("ModbusRTU 模块退出已通知全部运行连接停止轮询和命令处理: 连接数={}", pending.size());
 }
 
+void LinkManager::PrepareLinkRestore() {
+  std::lock_guard lock(mu_);
+  if (!moduleStopping_) restoreProgress_.emplace();
+}
+
 void LinkManager::LoadPersistedConfig() {
   std::unique_lock mutationLock(pointTableMutationMu_);
+  if (!restorePersistedLinks()) {
+    std::lock_guard lock(mu_);
+    restoreProgress_.reset();
+    return;
+  }
+  mutationLock.unlock();
+  TryAutoStartReadyLinks("持久化恢复完成后");
+}
+
+bool LinkManager::restorePersistedLinks() {
   {
     std::lock_guard lock(mu_);
-    if (moduleStopping_) return;
+    if (moduleStopping_) return false;
     if (!stoppingByName_.empty() || !buses_.empty() || !mqttBuses_.empty()) {
       LOG_WARNING("ModbusRTU 仍有运行中或正在停止的连接，跳过持久化配置重载");
-      return;
+      return false;
     }
+    restoreProgress_.emplace();
   }
+  const auto started = std::chrono::steady_clock::now();
   LOG_INFO("ModbusRTU 开始加载本地持久化配置");
 
   {
@@ -526,14 +544,19 @@ void LinkManager::LoadPersistedConfig() {
   auto linksStatus = linkStore_.Load(&linksConfig);
   if (!linksStatus.ok()) {
     LOG_ERROR("ModbusRTU 链路持久化配置加载失败: 原因={}", linksStatus.error_message());
-    return;
+    return false;
+  }
+  {
+    std::lock_guard lock(mu_);
+    if (moduleStopping_) return false;
+    restoreProgress_->set_total(static_cast<uint32_t>(linksConfig.links_size()));
   }
 
   ModbusRTUProto::PointTablesConfig pointTablesConfig;
   auto pointTablesStatus = pointTableStore_.Load(&pointTablesConfig);
   if (!pointTablesStatus.ok()) {
     LOG_ERROR("ModbusRTU 点表持久化配置加载失败: 原因={}", pointTablesStatus.error_message());
-    return;
+    return false;
   }
   LOG_INFO("ModbusRTU 持久化配置载入摘要: 链路记录数={}, 点表记录数={}",
            linksConfig.links_size(),
@@ -556,7 +579,7 @@ void LinkManager::LoadPersistedConfig() {
     } else {
       LOG_INFO("ModbusRTU 未找到链路持久化配置");
     }
-    return;
+    return false;
   }
 
   std::unordered_map<std::string, LinkRuntime> restoredLinks;
@@ -566,11 +589,14 @@ void LinkManager::LoadPersistedConfig() {
   bool needResavePointTables = false;
   std::unordered_set<std::string> pointTablesLeftByDataCenterFailure;
 
-  for (const auto& persistedLink : linksConfig.links()) {
+  for (int index = 0; index < linksConfig.links_size(); ++index) {
     {
       std::lock_guard lock(mu_);
-      if (moduleStopping_) return;
+      if (moduleStopping_) return false;
+      // 进入本条前，前面的记录均已处理，包含校验失败和跳过的记录。
+      restoreProgress_->set_processed(static_cast<uint32_t>(index));
     }
+    const auto& persistedLink = linksConfig.links(index);
     if (!persistedLink.has_config()) {
       LOG_WARNING("ModbusRTU 跳过空链路持久化记录");
       needResaveLinks = true;
@@ -705,8 +731,10 @@ void LinkManager::LoadPersistedConfig() {
   ModbusRTUProto::PointTablesConfig pointTablesSnapshot;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    if (moduleStopping_) return false;
     linksByName_ = std::move(restoredLinks);
-    if (!moduleStopping_) agcWriteTables_.Replace(std::move(restoredWriteTables));
+    restoreProgress_.reset();
+    agcWriteTables_.Replace(std::move(restoredWriteTables));
     buses_.clear();
     mqttBuses_.clear();
     pendingCreateByName_.clear();
@@ -730,9 +758,10 @@ void LinkManager::LoadPersistedConfig() {
     }
   }
 
-  LOG_INFO("ModbusRTU 本地持久化配置加载完成: 链路数={}", linksSnapshot.links_size());
-  mutationLock.unlock();
-  TryAutoStartReadyLinks("持久化恢复完成后");
+  LOG_INFO("ModbusRTU 本地持久化配置加载完成: 链路数={}, 处理记录数={}, 耗时={}毫秒",
+           linksSnapshot.links_size(), linksConfig.links_size(),
+           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+  return true;
 }
 
 void LinkManager::setDataCenterServerAddress(std::string address) {
@@ -2388,6 +2417,7 @@ grpc::Status LinkManager::ListLinks(ModbusRTUProto::ListLinksResponse* out) cons
   }
   std::lock_guard<std::mutex> lock(mu_);
   out->Clear();
+  if (restoreProgress_) *out->mutable_restore_progress() = *restoreProgress_;
   for (const auto& [_, link] : linksByName_) {
     auto* elem = out->add_links();
     fillLinkInfoLocked(link, elem);

@@ -61,6 +61,7 @@ void ModbusRTU::start(std::stop_token stopToken) {
   commandService_->setModbusRTU(this);
   LOG_INFO("ModbusRTU 服务实例绑定完成");
   std::vector<std::shared_ptr<grpc::Service>> services{modbusRTUService_, commandService_};
+  linkManager_.PrepareLinkRestore();
   grpcServerBuilder(services, mskdsp::kMaxModbusPointTableMessageBytes);
   LOG_INFO("ModbusRTU gRPC 服务已启动");
   linkManager_.LoadPersistedConfig();

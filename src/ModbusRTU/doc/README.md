@@ -42,6 +42,7 @@ ModbusRTU 模块负责管理 ModbusRTU 链路与点表，当前同时支持两�
 - SQLite 配置项：`ModbusRTU/mqtt`、`ModbusRTU/links`、`ModbusRTU/point_tables`。
 - 兼容策略：不再读取旧 `.pb/.tmp/.bak` 配置文件；SQLite 中没有对应配置项时返回空配置，等待上位机或 ConfigPusher 重新下发。
 - 恢复时会重新向 DataCenter 获取/确认 `conn_id`，并同步该链路的 tags 到 DataCenter 连接标签注册表。
+- 恢复期间 `ListLinks` 和 `ListLinkChanges` 返回可选的 `restore_progress`，上位机据此显示处理进度。连接列表整批发布后才开始自动轮询。进度不代表通信状态，详见[协议配置页增量同步](../../../doc/协议配置页增量同步.md)。
 - ModbusRTU 当前采用的“可运行最小条件”为：链路对象状态不是 `PENDING_DELETE`、已经恢复出有效 `conn_id`、点表已成功恢复或下发，且 `TRANSPORT_MQTT_UART` 链路的 MQTT 全局配置也已经恢复或下发成功；若 `address_base=ONE`，点表中还不能存在 `address=0` 的记录。
 - 配置类 RPC 成功后，仅表示配置已更新到内存并完成必要落盘或 tags 同步，不会自动启动模块内的链路连接功能；链路会保持 `STOPPED`，等待上位机显式调用 `StartLink`。
 - 模块启动后，恢复出的链路若满足上述最小条件，仍会自动进入运行态。

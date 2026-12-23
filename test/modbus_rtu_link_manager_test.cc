@@ -3793,6 +3793,49 @@ TEST(ModbusRtuLinkManagerTest, UpdateConfigPersistsMqttConfigToSqliteOnly) {
   reloaded.LoadPersistedConfig();
 }
 
+// 验证：恢复期间只公开处理进度，跳过的记录也计入分子，所有记录处理完才发布实际列表。
+TEST(ModbusRtuLinkManagerTest, ReportsRestoreProgressBeforePublishingCompleteList) {
+  ScopedTempDir dir;
+  const auto db = dir.path() / "config.db";
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  {
+    LinkManager writer("ModbusRTU", db);
+    writer.setDataCenterStub(stub);
+    ModbusRTUProto::LinkInfo link;
+    ASSERT_TRUE(writer.UpsertLink(MakeMinimalLinkReq("A", "/dev/ttyFAKE", 1), &link).ok());
+    ASSERT_TRUE(writer.UpsertLink(MakeMinimalLinkReq("B", "/dev/ttyFAKE", 2), &link).ok());
+    ASSERT_TRUE(writer.UpsertLink(MakeMinimalLinkReq("C", "/dev/ttyFAKE", 3), &link).ok());
+  }
+
+  LinkManager reader("ModbusRTU", db);
+  reader.setDataCenterStub(stub);
+  ModbusRTUProto::ListLinksResponse list;
+  reader.PrepareLinkRestore();
+  ASSERT_TRUE(reader.ListLinks(&list).ok());
+  ASSERT_TRUE(list.has_restore_progress());
+  EXPECT_EQ(list.restore_progress().total(), 0u);
+
+  // 在同步调用中读取同一个管理器，确定性地观察每条记录开始时的快照。
+  uint32_t processed = 0;
+  EXPECT_CALL(*stub, GetOrCreateConnection(_, _, _))
+      .Times(3)
+      .WillRepeatedly([&](grpc::ClientContext*, const DataCenterProto::GetOrCreateConnectionRequest& request,
+                          DataCenterProto::ConnectionInfo* out) -> grpc::Status {
+        EXPECT_TRUE(reader.ListLinks(&list).ok());
+        EXPECT_TRUE(list.has_restore_progress());
+        EXPECT_EQ(list.restore_progress().processed(), processed);
+        EXPECT_EQ(list.restore_progress().total(), 3u);
+        EXPECT_EQ(list.links_size(), 0);
+        if (++processed == 2) return {grpc::StatusCode::UNAVAILABLE, "模拟注册失败"};
+        return state.GetOrCreateConnection(request, out);
+      });
+  reader.LoadPersistedConfig();
+  ASSERT_TRUE(reader.ListLinks(&list).ok());
+  EXPECT_FALSE(list.has_restore_progress());
+  EXPECT_EQ(list.links_size(), 2);
+}
+
 // 验证：持久化恢复时 DataCenter 不可用，不会把已有点表配置回写为空。
 TEST(ModbusRtuLinkManagerTest, LoadPersistedConfigKeepsPointTablesWhenDataCenterUnavailable) {
   ScopedTempDir dir;
@@ -3821,6 +3864,10 @@ TEST(ModbusRtuLinkManagerTest, LoadPersistedConfigKeepsPointTablesWhenDataCenter
     LinkManager mgr("ModbusRTU", configDbPath);
     mgr.setDataCenterStub(failingStub);
     mgr.LoadPersistedConfig();
+    ModbusRTUProto::ListLinksResponse list;
+    ASSERT_TRUE(mgr.ListLinks(&list).ok());
+    EXPECT_FALSE(list.has_restore_progress());
+    EXPECT_TRUE(list.links().empty());
   }
 
   {
