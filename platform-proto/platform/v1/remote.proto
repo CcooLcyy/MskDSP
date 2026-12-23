@@ -43,6 +43,8 @@ message Device {
   bool allow_ssh = 5;
   repeated string services = 6;
   string agent_version = 7;
+  // 铭牌设备编号，保留前导零。未补录或旧平台返回空值，连接和授权仍使用 device_id。
+  string device_sn = 8;
 }
 
 message DeviceMessage {
