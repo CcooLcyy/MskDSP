@@ -17,7 +17,6 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -44,9 +43,7 @@
 
 namespace {
 constexpr const char *kAutoStartConfigPath = "./conf/module_manager.jsonc";
-constexpr const char *kBootConfigModeEnvName = "MSKDSP_BOOT_CONFIG_MODE";
-constexpr const char *kBootConfigModeConfigPusher = "CONFIG_PUSHER";
-constexpr const char *kBootConfigModeUpper = "UPPER";
+// 拒绝从遗留文件或旧版模块目录重新启用已退役的模板下发插件。
 constexpr const char *kConfigPusherModuleName = "ConfigPusher";
 constexpr const char *kManagerStopping = "模块管理器正在停止";
 constexpr const char *kModuleStopping = "正在清理退出中的模块，请稍后重试";
@@ -187,12 +184,14 @@ std::vector<ModuleSqliteAutoStartRule> buildSqliteAutoStartRules() {
       {"ModbusRTU", {"mqtt", "links", "point_tables"}},
       {"ModbusTCP", {"links", "point_tables"}},
       {"DLT645", {"mqtt", "links", "point_tables"}},
-      {"AGC", {"groups"}},
+      {"AGC", {"groups", "control_profiles"}},
       {"AVC", {"groups"}},
-      {"Calc", {"groups"}}};
+      {"Calc", {"groups"}},
+      {"ControlOrchestrator", {"sequences"}},
+      {"CellularDialer", {"dialer"}}};
 }
 
-std::vector<std::string> collectUpperModeAutoStartModulesBySqlite() {
+std::vector<std::string> collectAutoStartModulesBySqlite() {
   std::vector<std::string> modules;
   mskdsp::ConfigDatabase db(std::filesystem::path("./conf/config.db"));
   for (const auto &rule : buildSqliteAutoStartRules()) {
@@ -209,20 +208,6 @@ std::vector<std::string> collectUpperModeAutoStartModulesBySqlite() {
     }
   }
   return modules;
-}
-
-void clearManagedPersistentSqliteForConfigPusher() {
-  LOG_INFO("当前 boot_config_mode={}，开始在模块启动前清理受管 SQLite 持久化配置", kBootConfigModeConfigPusher);
-  mskdsp::ConfigDatabase db(std::filesystem::path("./conf/config.db"));
-  for (const auto &rule : buildSqliteAutoStartRules()) {
-    auto status = db.DeleteBlobs(rule.moduleName, rule.configKeys, [](const std::string &message) {
-      LOG_INFO("CONFIG_PUSHER 启动前 SQLite 持久化配置清理: {}", message);
-    });
-    if (!status.ok()) {
-      LOG_ERROR("CONFIG_PUSHER 启动前 SQLite 持久化配置清理失败: 模块={}, 原因={}", rule.moduleName, status.error_message());
-    }
-  }
-  LOG_INFO("当前 boot_config_mode={}，模块启动前受管 SQLite 持久化配置清理完成", kBootConfigModeConfigPusher);
 }
 
 void logJsonFieldDetails(std::string_view title, const boost::json::object &obj, std::string_view phase, std::string_view moduleName) {
@@ -462,7 +447,7 @@ void logProtobufVersionInfo() {
 }
 
 bool selfCheckAutoStartConfig(std::string_view phase, std::string_view moduleName, bool logOnSuccess) {
-  static const std::string kSelfCheckJson = R"({"auto_start_modules":["ConfigPusher"]})";
+  static const std::string kSelfCheckJson = R"({"auto_start_modules":["DataCenter"]})";
   boost::json::value parsed;
   if (!parseJsonValue(kSelfCheckJson, &parsed, "自动启动配置自检", phase, moduleName, true)) {
     return false;
@@ -487,37 +472,6 @@ bool selfCheckAutoStartConfig(std::string_view phase, std::string_view moduleNam
     LOG_INFO("自动启动配置自检通过，阶段: {}，模块: {}", phase, moduleName);
   }
   return true;
-}
-
-std::string parseBootConfigMode(const boost::json::object &obj) {
-  auto fieldIt = obj.find("boot_config_mode");
-  if (fieldIt == obj.end()) {
-    LOG_INFO("自动启动配置未包含 boot_config_mode，使用默认值: {}", kBootConfigModeConfigPusher);
-    return kBootConfigModeConfigPusher;
-  }
-  if (!fieldIt->value().is_string()) {
-    LOG_ERROR("自动启动配置的 boot_config_mode 必须为字符串，已回退为安全模式: {}", kBootConfigModeUpper);
-    return kBootConfigModeUpper;
-  }
-
-  const auto &modeValue = fieldIt->value().as_string();
-  std::string mode(modeValue.data(), modeValue.size());
-  if (mode == kBootConfigModeConfigPusher || mode == kBootConfigModeUpper) {
-    LOG_INFO("自动启动配置解析到 boot_config_mode: {}", mode);
-    return mode;
-  }
-
-  LOG_ERROR("自动启动配置的 boot_config_mode 非法: {}，已回退为安全模式: {}", mode, kBootConfigModeUpper);
-  return kBootConfigModeUpper;
-}
-
-void setProcessBootConfigMode(std::string_view mode) {
-  std::string modeText(mode);
-  if (::setenv(kBootConfigModeEnvName, modeText.c_str(), 1) != 0) {
-    LOG_ERROR("写入 boot_config_mode 环境变量失败: 变量={}, 模式={}", kBootConfigModeEnvName, modeText);
-    return;
-  }
-  LOG_INFO("本次进程已固定 boot_config_mode: {}（环境变量: {}）", modeText, kBootConfigModeEnvName);
 }
 
 std::string extractModuleNameFromLibName(const std::string &libName) {
@@ -890,7 +844,12 @@ void ModuleManager::start(std::stop_token stopToken) {
   std::unique_lock lock(lifecycleMutex_);
   auto grpcBuildBegin = std::chrono::steady_clock::now();
   LOG_INFO("开始构建 gRPC 服务");
-  grpcServerBuilder(std::vector<std::shared_ptr<grpc::Service>>{moduleManagerService_, alarmService_});
+  std::vector<std::shared_ptr<grpc::Service>> services{moduleManagerService_, alarmService_};
+  if (backupRelay_) {
+    services.push_back(backupRelay_);
+    LOG_INFO("管理端口已注册设备配置备份与恢复服务");
+  }
+  grpcServerBuilder(services);
   LOG_INFO("完成构建 gRPC 服务，耗时: {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grpcBuildBegin).count());
   logElapsed("gRPC 服务构建完成");
   logLoadedRuntimeLibs("gRPC 服务启动后", metaData_.name, true);
@@ -913,6 +872,7 @@ void ModuleManager::start(std::stop_token stopToken) {
   }
   LOG_INFO("完成解析自动启动配置并启动模块，耗时: {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - autoStartBegin).count());
   logElapsed("自动启动流程完成");
+  initialized_.store(true);
   {
     std::mutex waitMutex;
     std::unique_lock waitLock(waitMutex);
@@ -945,67 +905,19 @@ void ModuleManager::ensureModuleInfos() {
 }
 void ModuleManager::autoStartModulesFromConfig() {
   const std::filesystem::path configPath(kAutoStartConfigPath);
-  std::string bootConfigMode = kBootConfigModeConfigPusher;
-  std::error_code cwdError;
-  auto currentPath = std::filesystem::current_path(cwdError);
-  if (cwdError) {
-    LOG_WARNING("获取当前工作目录失败: {}", cwdError.message());
-  } else {
-    LOG_INFO("当前工作目录: {}", currentPath.string());
-  }
-  std::error_code absError;
-  auto absConfigPath = std::filesystem::absolute(configPath, absError);
-  if (absError) {
-    LOG_WARNING("解析自动启动配置绝对路径失败: {}", absError.message());
-  } else {
-    LOG_INFO("自动启动配置绝对路径: {}", absConfigPath.string());
-  }
-  LOG_INFO("自动启动配置路径: {}", configPath.string());
-  if (!std::filesystem::exists(configPath)) {
-    setProcessBootConfigMode(bootConfigMode);
-    LOG_INFO("未找到自动启动配置文件: {}", configPath.string());
-    return;
-  }
-  std::error_code sizeError;
-  auto fileSize = std::filesystem::file_size(configPath, sizeError);
-  if (sizeError) {
-    LOG_WARNING("获取自动启动配置文件大小失败: {}", sizeError.message());
-  } else {
-    LOG_INFO("自动启动配置文件大小: {} 字节", fileSize);
-  }
-
   std::vector<std::string> autoStartModules;
   std::optional<boost::json::object> parsedConfigObject;
-
   std::string raw;
   if (!readFile(configPath, &raw)) {
-    bootConfigMode = kBootConfigModeUpper;
-    setProcessBootConfigMode(bootConfigMode);
-    LOG_ERROR("读取自动启动配置失败: {}，将按安全模式继续执行 SQLite 持久化配置痕迹自动启动", configPath.string());
+    LOG_WARNING("未找到或无法读取自动启动文件 {}，仍按 SQLite 持久化配置启动", configPath.string());
   } else {
-    LOG_INFO("自动启动配置读取完成，实际字节数: {}", raw.size());
-    LOG_INFO("自动启动配置原始文本包含 auto_start_modules: {}", raw.find("auto_start_modules") != std::string::npos ? "是" : "否");
-
-    auto json = stripJsonComments(raw);
-    LOG_INFO("自动启动配置去注释后文本包含 auto_start_modules: {}", json.find("auto_start_modules") != std::string::npos ? "是" : "否");
     boost::json::value parsed;
-    if (!parseJsonValue(json, &parsed, "自动启动配置", "解析配置", metaData_.name, false)) {
-      bootConfigMode = kBootConfigModeUpper;
-      setProcessBootConfigMode(bootConfigMode);
-      LOG_WARNING("自动启动配置解析失败，将按安全模式继续执行 SQLite 持久化配置痕迹自动启动");
-    } else if (!parsed.is_object()) {
-      bootConfigMode = kBootConfigModeUpper;
-      setProcessBootConfigMode(bootConfigMode);
-      LOG_ERROR("自动启动配置必须为对象，将按安全模式继续执行 SQLite 持久化配置痕迹自动启动");
+    auto json = stripJsonComments(raw);
+    if (!parseJsonValue(json, &parsed, "自动启动配置", "解析配置", metaData_.name, false) || !parsed.is_object()) {
+      LOG_WARNING("自动启动文件无效，仍按 SQLite 持久化配置启动");
     } else {
-      parsedConfigObject = parsed.as_object();
-      bootConfigMode = parseBootConfigMode(*parsedConfigObject);
-      setProcessBootConfigMode(bootConfigMode);
+      parsedConfigObject = std::move(parsed.as_object());
     }
-  }
-
-  if (!parsedConfigObject.has_value()) {
-    LOG_INFO("自动启动配置未形成可解析对象，本次仅保留 boot_config_mode={} 的安全回退语义", bootConfigMode);
   }
 
   if (parsedConfigObject.has_value()) {
@@ -1053,18 +965,14 @@ void ModuleManager::autoStartModulesFromConfig() {
   if (stopping_.load()) {
     return;
   }
-  if (bootConfigMode == kBootConfigModeConfigPusher) {
-    clearManagedPersistentSqliteForConfigPusher();
-  }
-
   int started = 0;
-  auto tryStartModule = [this, &bootConfigMode, &started](const std::string &moduleName, std::string_view reason) {
+  auto tryStartModule = [this, &started](const std::string &moduleName, std::string_view reason) {
     std::unique_lock lock(lifecycleMutex_);
     if (stopping_.load()) {
       return;
     }
-    if (bootConfigMode == kBootConfigModeUpper && moduleName == kConfigPusherModuleName) {
-      LOG_INFO("当前 boot_config_mode={}，跳过自动启动模块: {}", bootConfigMode, moduleName);
+    if (moduleName == kConfigPusherModuleName) {
+      LOG_INFO("已忽略旧版自启动列表中的退役插件: {}", moduleName);
       return;
     }
 
@@ -1085,13 +993,8 @@ void ModuleManager::autoStartModulesFromConfig() {
     tryStartModule(moduleName, "auto_start_modules 配置");
   }
 
-  if (!stopping_.load() && bootConfigMode == kBootConfigModeUpper) {
-    LOG_INFO("当前 boot_config_mode={}，开始按 SQLite 持久化配置痕迹自动启动模块", bootConfigMode);
-    const auto modulesBySqlite = collectUpperModeAutoStartModulesBySqlite();
-    if (modulesBySqlite.empty()) {
-      LOG_INFO("当前 boot_config_mode={}，未发现任何 SQLite 持久化配置痕迹", bootConfigMode);
-    }
-    for (const auto &moduleName : modulesBySqlite) {
+  if (!stopping_.load()) {
+    for (const auto &moduleName : collectAutoStartModulesBySqlite()) {
       tryStartModule(moduleName, "SQLite 持久化配置痕迹");
     }
   }
@@ -1497,6 +1400,10 @@ void ModuleManager::initModuleInfos() {
     if (moduleName.empty()) {
       continue;
     }
+    if (moduleName == kConfigPusherModuleName) {
+      LOG_INFO("已忽略退役插件库: {}", fileName);
+      continue;
+    }
     if (moduleName == "moduleManager") {
       LOG_INFO("跳过核心模块库扫描: {}", entry.path().string());
       continue;
@@ -1574,4 +1481,8 @@ ModuleManagerProto::ModuleVersion ModuleManager::parseVersion(std::string libNam
 
 void ModuleManager::ModuleManager::SetPlatformAccessControl(std::shared_ptr<PlatformAccessControl> control) {
   moduleManagerService_->SetPlatformAccessControl(std::move(control));
+}
+
+void ModuleManager::ModuleManager::SetBackupRelay(std::shared_ptr<grpc::Service> service) {
+  backupRelay_ = std::move(service);
 }

@@ -114,7 +114,7 @@ bool parseJsonValue(std::string_view json, boost::json::value *out, std::string_
 }
 
 bool selfCheckGrpcConfig(std::string_view phase, std::string_view moduleName, bool logOnSuccess) {
-  static const std::string kSelfCheckJson = R"({"auto_start_modules":["ConfigPusher"]})";
+  static const std::string kSelfCheckJson = R"({"auto_start_modules":["DataCenter"]})";
   boost::json::value parsed;
   if (!parseJsonValue(kSelfCheckJson, &parsed, "gRPC 自检", phase, moduleName, true)) {
     return false;

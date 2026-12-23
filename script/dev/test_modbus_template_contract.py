@@ -84,14 +84,20 @@ class ModbusTemplateContract(unittest.TestCase):
                 self.assertIn("has_expected_link_config()", method)
                 self.assertNotIn("StartLink(", method)
 
-    def test_import_uses_target_revision(self):
-        for name in ("Rtu", "Tcp"):
+    # 上位机通过模块直接提交模板来源，目标版本和来源必须一起校验、保存和回读。
+    def test_template_save_and_read_use_target_revision(self):
+        for name in ("ModbusRTU", "ModbusTCP"):
             with self.subTest(name=name):
-                source = (ROOT / "src" / "ConfigPusher" / f"ConfigPusherApplyModbus{name}.cc").read_text(encoding="utf-8")
-                self.assertIn("has_template_bindings_json()", source)
-                self.assertIn("GetPointTable(", source)
-                self.assertIn("set_expected_revision(currentTable.revision())", source)
-                self.assertIn("currentTable.revision() == 0", source)
+                source = (ROOT / "src" / name / f"{name}LinkManager.cc").read_text(encoding="utf-8")
+                write, read = source.split("grpc::Status LinkManager::UpsertPointTable(", 1)[1].split(
+                    "grpc::Status LinkManager::GetPointTable(", 1)
+                self.assertIn("request.has_template_bindings_json()", write)
+                self.assertIn("!request.has_expected_revision() || request.expected_revision() == 0", write)
+                self.assertIn("request.expected_revision() != link.pointTableRevision", write)
+                self.assertIn("table.set_template_bindings_json(nextBindings)", write)
+                self.assertIn("table.set_revision(nextRevision)", write)
+                self.assertIn("out->set_revision(it->second.pointTableRevision)", read)
+                self.assertIn("out->set_template_bindings_json(it->second.templateBindingsJson)", read)
 
     def test_link_config_save_checks_point_table_revision(self):
         for name in ("ModbusRTU", "ModbusTCP"):

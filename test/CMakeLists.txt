@@ -52,6 +52,18 @@ target_link_libraries(platformAccess_test PRIVATE platformAgent GTest::gtest_mai
 mskdsp_add_isolated_test(platformAccess_test)
 set_tests_properties(platformAccess_test PROPERTIES TIMEOUT 45)
 
+add_executable(configSnapshot_test config_snapshot_store_test.cc)
+target_link_libraries(configSnapshot_test PRIVATE platformAgent GTest::gtest_main)
+# 仅在隔离快照测试中注入原子替换后的目录同步失败，不改变生产文件操作。
+target_link_options(configSnapshot_test PRIVATE "LINKER:--wrap=fsync")
+mskdsp_add_isolated_test(configSnapshot_test)
+set_tests_properties(configSnapshot_test PROPERTIES TIMEOUT 60)
+
+add_executable(backupRelay_test backup_relay_test.cc)
+target_link_libraries(backupRelay_test PRIVATE platformAgent GTest::gtest_main)
+mskdsp_add_isolated_test(backupRelay_test)
+set_tests_properties(backupRelay_test PROPERTIES TIMEOUT 60)
+
 # 平台连接集成测试复用隔离运行器，提供 vcpkg 动态库路径并隔离日志目录。
 add_executable(platformAgent_test platform_agent_test.cc)
 target_link_libraries(platformAgent_test PRIVATE platformAgent GTest::gtest_main)
@@ -1319,109 +1331,6 @@ target_link_libraries(iec104GrpcService_test PRIVATE
 
 mskdsp_add_isolated_test(iec104GrpcService_test)
 
-add_executable(configPusherApplyConfig_test
-  config_pusher_apply_config_test.cc
-)
-
-target_include_directories(configPusherApplyConfig_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherApplyConfig_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  ConfigPusher
-)
-
-mskdsp_add_isolated_test(configPusherApplyConfig_test)
-
-add_executable(configPusherApplyAgc_test
-  config_pusher_apply_agc_test.cc
-)
-
-target_include_directories(configPusherApplyAgc_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherApplyAgc_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  ConfigPusher
-)
-
-mskdsp_add_isolated_test(configPusherApplyAgc_test)
-
-add_executable(configPusherApplyAvc_test
-  config_pusher_apply_avc_test.cc
-)
-
-target_include_directories(configPusherApplyAvc_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherApplyAvc_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  ConfigPusher
-)
-
-mskdsp_add_isolated_test(configPusherApplyAvc_test)
-
-add_executable(configPusherApplyCalc_test
-  config_pusher_apply_calc_test.cc
-)
-
-target_include_directories(configPusherApplyCalc_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherApplyCalc_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  ConfigPusher
-)
-
-mskdsp_add_isolated_test(configPusherApplyCalc_test)
-
-add_executable(configPusherApplyDlt645_test
-  config_pusher_apply_dlt645_test.cc
-)
-add_dependencies(configPusherApplyDlt645_test dspProto)
-
-target_include_directories(configPusherApplyDlt645_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherApplyDlt645_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  ConfigPusher
-)
-
-mskdsp_add_isolated_test(configPusherApplyDlt645_test)
-
-add_executable(configPusherApplyIec104_test
-  config_pusher_apply_iec104_test.cc
-)
-
-target_include_directories(configPusherApplyIec104_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherApplyIec104_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  ConfigPusher
-)
-
-mskdsp_add_isolated_test(configPusherApplyIec104_test)
-
 add_executable(iec104LinkManager_test
   iec104_link_manager_test.cc
   iec104_link_manager_helper_test.cc
@@ -1577,23 +1486,6 @@ target_link_libraries(modbusTcpEnum_test PRIVATE
   ModbusTCP
 )
 mskdsp_add_isolated_test(modbusTcpEnum_test)
-
-add_executable(configPusherApplyModbusRtu_test
-  config_pusher_apply_modbus_rtu_test.cc
-)
-
-target_include_directories(configPusherApplyModbusRtu_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherApplyModbusRtu_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  ConfigPusher
-)
-
-mskdsp_add_isolated_test(configPusherApplyModbusRtu_test)
 
 add_executable(iec104TcpSession_test
   iec104_tcp_session_test.cc
@@ -1820,62 +1712,6 @@ target_link_libraries(avcControl_test PRIVATE
 
 mskdsp_add_isolated_test(avcControl_test)
 
-add_executable(configPusherDataCenter_test
-  config_pusher_data_center_test.cc
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/ConfigPusherDataCenter.cc
-)
-
-target_include_directories(configPusherDataCenter_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherDataCenter_test PRIVATE
-  GTest::gtest_main
-  GTest::gmock
-  dspProto
-  moduleManager
-)
-
-mskdsp_add_isolated_test(configPusherDataCenter_test)
-
-add_executable(configPusherConfigLoader_test
-  config_pusher_config_loader_test.cc
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/ConfigPusherConfigLoader.cc
-)
-
-target_include_directories(configPusherConfigLoader_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherConfigLoader_test PRIVATE
-  GTest::gtest_main
-  dspProto
-  moduleManager
-)
-
-mskdsp_add_isolated_test(configPusherConfigLoader_test)
-
-add_executable(configPusherModuleManager_test
-  config_pusher_module_manager_test.cc
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/ConfigPusherModuleManager.cc
-)
-
-target_include_directories(configPusherModuleManager_test PRIVATE
-  ${CMAKE_SOURCE_DIR}/src/ConfigPusher/include
-)
-
-target_link_libraries(configPusherModuleManager_test PRIVATE
-  GTest::gtest_main
-  dspProto
-  moduleManager
-)
-
-target_compile_definitions(configPusherModuleManager_test PRIVATE
-  MSKDSP_TEST_DISABLE_PROTO_LOG=1
-)
-
-mskdsp_add_isolated_test(configPusherModuleManager_test)
-
 set(MSKDSP_TEST_TARGETS
   moduleManager_test
   moduleInterface_test
@@ -1940,13 +1776,6 @@ set(MSKDSP_TEST_TARGETS
   avcGroupManager_test
   avcGroupStore_test
   avcControl_test
-  configPusherDataCenter_test
-  configPusherConfigLoader_test
-  configPusherModuleManager_test
-  configPusherApplyConfig_test
-  configPusherApplyAgc_test
-  configPusherApplyAvc_test
-  configPusherApplyCalc_test
   control_orchestrator_test
 )
 

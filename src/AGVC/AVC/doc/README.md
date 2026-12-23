@@ -102,7 +102,7 @@ AVC 会将控制组配置作为 protobuf payload 写入 `./conf/config.db`，用
 - 模块：`AVC`
 - 配置项：`groups`
 - protobuf 类型：`AVCProto.GroupsConfig`
-- 兼容策略：不再读取旧 `./conf/AVC/groups.pb/.bak/.tmp`；SQLite 中没有 `AVC/groups` 时返回空配置，等待上位机或 ConfigPusher 重新下发。
+- 模块不再读取旧 `./conf/AVC/groups.pb/.bak/.tmp`。SQLite 中没有 `AVC/groups` 时返回空配置，等待上位机下发。
 
 ### 启动恢复
 - AVC 启动时会自动加载 SQLite 中的 `AVC/groups`，并按 `group_name` 重新向 DataCenter 调用 `GetOrCreateConnection` 取回稳定 `conn_id`

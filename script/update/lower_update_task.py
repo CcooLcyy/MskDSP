@@ -38,6 +38,16 @@ class InstallationPreparationFailure(RuntimeError):
     """安装器返回保留的替换前失败码；只有声明支持的安装包可以按此解释。"""
 
 
+def candidate_retires_config_pusher(image):
+    """仅信任已核验的候选镜像声明，缺失、格式错误或重复时保留原检查。"""
+    config = image.get("config")
+    env = config.get("Env") if isinstance(config, dict) else None
+    if not isinstance(env, list) or not all(isinstance(item, str) for item in env):
+        return False
+    key = "MSKDSP_CONFIG_PUSHER_RETIRED_V1"
+    return [item for item in env if item.partition("=")[0] == key] == [key + "=1"]
+
+
 def operation_id(value):
     try:
         if str(uuid.UUID(value)) != value:
@@ -694,6 +704,7 @@ class Backend:
         snapshot["update_payload_bytes"] = total
         snapshot["update_candidate_tag"] = manifest[0]["RepoTags"][0]
         snapshot["update_preparation_failure_exit"] = PREPARATION_FAILURE_MARKER in header.splitlines()
+        snapshot["update_config_pusher_retired"] = candidate_retires_config_pusher(config)
         self.health(snapshot["Image"], snapshot["modules"], timeout=5)
         return snapshot
 
@@ -1050,7 +1061,12 @@ class TaskManager:
                         changed = False
                     raise
                 self.save(data, "verifying", "核对新版本容器、镜像、管理端口和原模块本地 socket")
-                actual = self.backend.health(data["expected_image_id"], snapshot["modules"])
+                candidate_modules = snapshot["modules"]
+                if snapshot.get("update_config_pusher_retired") and "ConfigPusher" in candidate_modules:
+                    # 回退仍要核对原机全部模块，不得修改恢复快照。
+                    candidate_modules = [name for name in candidate_modules if name != "ConfigPusher"]
+                    self.log(data, "候选镜像已声明退役 ConfigPusher，仅本次新版本检查跳过 ConfigPusher.sock")
+                actual = self.backend.health(data["expected_image_id"], candidate_modules)
                 runtime_image = getattr(self.backend, "last_runtime_image", actual)
                 self.log(data, "本地镜像校验通过，运行时摘要 " + runtime_image + "，核验摘要 " + actual)
                 previous = self.root / "previous.json"

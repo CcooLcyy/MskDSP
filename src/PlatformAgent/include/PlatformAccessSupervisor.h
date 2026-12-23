@@ -9,6 +9,7 @@
 #include "PlatformAccessControl.h"
 #include "PlatformAccessStore.h"
 
+namespace mskdsp::backup { struct BackupIdentity; }
 namespace mskdsp::platformagent {
 // 仅归一化已知架构别名；未知探测值原样保留，空值返回 unknown。
 std::string NormalizePlatformDeviceArchitecture(std::string_view machine);
@@ -20,6 +21,13 @@ public:
   grpc::Status Get(ModuleManagerProto::PlatformAccessStatus *status) const override;
   grpc::Status Set(const ModuleManagerProto::SetPlatformAccessConfigRequest &request, ModuleManagerProto::PlatformAccessStatus *status) override;
   void Run(std::stop_token stop);
+  // 凭据只供本进程备份组件使用，不能放入状态 RPC。
+  backup::BackupIdentity ReadBackupIdentity() const;
+  // 快照只在本地读取期间持锁，网络上传不占用保存通道。标记恢复时必须仍持此锁。
+  std::unique_lock<std::timed_mutex> TryLockForBackup() const {
+    return std::unique_lock(saveMutex_, std::try_to_lock);
+  }
+  void MarkRestorePending() { restorePending_ = true; }
 
 private:
   void FillStatus(ModuleManagerProto::PlatformAccessStatus *status) const;
@@ -32,6 +40,7 @@ private:
   OrdinaryNetworkResult CheckNetwork(const OrdinaryNetworkConfig &config) const;
   void RecordNetworkResult(const OrdinaryNetworkResult &result);
   mutable std::timed_mutex saveMutex_;
+  bool restorePending_{false};
   mutable std::mutex mutex_;
   std::condition_variable_any event_;
   StoredPlatformAccess saved_;

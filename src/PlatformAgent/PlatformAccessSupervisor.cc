@@ -8,6 +8,7 @@
 #include <limits>
 #include <thread>
 
+#include "BackupCipher.h"
 #include "Logger.h"
 
 namespace mskdsp::platformagent {
@@ -83,6 +84,12 @@ void PlatformAccessSupervisor::RecordNetworkResult(const OrdinaryNetworkResult &
   networkSourceAddress_ = result.sourceAddress;
 }
 
+backup::BackupIdentity PlatformAccessSupervisor::ReadBackupIdentity() const {
+  std::lock_guard lock(mutex_);
+  if (!persisted_ || paused_) return {};
+  return {saved_.config.deviceId, saved_.config.token, saved_.config.enabled && online_};
+}
+
 void PlatformAccessSupervisor::FillStatus(ModuleManagerProto::PlatformAccessStatus *status) const {
   status->Clear();
   status->set_enabled(saved_.config.enabled);
@@ -134,6 +141,8 @@ grpc::Status PlatformAccessSupervisor::Set(const ModuleManagerProto::SetPlatform
     LOG_INFO("普通外网执行器繁忙，平台配置本次未保存，请恢复后重试");
     return {grpc::StatusCode::UNAVAILABLE, "普通外网配置正在应用或恢复，本次未保存，请稍后重新读取并重试"};
   }
+  if (restorePending_)
+    return {grpc::StatusCode::UNAVAILABLE, "设备正在恢复配置，本次未保存接入设置"};
   StoredPlatformAccess previous;
   bool persisted, paused, networkReady;
   {

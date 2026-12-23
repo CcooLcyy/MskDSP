@@ -13,7 +13,7 @@
 - TCP ADU 为 7 字节 MBAP 头加 Modbus PDU：事务标识、协议标识（必须为 0）、长度、Unit Identifier；不带 RTU CRC。
 - 每次请求递增事务标识，并严格校验响应事务标识、协议标识、长度、Unit Identifier、功能码和异常响应。
 
-ConfigPusher 使用 `modbus_tcp.jsonc` 下发目标态，字段采用 Protobuf JSON 命名（例如 `connName`、`unitId`）。每条链路至少配置 `tcp.host`；端口默认为 502，Unit ID 默认为 1。
+上位机通过 `UpsertLink` 和 `UpsertPointTable` 保存链路与点表。每条链路至少配置 `tcp.host`，端口默认为 502，Unit ID 默认为 1。
 
 ## 生命周期
 
@@ -24,5 +24,5 @@ ConfigPusher 使用 `modbus_tcp.jsonc` 下发目标态，字段采用 Protobuf J
 1. CMake 能生成 `libModbusTCP.so`，ModuleManager 能发现并加载模块。
 2. TCP 总线能正确生成 MBAP+PDU 请求，拒绝错误事务标识、协议标识、长度、Unit ID 和异常响应。
 3. 读写功能码与现有点表语义一致，收到设备响应后向 DataCenter 发布值。
-4. ConfigPusher 可从 `modbus_tcp.jsonc` 下发链路和点表。
+4. 上位机可下发并回读链路和点表，模块重启后可从 SQLite 恢复已保存的配置。
 5. 单元测试覆盖 MBAP 编解码、异常响应和 TCP 配置校验。

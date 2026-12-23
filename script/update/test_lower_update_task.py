@@ -14,7 +14,7 @@ import tempfile
 import tarfile
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 import uuid
 
 SPEC = importlib.util.spec_from_file_location("lower_update_task", Path(__file__).with_name("lower_update_task.py"))
@@ -154,6 +154,36 @@ class UpdateTaskTest(unittest.TestCase):
         self.assertEqual(self.backend.install_log, log)
         self.assertIn("任务已持久受理", log.read_text(encoding="utf-8"))
         self.assertFalse((self.root / "tasks" / self.op / "task.log").exists())
+
+    # 仅新版本可跳过已声明退役的 ConfigPusher，其他模块及回退后的旧版本仍按原清单检查。
+    def test_candidate_health_only_skips_retired_config_pusher(self):
+        original = ["ConfigPusher", "ConfigPusherExtra", "DataCenter"]
+        for retired, missing, phase in (
+            (False, {"ConfigPusher"}, "rolled_back"),
+            (True, {"ConfigPusher", "DataCenter"}, "rolled_back"),
+            (True, {"ConfigPusher"}, "succeeded"),
+        ):
+            with self.subTest(retired=retired, missing=missing):
+                operation = str(uuid.uuid4())
+                self.submit(operation)
+                snapshot = self.backend.preflight(self.package, self.expected)
+                snapshot.update(modules=original.copy(), update_config_pusher_retired=retired)
+
+                def health(image, modules):
+                    if image == self.expected and missing.intersection(modules):
+                        raise RuntimeError("候选容器缺少应就绪的模块")
+                    return image
+
+                with patch.object(self.backend, "preflight", return_value=snapshot), \
+                        patch.object(self.backend, "health", side_effect=health) as check:
+                    result = self.manager.run(operation)
+                self.assertEqual(result["phase"], phase)
+                self.assertEqual(snapshot["modules"], original)
+                checks = [call(self.expected, original[1:] if retired else original)]
+                if phase == "rolled_back":
+                    checks.append(call(snapshot["Image"], original))
+                self.assertEqual(check.call_args_list, checks)
+                self.assertEqual("ConfigPusher.sock" in result["log_tail"], retired)
 
     # 健康失败必须自动恢复模块、配置和旧镜像，不能报告升级成功。
     def test_health_failure_restores(self):
@@ -607,9 +637,8 @@ class BackendContractTest(unittest.TestCase):
 
     # 真实包解析在调用安装器前验证配置摘要、主机架构和受管理更新标记。
     def test_preflight_archive_identity_architecture_and_marker(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            package = Path(temporary) / "package"
-            config = b'{"architecture":"amd64","os":"linux"}'
+        def write_candidate(package, **settings):
+            config = json.dumps({"architecture": "amd64", "os": "linux", **settings}).encode()
             expected = "sha256:" + hashlib.sha256(config).hexdigest()
             content = io.BytesIO()
             with tarfile.open(fileobj=content, mode="w") as archive:
@@ -619,7 +648,13 @@ class BackendContractTest(unittest.TestCase):
                     member = tarfile.TarInfo(name)
                     member.size = len(value)
                     archive.addfile(member, io.BytesIO(value))
-            package.write_bytes(b"#!/bin/bash\nMSKDSP_MANAGED_UPDATE_V1=1\n__ARCHIVE_BELOW__\n" + gzip.compress(content.getvalue()))
+            # 安装脚本中即使出现同名声明，也不能把重打包的旧镜像视为已退役。
+            package.write_bytes(b"#!/bin/bash\nMSKDSP_MANAGED_UPDATE_V1=1\nMSKDSP_CONFIG_PUSHER_RETIRED_V1=1\n__ARCHIVE_BELOW__\n" + gzip.compress(content.getvalue()))
+            return expected
+
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "package"
+            expected = write_candidate(package)
             backend = task.Backend()
             snapshot = self.default_snapshot()
             def command(*args, **kwargs):
@@ -628,10 +663,14 @@ class BackendContractTest(unittest.TestCase):
                 if args[:3] == ("docker", "image", "inspect"):
                     return json.dumps([{"Config": {"Env": []}}])
                 return ""
-            with patch.object(backend, "command", side_effect=command), patch.object(backend, "inspect", return_value=snapshot), patch.object(backend, "module_sockets", return_value=["DataCenter"]), patch.object(backend, "health", return_value="old"), patch.object(task.shutil, "which", return_value="fake"), patch.object(task.platform, "machine", return_value="x86_64"):
+            original = ["ConfigPusher", "DataCenter"]
+            with patch.object(backend, "command", side_effect=command), patch.object(backend, "inspect", return_value=snapshot), \
+                    patch.object(backend, "module_sockets", return_value=original.copy()), patch.object(backend, "health", return_value="old") as health, \
+                    patch.object(task.shutil, "which", return_value="fake"), patch.object(task.platform, "machine", return_value="x86_64"):
                 result = backend.preflight(package, expected)
                 self.assertEqual(result["update_candidate_tag"], "mskdsp:new")
                 self.assertFalse(result["update_preparation_failure_exit"])
+                self.assertFalse(result["update_config_pusher_retired"])
                 package.write_bytes(package.read_bytes().replace(b"__ARCHIVE_BELOW__\n",
                     task.PREPARATION_FAILURE_MARKER + b"\n__ARCHIVE_BELOW__\n", 1))
                 self.assertTrue(backend.preflight(package, expected)["update_preparation_failure_exit"])
@@ -643,6 +682,18 @@ class BackendContractTest(unittest.TestCase):
                 package.write_bytes(package.read_bytes().replace(task.MANAGED_MARKER, b"OLD_PACKAGE=1"))
                 with self.assertRaisesRegex(ValueError, "受管理"):
                     backend.preflight(package, expected)
+
+                # 只接受候选镜像中的精确声明，且原机预检不受候选版本影响。
+                marker = "MSKDSP_CONFIG_PUSHER_RETIRED_V1=1"
+                for env, retired in (([marker + "0"], False), (marker, False),
+                                     ([marker, "MSKDSP_CONFIG_PUSHER_RETIRED_V1=0"], False),
+                                     (["TZ=Asia/Shanghai", marker], True)):
+                    with self.subTest(env=env):
+                        expected = write_candidate(package, config={"Env": env})
+                        health.reset_mock()
+                        result = backend.preflight(package, expected)
+                        self.assertEqual(result["update_config_pusher_retired"], retired)
+                        health.assert_called_once_with("old", original, timeout=5)
 
     # 缺失任务有稳定错误标记；CLI 只在 stdout 返回一个 JSON。
     def test_cli_json_and_missing_operation_marker(self):

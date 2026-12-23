@@ -15,7 +15,6 @@ Calc 类型化运算模块：从 DataCenter 订阅同一计算分组 `conn_id` �
 - 混合逻辑采用 `operator_kind=11`、`operands` 和 `expression`，如 `(A AND B) OR NOT C`；详细语法、边界及验收见 [逻辑表达式设计](逻辑表达式设计.md)。上位机直接通过 CalcService 保存，无需创建中间计算项。
 - Protobuf：`protobuf/Calc.proto`
 - gRPC Service：`CalcProto::CalcService`
-- ConfigPusher 初始化模板：`./conf/configPusher/calc.jsonc`
 
 控制面 RPC 固定为 group 级 7 项：
 
@@ -29,7 +28,7 @@ Calc 类型化运算模块：从 DataCenter 订阅同一计算分组 `conn_id` �
 
 `CalcItem` 不单独暴露 item 级 CRUD/启停 RPC。上位机应把 item 视为 `group` 的子配置，通过一次 `UpsertGroup` 覆盖整组 items。
 
-ConfigPusher 在 `CONFIG_PUSHER` 模式下也复用 `UpsertGroup` 作为初始化下发入口：`calc.groups[].upsert` 表示目标态计算分组配置；`jsonc` 未声明的旧分组会被收敛删除，同名运行中分组会先停止分组运算功能再覆盖配置。`calc.groups[].start` 仅保留兼容日志，不会额外调用 `StartGroup`。
+上位机通过 `DeleteGroup` 显式删除指定分组，通过 `StartGroup` 启动分组运算功能。设备不再根据初始化模板清理分组。
 
 ## 运行与地址
 - 对外 gRPC：随机选择 `0.0.0.0:<port>`（17001–17999）
@@ -67,7 +66,7 @@ Calc 不直接对接 IEC104/ModbusRTU/DLT645；上下游均通过 DataCenter 的
 - Calc 自身不保存外部源点 `conn/tag`，避免与 DataCenter Route 形成两份真相
 - `GetGroup/ListGroups` 返回的旧 `left_input_tag/right_input_tag/result_tag` 继续用于二元 item；聚合 item 通过 `input_tags` 按操作数顺序返回输入点，并通过 `result_tag` 返回结果点
 - 即使 `NOT` 这类单目运算，`right_input_tag` 也会保留展示，但不会参与本轮计算
-- ConfigPusher 模板只声明 Calc 计算分组与 item；外部源点到内建输入点、内建结果点到下游点的绑定仍由 DataCenter Route 表达
+- 上位机通过 Calc 服务保存分组与 item。外部源点到内建输入点、内建结果点到下游点的绑定由 DataCenter Route 表达。
 
 ### 运行状态与缺测诊断
 - Calc 对每个操作数维护就绪状态、最后一次质量和时间戳，并在 `CalcItemInfo` 返回 `operand_status`
@@ -87,7 +86,7 @@ Calc 不直接对接 IEC104/ModbusRTU/DLT645；上下游均通过 DataCenter 的
 - 模块：`Calc`
 - 配置项：`groups`
 - protobuf 类型：`CalcProto.GroupsConfig`
-- 兼容策略：不再读取旧 `./conf/Calc/groups.pb/.bak/.tmp`；SQLite 中没有 `Calc/groups` 时返回空配置，等待上位机或 ConfigPusher 重新下发。
+- 模块不再读取旧 `./conf/Calc/groups.pb/.bak/.tmp`。SQLite 中没有 `Calc/groups` 时返回空配置，等待上位机下发。
 
 ## 线程与日志
 - 模块内部线程统一使用 `ModuleManager::StartModuleThread(模块LibInfo.LIB_NAME, ...)` 创建，自动绑定日志模块名上下文。

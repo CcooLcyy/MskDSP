@@ -178,7 +178,7 @@ DataCenter 会将连接注册表、连接标签注册表与路由配置作为同
 
 ### 文件与策略
 - SQLite 配置项：`DataCenter/state`
-- 兼容策略：不再读取旧状态文件；SQLite 中没有 `DataCenter/state` 时返回空状态，等待上位机或 ConfigPusher 重新下发。
+- 模块不再读取旧状态文件。SQLite 中没有 `DataCenter/state` 时返回空状态，等待上位机下发。
 - 正常保存：只写 `./conf/config.db`。
 - 状态版本：`DataCenterState.schema_version=1`，保存时自动写入，用于校验 SQLite payload 格式。
 

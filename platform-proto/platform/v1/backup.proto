@@ -1,0 +1,126 @@
+syntax = "proto3";
+
+package mskdsp.platform.remote.v1;
+
+// 平台接口。每次调用重新核对授权，设备直传仅允许读取自身版本头并上传。
+service BackupService {
+  rpc GetBackupHead(BackupTarget) returns (BackupHead);
+  rpc UploadBackup(stream BackupFrame) returns (BackupRecord);
+  rpc ListBackups(BackupQuery) returns (BackupList);
+  rpc PrepareRestore(RestoreSelection) returns (stream BackupFrame);
+  rpc AuthorizeRestore(RestoreConfirmation) returns (RestorePermit);
+}
+
+// 下位机在管理服务的同一个端口提供中转接口。平台令牌不经中转返回。
+service BackupRelayService {
+  rpc GetBackupStatus(BackupProbe) returns (BackupStatus);
+  rpc ExportBackup(BackupExport) returns (stream BackupFrame);
+  rpc PreviewRestore(stream BackupFrame) returns (RestorePreview);
+  rpc ApplyRestore(RestorePermit) returns (RestoreResult);
+  rpc GetRestoreResult(RestoreLookup) returns (RestoreResult);
+}
+
+message BackupTarget { string device_id = 1; }
+message BackupHead {
+  // 首次无记录时缺省，不能把读取失败当作首次。
+  BackupRecord latest = 1;
+}
+message BackupRecord {
+  string snapshot_id = 1;
+  string device_id = 2;
+  string device_sn = 3;
+  string display_name = 4;
+  string sha256 = 5;
+  uint64 byte_count = 6;
+  uint32 section_count = 7;
+  uint32 schema_version = 8;
+  int64 created_at_ms = 9;
+  // 由服务端按认证通道填写 direct 或 relay。
+  string via = 10;
+  bool retired = 11;
+}
+message BackupQuery {
+  // 空值列出可访问的全部历史，支持按名称、编号或设备 ID 搜索。
+  string device_id = 1;
+  string search = 2;
+  uint32 limit = 3; // 缺省 50，最多 100。
+  uint32 offset = 4;
+}
+message BackupList {
+  repeated BackupRecord records = 1;
+  bool has_more = 2;
+}
+message BackupProbe {
+  // 首次识别可为空。指定时必须匹配下位机实际 ID。
+  string device_id = 1;
+  bool prepare_restore = 2;
+}
+message BackupStatus {
+  string device_id = 1;
+  string platform_target = 2;
+  string sha256 = 3;
+  uint64 byte_count = 4;
+  uint32 section_count = 5;
+  uint32 schema_version = 6;
+  // 仅在预演前生成。32 位随机小写十六进制，10 分钟后失效。
+  string request_id = 7;
+}
+message BackupExport {
+  string device_id = 1;
+  string base_id = 2;
+  string expected_sha256 = 3;
+}
+message BackupFrame {
+  // 首帧仅 header，后续仅 data，顺序和长度约定见配置备份协议。
+  bytes header = 1;
+  bytes data = 2;
+}
+message BackupHeader {
+  string purpose = 1; // upload 或 restore
+  string device_id = 2; // 上传所属设备或恢复目标设备
+  bytes nonce = 3;
+  string sha256 = 4;
+  uint64 byte_count = 5;
+  uint32 section_count = 6;
+  uint32 schema_version = 7;
+  string base_id = 8; // 上传的预期前一版本
+  RestoreSelection restore = 9;
+  string source_sn = 10; // 恢复时由平台核实
+  string target_sn = 11;
+}
+message RestoreSelection {
+  string source_device_id = 1;
+  string snapshot_id = 2;
+  string target_device_id = 3;
+  string current_sha256 = 4;
+  string request_id = 5;
+}
+message RestorePreview {
+  RestoreSelection selection = 1;
+  string source_sn = 2;
+  string target_sn = 3;
+  repeated string changes = 4;
+  bool network_changed = 5;
+}
+message RestoreConfirmation {
+  RestoreSelection selection = 1;
+  string source_sn = 2;
+  string target_sn = 3;
+  bool confirmed = 4;
+  bool confirm_replacement = 5;
+  bool include_network = 6;
+}
+message RestorePermit {
+  bytes confirmation = 1;
+  bytes mac = 2;
+}
+message RestoreLookup {
+  string device_id = 1;
+  string request_id = 2;
+}
+message RestoreResult {
+  string device_id = 1;
+  string request_id = 2;
+  string state = 3;
+  string message = 4;
+}

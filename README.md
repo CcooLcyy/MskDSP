@@ -22,7 +22,7 @@ MskDSP 是一个基于 C++23 的模块化系统：核心由 `ModuleManager` 管�
 - [src/AGVC/AVC/](./src/AGVC/AVC/)：AVC 自动电压控制（集中式电压-无功控制、默认点与控制组管理，[文档](./src/AGVC/AVC/doc/README.md)）
 - [src/Calc/](./src/Calc/)：Calc 类型化运算模块（分组化四则/逻辑运算，通过 DataCenter Route 接入已有点，[文档](./src/Calc/doc/README.md)）
 - [src/BoardIO/](./src/BoardIO/)：设备板固定 GPIO I/O（4 路 DI 严格 SOE、2 路 DO 遥控与失电继电器控制，[文档](./src/BoardIO/doc/README.md)）
-- [src/ConfigPusher/](./src/ConfigPusher/)：配置编排与初始化下发能力（[文档](./src/ConfigPusher/doc/README.md)）
+- [src/ControlOrchestrator/](./src/ControlOrchestrator/)：按步骤执行控制命令（[上位机配置示例](./src/ControlOrchestrator/doc/README.md)）
 - [src/MQTTManager/](./src/MQTTManager/)：MQTT 通道管理与协议适配能力
 
 ### 新增模块
@@ -145,7 +145,7 @@ cd package
 ```
 
 ## Docker 打包与运行
-本项目提供根目录 `Dockerfile`，用于将 `package/` 下的运行产物打包成运行镜像（仅拷贝 `MskDSP`、`module/`、`lib/` 与 `conf/`，同目录的 `*_test` 不会进入镜像）。
+根目录的 `Dockerfile` 将主程序、模块、运行库、默认模块加载策略和网络管理脚本打入运行镜像。镜像排除测试程序、已退役模块的库以及现场业务配置。
 
 1) 先构建生成 `package/` 产物（交叉编译或本机编译均可）。
 2) 构建镜像（arm64）：
@@ -170,19 +170,17 @@ character device，并保证容器进程具备读写和申请 line 的权限。
 - 使用该参数后，`docker logs` 不再提供输出；请先将宿主机当前目录的 `./log` 挂载到容器内 `/opt/mskdsp/log`，正式运行日志可直接查看宿主机 `./log` 目录。
 - 下位机进程启动时会维护已有日志目录：压缩遗留的未压缩归档、清理超过 60 天的归档，并按目录限制归档总量为 500 MiB；当前活动日志不会被删除。
 
-### 启动自加载配置
-可选配置文件：`./conf/module_manager.jsonc`（JSONC，支持注释），用于控制 ModuleManager 启动时的模块自加载行为。
+### 现场配置和模块加载
 
-- 关键字段：
-  - `boot_config_mode`
-    - `CONFIG_PUSHER`：允许 `ConfigPusher` 在启动后读取 JSONC 并执行配置下发
-    - `UPPER`：`ModuleManager` 会按 SQLite 持久化配置痕迹自动启动对应模块，`ConfigPusher` 若被手动启动则仅提供服务、不执行配置下发
-  - `auto_start_modules`：显式自动加载模块列表
-- 模板：`package/conf/module_manager.jsonc`
-- 建议：使用 `CONFIG_PUSHER` 时，自启动列表仅填写 `ConfigPusher`
-- 默认交付：使用 `UPPER` 模式并显式自动启动全部 11 个业务模块；模块内部链路、控制组和计算组仍按有效持久化配置恢复
-- 安装策略：全新安装、升级或重新安装都会同步默认 `module_manager.jsonc`，但保留现场 `config.db` 及其他业务配置
-- 更完整的模式说明、回退语义与 `UPPER` SQLite 配置痕迹清单，见 `src/core/ModuleManager/doc/README.md`
+现场统一由上位机通过业务模块的 gRPC 接口读写配置。模块重启时从自身持久化数据恢复，缺少业务配置时等待上位机下发。设备配置自动备份与人工恢复见[备份说明](./doc/DSP自动备份与人工恢复.md)。
+
+`./conf/module_manager.jsonc` 的 `auto_start_modules` 指定需要自动加载的模块服务。各模块内部的链路、控制组和计算组仍按有效配置恢复。交付模板见 [module_manager.jsonc](./package/conf/module_manager.jsonc)，完整加载规则见 [ModuleManager 文档](./src/core/ModuleManager/doc/README.md)。
+
+升级和回退时按以下规则核对交付物与现场数据。
+
+- 新程序不构建、不加载 ConfigPusher，也不读取 `./conf/configPusher/` 下的旧目标态模板。共享协议中的历史消息继续供上位机兼容 `.mskcfg` 文件。
+- 安装器仍同步默认的 `module_manager.jsonc`。模板保留 `boot_config_mode` 的 `UPPER` 值供旧版程序回退使用，新程序忽略该字段。设备原有的 `config.db`、旧模板目录及其他业务配置予以保留。
+- 构建或复用旧产物目录时，交付镜像排除 `libConfigPusher.so` 及其版本文件、本次退役的两份业务模板、数据库和平台凭据。独立交付检查使用的原有文件保留。仅新版镜像声明 `MSKDSP_CONFIG_PUSHER_RETIRED_V1=1`，升级检查按镜像能力判断，无需等待退役模块的套接字。重新封装旧镜像不会补写该标识。
 
 示例：
 ```jsonc
@@ -194,12 +192,15 @@ character device，并保证容器进程具备读写和申请 line 的权限。
     "IEC104",
     "IEC61850",
     "ModbusRTU",
+    "ModbusTCP",
     "DLT645",
     "AGC",
     "AVC",
     "Calc",
     "ControlOrchestrator",
-    "BoardIO"
+    "BoardIO",
+    "DeviceInfo",
+    "CellularDialer"
   ]
 }
 ```

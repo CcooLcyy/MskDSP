@@ -72,6 +72,24 @@ TEST_F(PlatformAccessTest, ReportsRuntimeDeviceArchitectureInReadAndSaveStatus) 
   EXPECT_EQ(Read(control).device_architecture(), saved.device_architecture());
 }
 
+// 允许完成恢复回执，但重启前不能再修改接入配置或套用新网络。
+TEST_F(PlatformAccessTest, StagedRestorePreventsChangingIdentityOrNetworkUntilRestart) {
+  pa::PlatformAccessSupervisor control(path);
+  ModuleManagerProto::PlatformAccessStatus saved;
+  ASSERT_TRUE(control.Set(Request(), &saved).ok());
+  {
+    auto snapshot = control.TryLockForBackup();
+    ASSERT_TRUE(snapshot.owns_lock());
+    control.MarkRestorePending();
+  }
+  auto update = Request(saved.revision());
+  update.set_device_id("test-device.2");
+  EXPECT_EQ(control.Set(update, &saved).error_code(), grpc::StatusCode::UNAVAILABLE);
+  EXPECT_EQ(Read(control).device_id(), "test-device.1");
+  pa::PlatformAccessSupervisor restarted(path);
+  EXPECT_TRUE(restarted.Set(update, &saved).ok());
+}
+
 // 未配置时接入关闭但 SSH 默认开启且端口为10022；读取不落盘，保存脱敏并恢复相同修订。
 TEST_F(PlatformAccessTest, DefaultsAndPersistsRedactedConfiguration) {
   pa::PlatformAccessSupervisor control(path);

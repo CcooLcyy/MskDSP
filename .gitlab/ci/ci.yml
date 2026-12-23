@@ -67,6 +67,8 @@ build-arm64:
       - logs/arm64/
     exclude:
       - package/debug/**
+      - package/module/libConfigPusher.so*
+      - package/lib/libConfigPusher.so*
 
 build-x64:
   extends: .build
@@ -90,6 +92,8 @@ build-x64:
     exclude:
       - build-x64/**/*.o
       - package/debug/**
+      - package/module/libConfigPusher.so*
+      - package/lib/libConfigPusher.so*
 
 test-network-runtime:
   stage: test
@@ -155,6 +159,8 @@ test-x64:
       - build-x64/Testing/
     exclude:
       - package/debug/**
+      - package/module/libConfigPusher.so*
+      - package/lib/libConfigPusher.so*
     reports:
       junit: logs/x64/ctest.xml
 

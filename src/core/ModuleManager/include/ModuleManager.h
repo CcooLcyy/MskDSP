@@ -93,6 +93,9 @@ public:
   const ModuleManagerProto::ModuleInfos &getModuleInfos();
   ModuleManagerProto::ModuleRunningInfos getModuleRunningInfos();
   void SetPlatformAccessControl(std::shared_ptr<PlatformAccessControl> control);
+  // 仅在管理器启动前注入，复用管理服务端口及其已有的远程隧道。
+  void SetBackupRelay(std::shared_ptr<grpc::Service> service);
+  bool CanCaptureConfiguration() const { return initialized_.load() && !stopping_.load(); }
   void saveModuleStartConfig(ModuleManagerProto::ModuleInfos moduleInfos);
 
 private:
@@ -111,11 +114,13 @@ private:
 
   std::mutex lifecycleMutex_;
   std::atomic_bool stopping_{false};
+  std::atomic_bool initialized_{false};
   bool moduleStopInProgress_{false};
   ModuleManagerProto::ModuleInfos moduleInfos_;
   std::vector<std::shared_ptr<LibInfo>> libInfoVec_;
   std::shared_ptr<ModuleManagerServiceImpl> moduleManagerService_;
   std::shared_ptr<grpc::Service> alarmService_;
+  std::shared_ptr<grpc::Service> backupRelay_;
   std::unordered_map<std::string, ModuleManagerProto::ModuleInfo> moduleInfoByName_;
   std::unordered_map<std::string, std::vector<std::string>> reverseDependencies_;
   std::unordered_map<std::string, boost::dll::shared_library> manifestLibs_;

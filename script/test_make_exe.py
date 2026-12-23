@@ -154,6 +154,28 @@ state_path.write_text(json.dumps(state), encoding="utf-8")
 
 
 class InstallerIdentityTest(unittest.TestCase):
+    # 退役标记属于镜像。交付保留已有独立检查的配置，过滤已退役业务模板和动态库。
+    def test_retired_config_pusher_is_excluded_from_new_images(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(dockerfile.count("ENV MSKDSP_CONFIG_PUSHER_RETIRED_V1=1"), 1)
+        self.assertEqual([line for line in dockerfile if line.startswith("COPY package/conf")],
+                         ["COPY package/conf ./conf"])
+        rules = (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        for directory in ("module", "lib"):
+            self.assertGreater(rules.index(f"package/{directory}/libConfigPusher.so*"),
+                               rules.index(f"!package/{directory}/**"))
+        self.assertGreater(rules.index("!package/conf/module_manager.jsonc"), rules.index("package/conf/**"))
+        for filename in ("modbus_tcp.jsonc", "control_orchestrator.jsonc"):
+            self.assertGreater(rules.index(f"package/conf/configPusher/{filename}"),
+                               rules.index("!package/conf/configPusher/*.jsonc"))
+        self.assertNotIn("!package/conf/**", rules)
+        strategy = (root / "package/conf/module_manager.jsonc").read_text(encoding="utf-8")
+        policy = json.loads("\n".join(line.split("//", 1)[0] for line in strategy.splitlines()))
+        self.assertEqual(policy["boot_config_mode"], "UPPER")
+        self.assertIn("DataCenter", policy["auto_start_modules"])
+        self.assertNotIn("ConfigPusher", policy["auto_start_modules"])
+
     @classmethod
     def setUpClass(cls) -> None:
         candidate = os.environ.get("MSKDSP_TEST_BASH")
@@ -473,6 +495,9 @@ command -p mv "$@"
     def indexed_segments(self) -> list[bytes]:
         header, payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)
         self.assertLessEqual(len(header) + len(b"\n__ARCHIVE_BELOW__\n"), 65536)
+        # 旧镜像也可能由当前安装器封装，不能仅凭安装器版本跳过旧模块检查。
+        self.assertIn(b"MSKDSP_MANAGED_UPDATE_V1=1", header.splitlines())
+        self.assertNotIn(b"MSKDSP_CONFIG_PUSHER_RETIRED_V1", header)
         self.assertEqual(header.count(b"# MSKDSP_DELTA_V1="), 1)
         line = header.splitlines()[-1]
         self.assertRegex(line, rb"^# MSKDSP_DELTA_V1=[1-9][0-9]*(,[1-9][0-9]*)*$")
@@ -699,8 +724,12 @@ command -p mv "$@"
         (module / "libIEC104.so.0.0.1").write_bytes(b"old IEC104")
         (module / "libIEC104.so.0.0.2").write_bytes(b"different IEC104 build")
         (module / "libCIOnly.so").write_bytes(b"CI-only module")
+        (module / "libConfigPusher.so.0.0.1").write_bytes(b"retired module")
         conf = runtime / "conf"
         conf.mkdir()
+        historical = conf / "configPusher" / "modbus_tcp.jsonc"
+        historical.parent.mkdir()
+        historical.write_bytes(b'{"legacy":true}')
         config_db = b"SQLite format 3\x00existing business data"
         (conf / "config.db").write_bytes(config_db)
         (conf / "module_manager.jsonc").write_bytes(b'{"old":true}')
@@ -718,6 +747,7 @@ command -p mv "$@"
         })
         self.assertEqual((conf / "config.db").read_bytes(), config_db)
         self.assertEqual((conf / "module_manager.jsonc").read_bytes(), b"{}")
+        self.assertEqual(historical.read_bytes(), b'{"legacy":true}')
 
     # OCI manifest 与 config 已绑定时，containerd 身份应安全跳过加载。
     def test_oci_same_manifest_skips_load(self) -> None:

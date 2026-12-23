@@ -292,6 +292,7 @@ protected:
 TEST_F(ModuleManagerTest, GetModuleInfosScansLibDirAndParsesVersion) {
   // 额外创建若干条目，覆盖扫描过滤与分支逻辑。
   std::ofstream(LibDir() / "libNoVersion.so").put('\n');
+  std::ofstream(LibDir() / "libConfigPusher.so.1.0.0").put('\n');
   std::ofstream(LibDir() / "ab.so.0.0.1").put('\n');   // ".so" 出现过早，应被忽略。
   fs::create_directory(LibDir() / "libDir.so.0.0.1");  // 不是普通文件，应被忽略。
 
@@ -322,6 +323,7 @@ TEST_F(ModuleManagerTest, GetModuleInfosScansLibDirAndParsesVersion) {
   // 确认被过滤的条目不会出现在结果中。
   EXPECT_FALSE(HasModuleInfoByName(infos, "Symlink"));
   EXPECT_FALSE(HasModuleInfoByName(infos, "Dir"));
+  EXPECT_FALSE(HasModuleInfoByName(infos, "ConfigPusher"));
 }
 
 // 验证：loadModule/unloadModule 会启动/停止模块线程，并维护运行中模块列表。
@@ -510,8 +512,8 @@ TEST_F(ModuleManagerTest, UpperModeExplicitAutoStartDeduplicatesRepeatedEntries)
   EXPECT_EQ(running.module_running_info_size(), 2);
 }
 
-// 验证：`CONFIG_PUSHER` 模式下即使存在 SQLite 持久化配置痕迹，也只按 jsonc 中的 auto_start_modules 启动模块。
-TEST_F(ModuleManagerTest, ConfigPusherModeIgnoresSqlitePersistentTraceAutoStart) {
+// 验证：旧模式和旧模块名均被忽略，显式列表与数据库启动项可以共存。
+TEST_F(ModuleManagerTest, RetiredPusherModeUsesSqliteAndExplicitModules) {
   ModuleManager::ModuleManager mgr;
   const auto &infos = mgr.getModuleInfos();
   const auto candidate = FindAvailableSqliteTraceableModule(infos);
@@ -524,7 +526,7 @@ TEST_F(ModuleManagerTest, ConfigPusherModeIgnoresSqlitePersistentTraceAutoStart)
   WriteAutoStartConfig(R"jsonc(
 {
   "boot_config_mode": "CONFIG_PUSHER",
-  "auto_start_modules": ["Dummy"]
+  "auto_start_modules": ["ConfigPusher", "Dummy"]
 }
 )jsonc");
 
@@ -533,11 +535,12 @@ TEST_F(ModuleManagerTest, ConfigPusherModeIgnoresSqlitePersistentTraceAutoStart)
 
   const auto running = mgr.getModuleRunningInfos();
   EXPECT_EQ(CountRunningModuleByName(running, kDummyModuleName), 1);
-  EXPECT_EQ(CountRunningModuleByName(running, candidate->first), 0);
+  EXPECT_EQ(CountRunningModuleByName(running, candidate->first), 1);
+  EXPECT_EQ(CountRunningModuleByName(running, "ConfigPusher"), 0);
 }
 
-// 验证：`CONFIG_PUSHER` 模式会在启动任何模块前删除受管 SQLite 持久化配置，但不会误删无关 SQLite 配置。
-TEST_F(ModuleManagerTest, ConfigPusherModeCleansManagedSqliteBeforeModuleStart) {
+// 验证：旧版未声明配置来源时，启动前也保留原有业务数据与无关条目。
+TEST_F(ModuleManagerTest, MissingModePreservesAllExistingSqliteRows) {
   mskdsp::ConfigDatabase db(ConfDir() / "config.db");
   ASSERT_TRUE(db.SaveBlob("DataCenter", "state", "test.Payload", "payload").ok());
   ASSERT_TRUE(db.SaveBlob("IEC61850", "config", "test.Payload", "payload").ok());
@@ -545,7 +548,6 @@ TEST_F(ModuleManagerTest, ConfigPusherModeCleansManagedSqliteBeforeModuleStart) 
 
   WriteAutoStartConfig(R"jsonc(
 {
-  "boot_config_mode": "CONFIG_PUSHER",
   "auto_start_modules": ["Dummy"]
 }
 )jsonc");
@@ -556,16 +558,27 @@ TEST_F(ModuleManagerTest, ConfigPusherModeCleansManagedSqliteBeforeModuleStart) 
 
   bool hasState = true;
   ASSERT_TRUE(db.HasAnyBlob("DataCenter", {"state"}, &hasState).ok());
-  EXPECT_FALSE(hasState);
+  EXPECT_TRUE(hasState);
   bool hasIec61850Config = true;
   ASSERT_TRUE(db.HasAnyBlob("IEC61850", {"config"}, &hasIec61850Config).ok());
-  EXPECT_FALSE(hasIec61850Config);
+  EXPECT_TRUE(hasIec61850Config);
   bool hasCustom = false;
   ASSERT_TRUE(db.HasAnyBlob("Custom", {"keep"}, &hasCustom).ok());
   EXPECT_TRUE(hasCustom);
 
   const auto running = mgr.getModuleRunningInfos();
   EXPECT_EQ(CountRunningModuleByName(running, kDummyModuleName), 1);
+}
+
+// 验证：启动文件缺失时仍从持久化配置启动已有模块。
+TEST_F(ModuleManagerTest, MissingStartupFileStartsPersistedModules) {
+  ASSERT_FALSE(fs::exists(AutoStartConfigPath()));
+  mskdsp::ConfigDatabase db(ConfDir() / "config.db");
+  ASSERT_TRUE(db.SaveBlob(kAvcModuleName, "groups", "test.Payload", "payload").ok());
+  ModuleManager::ModuleManager mgr;
+  ModuleManagerStartup startup(mgr);
+  ASSERT_TRUE(startup.WaitForAutoStart());
+  EXPECT_EQ(CountRunningModuleByName(mgr.getModuleRunningInfos(), kAvcModuleName), 1);
 }
 
 // 验证：`UPPER` 模式下发现 SQLite 持久化配置痕迹时，会自动启动对应模块。

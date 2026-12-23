@@ -52,6 +52,8 @@ elif name == "cmake" and "--install" in args:
         Path("package/debug").mkdir()
         if os.environ.get("EMPTY_SYMBOLS") != "1":
             Path("package/debug/MskDSP.debug").write_bytes(b"" if os.environ.get("ZERO_SYMBOLS") == "1" else b"symbols")
+            Path("package/debug/module").mkdir()
+            Path("package/debug/module/libConfigPusher.so.0.0.1.debug").write_bytes(b"stale")
 elif name == "cmake" and "-B" in args:
     cache_keys = ("VCPKG_ROOT", "VCPKG_DOWNLOADS", "VCPKG_DEFAULT_BINARY_CACHE", "VCPKG_BINARY_SOURCES", "CCACHE_DIR")
     with open(os.environ["COMMAND_LOG"], "a") as log:
@@ -276,6 +278,7 @@ class BuildLowerTest(unittest.TestCase):
         self.assertEqual((directory / "build_identity.json").read_bytes(), identity_file.read_bytes())
         with tarfile.open(symbols[0], "r:gz") as archive:
             self.assertEqual(archive.extractfile("debug/MskDSP.debug").read(), b"symbols")
+            self.assertFalse(any("ConfigPusher" in name for name in archive.getnames()))
         checksums = {}
         for line in (directory / "SHA256SUMS").read_text().splitlines():
             digest, filename = line.split(maxsplit=1)

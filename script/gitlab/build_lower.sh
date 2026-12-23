@@ -67,14 +67,14 @@ finish_package() {
 
 archive_debug_symbols() {
   [[ -d package/debug && ! -L package/debug ]] || fail "${ARCH} 安装结果缺少独立调试符号目录"
-  [[ -n "$(find package/debug -type f -name '*.debug' -size +0c -print -quit)" ]] \
+  [[ -n "$(find package/debug -type f -name '*.debug' ! -name 'libConfigPusher.so*' -size +0c -print -quit)" ]] \
     || fail "${ARCH} 独立调试符号目录为空或缺少非空符号文件"
   local symbol_name symbol_file symbol_dir="symbols/${ARCH}"
   symbol_name="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${RELEASE_DIR}/build_identity.json")"
   symbol_file="mskdsp-${symbol_name}-debugsymbols-linux-${ARCH}.tar.gz"
   mkdir -p "${symbol_dir}"
-  log "归档 ${ARCH} 独立调试符号，保留原始构建身份"
-  tar -C package -czf "${symbol_dir}/${symbol_file}" debug
+  log "归档 ${ARCH} 独立调试符号，排除退役配置下发模块并保留原始构建身份"
+  tar -C package --exclude='libConfigPusher.so*' -czf "${symbol_dir}/${symbol_file}" debug
   tar -tzf "${symbol_dir}/${symbol_file}" >/dev/null
   cp -- "${RELEASE_DIR}/build_identity.json" "${symbol_dir}/build_identity.json"
   (cd "${symbol_dir}"; sha256sum "${symbol_file}" build_identity.json > SHA256SUMS

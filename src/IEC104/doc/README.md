@@ -75,7 +75,7 @@ IEC104 协议模块，提供 IEC 60870-5-104 的 TCP Server/Client 能力，并�
 
 - `soe_enabled` 控制从站单点遥信产生 SOE。旧点表缺省时兼容开启。上位机新建遥信默认关闭，可逐点或对选中遥信批量设置。总召包含关闭了 SOE 的遥信。
 
-ConfigPusher 点表示例（含 scale/offset/deadband，字段可省略，默认 scale=1、offset=0、deadband=0）：
+上位机下发点表时可参考以下单点字段。省略换算和死区参数时使用 scale=1、offset=0、deadband=0。
 ```jsonc
 {
   "tag": "1-A相电压",
@@ -158,7 +158,7 @@ IEC104 会将本地链路配置与点表配置落盘到工作目录下的 `./con
 
 文件与策略：
 - SQLite 配置项：`IEC104/links`、`IEC104/point_tables`
-- 兼容策略：不再读取旧 `.pb/.tmp/.bak` 配置文件；SQLite 中没有对应配置项时返回空配置，等待上位机或 ConfigPusher 重新下发。
+- 模块不再读取旧 `.pb/.tmp/.bak` 配置文件。SQLite 中没有对应配置项时返回空配置，等待上位机下发。
 - 正常保存：只写 `./conf/config.db`，不再新建或覆盖旧 `.pb` 文件。
 
 保存时机与语义：

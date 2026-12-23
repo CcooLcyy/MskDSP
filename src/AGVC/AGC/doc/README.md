@@ -188,7 +188,7 @@ AGC 会将控制组配置作为 protobuf payload 写入 `./conf/config.db`，用
 - 模块：`AGC`
 - 配置项：`groups`
 - protobuf 类型：`AGCProto.GroupsConfig`
-- 兼容策略：不再读取旧 `./conf/AGC/groups.pb/.bak/.tmp`；SQLite 中没有 `AGC/groups` 时返回空配置，等待上位机或 ConfigPusher 重新下发。
+- 模块不再读取旧 `./conf/AGC/groups.pb/.bak/.tmp`。SQLite 中没有 `AGC/groups` 时返回空配置，等待上位机下发。
 
 ### 保存时机与语义
 - 每次 `UpsertGroup` / `DeleteGroup` 完成本地配置变更后自动落盘。

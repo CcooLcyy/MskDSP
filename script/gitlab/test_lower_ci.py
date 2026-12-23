@@ -6,6 +6,9 @@ import tomllib
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+RUNTIME_EXCLUSIONS = [
+    "package/debug/**", "package/module/libConfigPusher.so*", "package/lib/libConfigPusher.so*",
+]
 
 
 def merge_job(base, override):
@@ -218,7 +221,7 @@ class LowerCiTest(unittest.TestCase):
         self.assertEqual(build["stage"], "build")
         self.assertIn('build "$ARCH"', "\n".join(build["script"]))
         self.assertIn("build-x64/", build["artifacts"]["paths"])
-        self.assertEqual(build["artifacts"]["exclude"], ["build-x64/**/*.o", "package/debug/**"])
+        self.assertEqual(build["artifacts"]["exclude"], ["build-x64/**/*.o", *RUNTIME_EXCLUSIONS])
         self.assertEqual(tested["stage"], "test")
         self.assertEqual(tested["image"]["docker"]["platform"], "linux/amd64")
         self.assertEqual(tested["image"]["name"], "mskdsp-ci-tools:ubuntu24.04-x64")
@@ -228,12 +231,12 @@ class LowerCiTest(unittest.TestCase):
                          ["package/", "release/x64/", "logs/x64/", "build-x64/Testing/"])
         self.assertEqual(tested["artifacts"]["reports"]["junit"], "logs/x64/ctest.xml")
         self.assertEqual(tested["artifacts"]["when"], "always")
-        self.assertEqual(tested["artifacts"]["exclude"], ["package/debug/**"])
+        self.assertEqual(tested["artifacts"]["exclude"], RUNTIME_EXCLUSIONS)
 
     def test_arm_build_artifacts_keep_runtime_symbols_and_diagnostics(self):
         # 交叉编译直接交付运行文件和符号归档，不再传递测试目录及重复符号。
         artifacts = self.job("build-arm64")["artifacts"]
-        self.assertEqual(artifacts.get("exclude", []), ["package/debug/**"])
+        self.assertEqual(artifacts.get("exclude", []), RUNTIME_EXCLUSIONS)
         self.assertEqual(artifacts["paths"],
                          ["package/", "release/arm64/", "symbols/arm64/", "logs/arm64/"])
         self.assertEqual(artifacts["when"], "always")

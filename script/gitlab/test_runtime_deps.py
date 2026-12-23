@@ -11,6 +11,51 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @unittest.skipUnless(shutil.which("cmake"), "需要 CMake 执行安装脚本契约测试")
 class RuntimeDependenciesTest(unittest.TestCase):
+    # 复用正式安装规则，对比空目录与混有旧模块的目录，确保不清空现场模板及数据库。
+    def test_install_excludes_retired_module_and_preserves_existing_configuration(self):
+        contents = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        cleanup = contents.split("install(CODE [=[", 1)[1].split("]=])", 1)[0]
+        config = contents.split('if(EXISTS "${MSKDSP_CONFIG_TEMPLATE_DIR}"', 1)[1].split("endif()", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            build = source / "build"
+            defaults = source / "package/conf"
+            (defaults / "configPusher").mkdir(parents=True)
+            (defaults / "configPusher/modbus_tcp.jsonc").write_text("old template")
+            (defaults / "configPusher/control_orchestrator.jsonc").write_text("old template")
+            (defaults / "configPusher/independent.jsonc").write_text("retained")
+            (defaults / "module_manager.jsonc").write_text("default")
+            (source / "CMakeLists.txt").write_text(
+                'cmake_minimum_required(VERSION 3.28)\nproject(Installer NONE)\n'
+                'set(MSKDSP_CONFIG_TEMPLATE_DIR "${CMAKE_SOURCE_DIR}/package/conf")\n'
+                'install(CODE [=[' + cleanup + ']=])\n'
+                'if(EXISTS "${MSKDSP_CONFIG_TEMPLATE_DIR}"' + config + 'endif()\n', encoding="utf-8")
+            subprocess.run(["cmake", "-S", str(source), "-B", str(build)], check=True)
+            for upgraded in (False, True):
+                with self.subTest(upgraded=upgraded):
+                    dest = source / ("existing" if upgraded else "fresh")
+                    modules = dest / "module"
+                    conf = dest / "conf"
+                    old = conf / "configPusher/modbus_tcp.jsonc"
+                    if upgraded:
+                        modules.mkdir(parents=True)
+                        (modules / "libConfigPusher.so.0.0.1").write_bytes(b"retired")
+                        (modules / "libConfigPusher.so").symlink_to("libConfigPusher.so.0.0.1")
+                        (modules / "libDataCenter.so").write_bytes(b"active")
+                        old.parent.mkdir(parents=True)
+                        old.write_bytes(b"legacy")
+                        (conf / "config.db").write_bytes(b"site")
+                    subprocess.run(["cmake", "--install", str(build), "--prefix", str(dest)], check=True)
+                    self.assertEqual((conf / "module_manager.jsonc").read_text(), "default")
+                    self.assertEqual((old.parent / "independent.jsonc").read_text(), "retained")
+                    self.assertFalse((old.parent / "control_orchestrator.jsonc").exists())
+                    if upgraded:
+                        self.assertEqual([item.name for item in modules.iterdir()], ["libDataCenter.so"])
+                        self.assertEqual(old.read_bytes(), b"legacy")
+                        self.assertEqual((conf / "config.db").read_bytes(), b"site")
+                    else:
+                        self.assertFalse(old.exists())
+
     def test_standalone_script_initializes_cmake_policies(self):
         contents = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         template = contents.split("set(MSKDSP_INSTALL_SCRIPT_CONTENT [=[", 1)[1].split("]=])", 1)[0]

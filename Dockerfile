@@ -25,5 +25,6 @@ RUN if [ ! -e /usr/share/zoneinfo/Asia/Shanghai ]; then \
     echo 'Asia/Shanghai' > /etc/timezone
 
 ENV LD_LIBRARY_PATH=/opt/mskdsp/lib
+ENV MSKDSP_CONFIG_PUSHER_RETIRED_V1=1
 
 ENTRYPOINT ["./MskDSP"]

@@ -28,8 +28,7 @@ DLT645 模块负责管理 DLT645 协议链路与点表，按设备维度支持�
 - 运行时可通过管理器 `GetRunningModuleInfo` 查询实际地址
 
 ## 配置与数据
-- 配置来源：支持上位机直连下发，也支持由 ConfigPusher 批量下发；后者更适合作为初始化导入方式。
-- 示例文件：`package/conf/configPusher/DLT645.jsonc`（仅示例）。
+- 上位机通过 DLT645 模块的 gRPC 服务配置 MQTT、链路和点表。
 - MQTT 连接参数由 DLT645 在调用 MQTTManager 时携带，配置位于 `dlt645.mqtt`。
 - 当前实现会将已下发的 MQTT/链路/点表配置本地持久化到 `./conf/config.db`，用于模块重启后的自动恢复；配置类 RPC 成功后不会自动启动模块内的链路连接功能，恢复出的链路若满足当前最小可运行条件则仍可能自动进入运行态。
 
@@ -277,7 +276,7 @@ DLT645 会将模块内已生效的配置落盘到工作目录下的 `./conf/conf
 
 ### 文件与策略
 - SQLite 配置项：`DLT645/mqtt`、`DLT645/links`、`DLT645/point_tables`
-- 兼容策略：不再读取旧 `.pb/.tmp/.bak` 配置文件；SQLite 中没有对应配置项时返回空配置，等待上位机或 ConfigPusher 重新下发。
+- 模块不再读取旧 `.pb/.tmp/.bak` 配置文件。SQLite 中没有对应配置项时返回空配置，等待上位机下发。
 - 正常保存：只写 `./conf/config.db`，不再新建或覆盖旧 `.pb` 文件。
 
 ### 保存时机与语义

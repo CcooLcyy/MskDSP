@@ -146,7 +146,6 @@ if(MSKDSP_BUILD_TOOLS)
 endif()
 
 set(MSKDSP_MODULE_TARGETS
-  ConfigPusher
   DataCenter
   IEC61850
   IEC104
@@ -231,20 +230,31 @@ install(CODE [=[
     file(REMOVE ${_mskdsp_legacy_digital_input_libs})
     message(STATUS "已清理旧 DigitalInput 模块库: ${_mskdsp_legacy_digital_input_libs}")
   endif()
+  # 增量构建或原目录安装时只移除退役插件的动态库和版本链接，保留现场配置目录。
+  file(GLOB _mskdsp_retired_libraries LIST_DIRECTORIES false
+       "${_mskdsp_module_install_dir}/libConfigPusher.so*")
+  foreach(_library IN LISTS _mskdsp_retired_libraries)
+    get_filename_component(_filename "${_library}" NAME)
+    if(_filename MATCHES "^libConfigPusher[.]so([.][0-9]+)*$")
+      file(REMOVE "${_library}")
+      message(STATUS "已清理退役的配置下发模块库: ${_filename}")
+    endif()
+  endforeach()
 ]=])
 
 install(TARGETS ${MSKDSP_MODULE_TARGETS}
   LIBRARY DESTINATION module
 )
 
-# 默认输出目录本身就是仓库内的 package/conf；其他交付目录必须显式带上
-# ModuleManager 和 ConfigPusher 的模板，避免 ARM64 包只有二进制而无法启动。
+# 保留独立交付检查使用的原有文件，只排除已退役的业务模板。
 if(EXISTS "${MSKDSP_CONFIG_TEMPLATE_DIR}"
    AND NOT CMAKE_INSTALL_PREFIX STREQUAL "${CMAKE_SOURCE_DIR}/package")
   install(DIRECTORY "${MSKDSP_CONFIG_TEMPLATE_DIR}/"
           DESTINATION conf
           FILES_MATCHING
-          PATTERN "*.jsonc")
+          PATTERN "*.jsonc"
+          PATTERN "modbus_tcp.jsonc" EXCLUDE
+          PATTERN "control_orchestrator.jsonc" EXCLUDE)
 endif()
 
 set(MSKDSP_INSTALL_EXEC_PATHS "$<TARGET_FILE:${PROJECT_NAME}>")

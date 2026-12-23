@@ -30,6 +30,9 @@ class HostedActionsTest(unittest.TestCase):
         self.assertIn('build_lower.sh test "${ARCH}"', scripts)
         self.assertNotIn("cross-build", scripts)
         self.assertIn("tar ", scripts)
+        self.assertNotIn("--exclude='package/configPusher*_test'", scripts)
+        for path in ("module/libConfigPusher.so*", "lib/libConfigPusher.so*"):
+            self.assertIn(f"--exclude='package/{path}'", scripts)
 
     # 只有两架构编译测试和独立检查全部成功后才打包，发布同时依赖双架构包。
     def test_package_and_publish_keep_all_success_gates(self):

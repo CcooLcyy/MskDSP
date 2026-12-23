@@ -63,7 +63,9 @@ jobs:
       - name: 归档已验证交付目录
         run: |
           set -euo pipefail
-          tar --exclude=package/debug -cf "${RUNNER_TEMP}/lower-build-${ARCH}.tar" package "release/${ARCH}"
+          tar --exclude=package/debug \
+            --exclude='package/module/libConfigPusher.so*' --exclude='package/lib/libConfigPusher.so*' \
+            -cf "${RUNNER_TEMP}/lower-build-${ARCH}.tar" package "release/${ARCH}"
       - name: 保存已验证二进制及原始构建身份
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -13,7 +13,7 @@ ModbusRTU 模块负责管理 ModbusRTU 链路与点表，当前同时支持两�
 - `TRANSPORT_SERIAL`：本地串口直连，保留原有直接操作串口能力。
 - `TRANSPORT_MQTT_UART`：通过 `MQTTManager + uartManager` 透传原始 RTU 报文。
 
-控制面支持由上位机直连或 ConfigPusher 通过 gRPC 下发；数据面通过 DataCenter 发布、读取与命令路由完成闭环。实际部署中，ConfigPusher 更适合作为初始化导入方式，运行期也可由上位机直连调整。
+上位机通过模块的 gRPC 接口配置链路和点表。数据发布、读取与命令路由由 DataCenter 负责。
 
 ## 能力清单
 - 主站读取线圈（0x01）与保持寄存器（0x03）。
@@ -33,14 +33,14 @@ ModbusRTU 模块负责管理 ModbusRTU 链路与点表，当前同时支持两�
 - 顶层全局配置提供 `UpdateConfig` 写接口与幂等的 `GetConfig` 回读接口，供上位机做界面回显、配置对账与一致性校验；未配置时返回 `configured=false`。
 
 ## 配置来源
-- 运行时配置既可由上位机直连下发，也可由 ConfigPusher 批量下发；后者更适合作为初始化导入方式。
-- 示例文件：`package/conf/configPusher/modbus_rtu.jsonc`
-- 当存在 `TRANSPORT_MQTT_UART` 链路时，ConfigPusher 会先调用 `UpdateConfig` 下发顶层 `modbus_rtu.mqtt`，再继续下发链路/点表；配置类 RPC 成功后链路仍保持 `STOPPED`，需由上位机显式调用 `StartLink` 启动模块内的链路连接功能。
+- 使用 `TRANSPORT_SERIAL` 时，上位机配置本地串口主站链路和点表。
+- 使用 `TRANSPORT_MQTT_UART` 时，上位机先调用 `UpdateConfig` 保存 MQTT 参数，再配置远端串口主站链路和点表。
+- 配置类 RPC 成功后链路仍保持 `STOPPED`，需由上位机显式调用 `StartLink` 启动模块内的链路连接功能。
 
 ## 配置持久化（当前实现）
 - 当前实现会将已下发的 MQTT/链路/点表配置本地持久化到 `./conf/config.db`，用于模块重启后的自动恢复。
 - SQLite 配置项：`ModbusRTU/mqtt`、`ModbusRTU/links`、`ModbusRTU/point_tables`。
-- 兼容策略：不再读取旧 `.pb/.tmp/.bak` 配置文件；SQLite 中没有对应配置项时返回空配置，等待上位机或 ConfigPusher 重新下发。
+- 模块不再读取旧 `.pb/.tmp/.bak` 配置文件。SQLite 中没有对应配置项时返回空配置，等待上位机下发。
 - 恢复时会重新向 DataCenter 获取/确认 `conn_id`，并同步该链路的 tags 到 DataCenter 连接标签注册表。
 - 恢复期间 `ListLinks` 和 `ListLinkChanges` 返回可选的 `restore_progress`，上位机据此显示处理进度。连接列表整批发布后才开始自动轮询。进度不代表通信状态，详见[协议配置页增量同步](../../../doc/协议配置页增量同步.md)。
 - ModbusRTU 当前采用的“可运行最小条件”为：链路对象状态不是 `PENDING_DELETE`、已经恢复出有效 `conn_id`、点表已成功恢复或下发，且 `TRANSPORT_MQTT_UART` 链路的 MQTT 全局配置也已经恢复或下发成功；若 `address_base=ONE`，点表中还不能存在 `address=0` 的记录。
@@ -229,11 +229,6 @@ ModbusRTU 模块负责管理 ModbusRTU 链路与点表，当前同时支持两�
 说明：
 - 设计文档中的 Topic 关键字拼写固定为 `transparant`，实现保持一致。
 - MQTT UART 路径对 ModbusRTU 只做原始 RTU 报文透传，不做 645 式档案管理。
-
-## 示例
-完整示例见 `package/conf/configPusher/modbus_rtu.jsonc`，其中包含：
-- 一个 `TRANSPORT_SERIAL` 本地串口主站示例。
-- 一个 `TRANSPORT_MQTT_UART` 远端串口主站示例。
 
 ## 集成说明
 涉及上位机页面结构、控件布局、参数校验与操作流程的统一说明，见 `doc/上位机设计指导.md`。本模块集成时需额外注意以下事实约束：
