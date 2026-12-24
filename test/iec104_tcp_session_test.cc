@@ -21,6 +21,21 @@
 #include "IEC104TcpSession.h"
 #include "ThreadUtil.hpp"
 
+namespace IEC104 {
+// 仅在测试中分开取号和提交，确定性模拟某个写者被调度器挂起。
+class FrameCaptureTestPeer {
+public:
+  static bool Allocated(const FrameCapture& capture) { return capture.slots_ != nullptr; }
+  static std::atomic_flag& Writing(FrameCapture& capture, uint64_t sequence) {
+    return capture.slots_[sequence % capture.capacity_].writing;
+  }
+  static uint64_t Reserve(FrameCapture& capture) { return capture.latest_.fetch_add(1) + 1; }
+  static void Commit(FrameCapture& capture, uint64_t sequence, uint8_t byte) {
+    capture.commit(sequence, capture, IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 1>{byte}, {});
+  }
+};
+}  // namespace IEC104
+
 namespace {
 using tcp = boost::asio::ip::tcp;
 
@@ -354,7 +369,9 @@ TEST(IEC104TcpSessionTest, ConnectionStateCallbackTracksStartAndStop) {
 
 // 验证会话采集完整收发 APDU，断开后仍能通过原订阅接收重建会话的报文。
 TEST(IEC104TcpSessionTest, CapturesApduAndPersistsSubscriptionAcrossSessions) {
-  auto capture = std::make_shared<IEC104::FrameCapture>();
+  auto all = std::make_shared<IEC104::FrameCapture>(std::chrono::seconds(12));
+  auto allSubscription = all->Subscribe();
+  auto capture = std::make_shared<IEC104::FrameCapture>(all, 42, "frame-monitor");
   auto subscription = capture->Subscribe();
   auto anotherCapture = std::make_shared<IEC104::FrameCapture>();
   auto otherSubscription = anotherCapture->Subscribe();
@@ -389,6 +406,15 @@ TEST(IEC104TcpSessionTest, CapturesApduAndPersistsSubscriptionAcrossSessions) {
     ASSERT_TRUE(disconnected);
     EXPECT_EQ(disconnected->kind(), IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED);
     EXPECT_FALSE(subscription->Read(stopWaiting));
+    for (const auto* original : {&*rx, &*tx, &*disconnected}) {
+      auto aggregate = allSubscription->Read(stopWaiting);
+      ASSERT_TRUE(aggregate);
+      EXPECT_EQ(aggregate->conn_id(), 42u);
+      EXPECT_EQ(aggregate->conn_name(), "frame-monitor");
+      EXPECT_EQ(aggregate->kind(), original->kind());
+      EXPECT_EQ(aggregate->apdu(), original->apdu());
+    }
+    EXPECT_FALSE(allSubscription->Read(stopWaiting));
   }
 
   auto otherRx = otherSubscription->Read([] { return true; });
@@ -450,6 +476,193 @@ TEST(IEC104TcpSessionTest, FrameCaptureReportsOnlyOverwrittenFramesForSlowReader
   }
   EXPECT_FALSE(slow->Read(stopWaiting));
   EXPECT_FALSE(fast->Read(stopWaiting));
+}
+
+// 验证切换旧单连接订阅时，只在最后一个读者退出后释放缓冲，不影响全连接流。
+TEST(IEC104TcpSessionTest, SingleLinkCaptureReleasesStorageOnLastReader) {
+  using Peer = IEC104::FrameCaptureTestPeer;
+  auto all = std::make_shared<IEC104::FrameCapture>(IEC104::FrameCapture::kResumeWindow);
+  auto aggregate = all->Subscribe();
+  auto capture = std::make_shared<IEC104::FrameCapture>(all, 5, "single");
+  EXPECT_FALSE(Peer::Allocated(*capture));
+  for (uint8_t i : {1, 2}) {
+    auto first = capture->Subscribe();
+    auto second = capture->Subscribe();
+    ASSERT_TRUE(Peer::Allocated(*capture));
+    first.reset();
+    EXPECT_TRUE(Peer::Allocated(*capture));
+    EXPECT_FALSE(second->Read([] { return true; }));
+    capture->Publish(IEC104Proto::FRAME_EVENT_KIND_TX, std::array<uint8_t, 1>{i});
+    ASSERT_TRUE(second->Read([] { return true; }));
+    second.reset();
+    EXPECT_FALSE(Peer::Allocated(*capture));
+    auto event = aggregate->Read([] { return true; });
+    ASSERT_TRUE(event);
+    EXPECT_EQ(event->apdu(), std::string(1, static_cast<char>(i)));
+    EXPECT_EQ(event->sequence(), i);
+  }
+}
+
+// 验证晚提交的写者不会导致提前报缺口，跨环回后也不会覆盖新记录。
+TEST(IEC104TcpSessionTest, FrameCaptureWaitsForPendingTicketsAndIgnoresLateWrites) {
+  using Peer = IEC104::FrameCaptureTestPeer;
+  auto capture = std::make_shared<IEC104::FrameCapture>();
+  auto sub = capture->Subscribe();
+  const auto stop = [] { return true; };
+  const auto first = Peer::Reserve(*capture);
+  Peer::Commit(*capture, Peer::Reserve(*capture), 2);
+  EXPECT_FALSE(sub->Read(stop));
+  Peer::Commit(*capture, first, 1);
+  for (char expected : {1, 2}) {
+    auto event = sub->Read(stop);
+    ASSERT_TRUE(event);
+    EXPECT_EQ(event->apdu(), std::string(1, expected));
+  }
+  const auto stale = Peer::Reserve(*capture);
+  for (size_t i = 0; i < IEC104::FrameCapture::kQueueCapacity; ++i) {
+    Peer::Commit(*capture, Peer::Reserve(*capture), 3);
+  }
+  Peer::Commit(*capture, stale, 4);
+  auto gap = sub->Read(stop);
+  ASSERT_TRUE(gap);
+  EXPECT_EQ(gap->dropped_count(), 1u);
+  for (size_t i = 0; i < IEC104::FrameCapture::kQueueCapacity; ++i) {
+    auto event = sub->Read(stop);
+    ASSERT_TRUE(event);
+    EXPECT_EQ(event->apdu(), std::string(1, char(3)));
+  }
+}
+
+// 验证全量订阅短时断开保留记录，超出容量按全局序号精确报告，首次订阅跳过旧数据。
+TEST(IEC104TcpSessionTest, AllFramesResumesAfterGapAndNewReadersStartAtHighWater) {
+  auto all = std::make_shared<IEC104::FrameCapture>(std::chrono::seconds(12));
+  auto link = std::make_shared<IEC104::FrameCapture>(all, 7, "link");
+  EXPECT_FALSE(link->HasSubscribers());
+  auto sub = all->Subscribe();
+  auto ready = sub->Ready();
+  ASSERT_FALSE(ready.capture_id().empty());
+  sub.reset();
+  EXPECT_TRUE(link->HasSubscribers());
+  const std::array<uint8_t, 257> fullApdu{0x68, 0xff};
+  for (size_t i = 0; i < IEC104::FrameCapture::kAllQueueCapacity + 3; ++i) {
+    link->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, fullApdu);
+  }
+  auto resumed = all->Subscribe(ready.capture_id(), ready.sequence());
+  ASSERT_TRUE(resumed);
+  EXPECT_EQ(resumed->Ready().sequence(), ready.sequence());
+  auto gap = resumed->Read([] { return true; });
+  ASSERT_TRUE(gap);
+  EXPECT_EQ(gap->kind(), IEC104Proto::FRAME_EVENT_KIND_DROPPED);
+  EXPECT_EQ(gap->dropped_count(), 3u);
+  EXPECT_EQ(gap->sequence(), ready.sequence() + 3);
+  EXPECT_TRUE(gap->conn_name().empty());
+  EXPECT_EQ(gap->conn_id(), 0u);
+  auto frame = resumed->Read([] { return true; });
+  ASSERT_TRUE(frame);
+  EXPECT_EQ(frame->sequence(), gap->sequence() + 1);
+  EXPECT_EQ(frame->conn_id(), 7u);
+  EXPECT_EQ(frame->apdu(), std::string(fullApdu.begin(), fullApdu.end()));
+  for (const auto& id : {std::string(), std::string("expired")}) {
+    auto fresh = all->Subscribe(id, 0);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->Ready().capture_id(), ready.capture_id());
+    EXPECT_EQ(fresh->Ready().sequence(), ready.sequence() + IEC104::FrameCapture::kAllQueueCapacity + 3);
+    EXPECT_FALSE(fresh->Read([] { return true; }));
+  }
+}
+
+// 验证并发链路写满一圈后每条记录仍完整，按采集序号只出现一次。
+TEST(IEC104TcpSessionTest, ConcurrentFramePublishersPreservePerLinkOrderAndBytes) {
+  auto all = std::make_shared<IEC104::FrameCapture>(std::chrono::seconds(12));
+  auto sub = all->Subscribe();
+  const auto startSequence = sub->Ready().sequence();
+  constexpr size_t kWriters = 4;
+  constexpr size_t kCount = IEC104::FrameCapture::kAllQueueCapacity / kWriters;
+  std::array<std::jthread, kWriters> writers;
+  for (size_t i = 0; i < writers.size(); ++i) {
+    writers[i] = ModuleManager::StartModuleThread(IEC104LibInfo.LIB_NAME, [all, i] {
+      auto link = std::make_shared<IEC104::FrameCapture>(all, i + 1, std::to_string(i));
+      for (size_t j = 0; j < kCount; ++j) {
+        link->Publish(IEC104Proto::FRAME_EVENT_KIND_TX,
+                      std::array<uint8_t, 3>{static_cast<uint8_t>(i), static_cast<uint8_t>(j >> 8), static_cast<uint8_t>(j)});
+      }
+    });
+  }
+  std::array<size_t, kWriters> seen{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (size_t n = 0; n < kCount * kWriters; ++n) {
+    auto event = sub->Read([&] { return std::chrono::steady_clock::now() >= deadline; });
+    ASSERT_TRUE(event);
+    ASSERT_EQ(event->kind(), IEC104Proto::FRAME_EVENT_KIND_TX);
+    EXPECT_EQ(event->sequence(), startSequence + n + 1);
+    const auto i = event->conn_id() - 1;
+    ASSERT_LT(i, kWriters);
+    const size_t j = seen[i]++;
+    EXPECT_EQ(event->conn_name(), std::to_string(i));
+    EXPECT_EQ(event->apdu(), (std::string{static_cast<char>(i), static_cast<char>(j >> 8), static_cast<char>(j)}));
+  }
+  for (const auto count : seen) EXPECT_EQ(count, kCount);
+}
+
+// 验证续传期结束后停止采集，旧实例游标不能读取上一次采集的记录。
+TEST(IEC104TcpSessionTest, ExpiredCaptureRestartsWithANewIdentity) {
+  auto all = std::make_shared<IEC104::FrameCapture>(std::chrono::milliseconds::zero());
+  auto sub = all->Subscribe();
+  auto ready = sub->Ready();
+  all->Publish(IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED);
+  sub.reset();
+  EXPECT_FALSE(all->HasSubscribers());
+  all->Publish(IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED);
+  auto next = all->Subscribe(ready.capture_id(), ready.sequence());
+  ASSERT_TRUE(next);
+  EXPECT_NE(next->Ready().capture_id(), ready.capture_id());
+  EXPECT_EQ(next->Ready().sequence(), ready.sequence() + 1);
+  EXPECT_FALSE(all->Subscribe(next->Ready().capture_id(), ready.sequence()));
+  EXPECT_FALSE(next->Read([] { return true; }));
+}
+
+// 验证写者占用整圈前的同一槽位时，末帧的入口缺口会独立报告且不会重复。
+TEST(IEC104TcpSessionTest, BusySlotReportsLastMissEvenWhenPreviousWriterResumesLate) {
+  using Peer = IEC104::FrameCaptureTestPeer;
+  auto all = std::make_shared<IEC104::FrameCapture>(IEC104::FrameCapture::kResumeWindow);
+  auto slow = all->Subscribe();
+  const auto paused = Peer::Reserve(*all);
+  auto& writing = Peer::Writing(*all, paused);
+  ASSERT_FALSE(writing.test_and_set());
+  for (size_t i = 1; i < IEC104::FrameCapture::kAllQueueCapacity; ++i) {
+    all->Publish(IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED);
+  }
+  auto fresh = all->Subscribe();
+  const auto cursor = fresh->Ready().sequence();
+  all->Publish(IEC104Proto::FRAME_EVENT_KIND_TX, std::array<uint8_t, 1>{1});
+  writing.clear();
+  Peer::Commit(*all, paused, 2);
+  auto lost = fresh->Read([] { return true; });
+  ASSERT_TRUE(lost);
+  EXPECT_EQ(lost->kind(), IEC104Proto::FRAME_EVENT_KIND_DROPPED);
+  EXPECT_EQ(lost->dropped_count(), 1u);
+  EXPECT_EQ(lost->sequence(), cursor + 1);
+  EXPECT_EQ(lost->detail(), "监看采集入口溢出");
+  EXPECT_FALSE(fresh->Read([] { return true; }));
+  auto overwritten = slow->Read([] { return true; });
+  ASSERT_TRUE(overwritten);
+  EXPECT_EQ(overwritten->sequence(), paused);
+  EXPECT_EQ(overwritten->detail(), "监看缓冲已覆盖");
+}
+
+// 验证入口无法存入的末条记录独立报告，不依赖后续正常流量才能发现缺口。
+TEST(IEC104TcpSessionTest, AllFramesReportsFinalRejectedRecordWithoutFurtherTraffic) {
+  auto all = std::make_shared<IEC104::FrameCapture>(IEC104::FrameCapture::kResumeWindow);
+  auto sub = all->Subscribe();
+  const auto first = sub->Ready().sequence();
+  all->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 258>{});
+  auto gap = sub->Read([] { return true; });
+  ASSERT_TRUE(gap);
+  EXPECT_EQ(gap->kind(), IEC104Proto::FRAME_EVENT_KIND_DROPPED);
+  EXPECT_EQ(gap->dropped_count(), 1u);
+  EXPECT_EQ(gap->sequence(), first + 1);
+  EXPECT_FALSE(gap->detail().empty());
+  EXPECT_FALSE(sub->Read([] { return true; }));
 }
 
 // 验证 t3 发送 TESTFR_ACT 后，未收到 TESTFR_CON 会在下一次 t3 超时时关闭会话并回调断开状态。

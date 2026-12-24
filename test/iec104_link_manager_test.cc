@@ -534,6 +534,8 @@ TEST(IEC104LinkManagerTest, RenameLinkKeepsConnIdAndMovesPointTable) {
   ASSERT_TRUE(mgr.SetSimulationPeriodicReport(periodic, &periodicStatus).ok());
 
   IEC104Proto::LinkInfo renamed;
+  auto aggregate = mgr.AllFrameCapture()->Subscribe();
+  ASSERT_TRUE(aggregate);
   ASSERT_TRUE(mgr.RenameLink("conn-old", "conn-new", &renamed).ok());
   EXPECT_FALSE(oldCapture->Subscribe());
   std::shared_ptr<IEC104::FrameCapture> newCapture;
@@ -543,6 +545,10 @@ TEST(IEC104LinkManagerTest, RenameLinkKeepsConnIdAndMovesPointTable) {
   newCapture->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 2>{0x68, 0x00});
   EXPECT_FALSE(oldSubscription->Read([] { return true; }));
   EXPECT_TRUE(newSubscription->Read([] { return true; }));
+  auto renamedFrame = aggregate->Read([] { return true; });
+  ASSERT_TRUE(renamedFrame);
+  EXPECT_EQ(renamedFrame->conn_name(), "conn-new");
+  EXPECT_EQ(renamedFrame->conn_id(), created.conn_id());
   EXPECT_EQ(renamed.conn_id(), created.conn_id());
   EXPECT_EQ(renamed.config().conn_name(), "conn-new");
   ASSERT_TRUE(mgr.GetSimulationPeriodicStatus("conn-new", &periodicStatus).ok());

@@ -45,6 +45,7 @@ TEST(IEC104GrpcServiceTest, RejectsWhenModuleNotReady) {
   st = service.QuerySoe(&ctx, &soeReq, &soeResp);
   EXPECT_EQ(st.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
   EXPECT_EQ(service.SubscribeFrames(&ctx, nullptr, nullptr).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  EXPECT_EQ(service.SubscribeAllFrames(&ctx, nullptr, nullptr).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
   IEC104Proto::SimulationPeriodicReportRequest periodicReq;
   IEC104Proto::SimulationPeriodicStatus periodicResp;
   EXPECT_EQ(service.SetSimulationPeriodicReport(&ctx, &periodicReq, &periodicResp).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
@@ -72,6 +73,7 @@ TEST(IEC104GrpcServiceTest, RejectsNullRequestOrResponse) {
   st = service.QuerySoe(&ctx, nullptr, nullptr);
   EXPECT_EQ(st.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(service.SubscribeFrames(&ctx, nullptr, nullptr).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(service.SubscribeAllFrames(&ctx, nullptr, nullptr).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(service.SetSimulationPeriodicReport(&ctx, nullptr, nullptr).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(service.GetSimulationPeriodicStatus(&ctx, nullptr, nullptr).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
@@ -106,7 +108,110 @@ TEST(IEC104GrpcServiceTest, DelegatesToLinkManager) {
   EXPECT_EQ(st.error_code(), grpc::StatusCode::NOT_FOUND);
 }
 
-// 验证已配置的停止态连接可建立订阅，超过服务上限时拒绝新订阅并可停止所有订阅。
+// 验证全量流覆盖后续新增连接，续传后的空闲心跳不占序号、不进入单连接流。
+TEST(IEC104GrpcServiceTest, AllFramesIncludesFutureLinksAndResumesFromStoredCursor) {
+  FakeDataCenterState state;
+  IEC104Module module;
+  module.linkManager().setDataCenterStub(MakeStub(&state));
+  IEC104Service service;
+  service.getIEC104(&module);
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_TRUE(server);
+  auto stub = IEC104Proto::IEC104Service::NewStub(server->InProcessChannel(grpc::ChannelArguments{}));
+  grpc::ClientContext first;
+  first.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  IEC104Proto::SubscribeAllFramesRequest request;
+  auto reader = stub->SubscribeAllFrames(&first, request);
+  IEC104Proto::FrameEvent ready;
+  ASSERT_TRUE(reader->Read(&ready));
+  EXPECT_EQ(ready.kind(), IEC104Proto::FRAME_EVENT_KIND_READY);
+  ASSERT_FALSE(ready.capture_id().empty());
+  EXPECT_TRUE(ready.conn_name().empty());
+  EXPECT_EQ(ready.conn_id(), 0u);
+  grpc::ClientContext future;
+  future.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  IEC104Proto::SubscribeAllFramesRequest badCursor;
+  badCursor.set_capture_id(ready.capture_id());
+  badCursor.set_after_sequence(ready.sequence() + 1);
+  auto rejected = stub->SubscribeAllFrames(&future, badCursor);
+  IEC104Proto::FrameEvent ignored;
+  EXPECT_FALSE(rejected->Read(&ignored));
+  EXPECT_EQ(rejected->Finish().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+
+  std::array<uint32_t, 2> ids{};
+  for (size_t i = 0; i < ids.size(); ++i) {
+    IEC104Proto::UpsertLinkRequest upsert;
+    auto* config = upsert.mutable_config();
+    config->set_conn_name("new-link-" + std::to_string(i));
+    config->set_role(IEC104Proto::ROLE_CLIENT);
+    config->set_ca(1);
+    config->mutable_remote()->set_ip("127.0.0.1");
+    config->mutable_remote()->set_port(2404);
+    IEC104Proto::LinkInfo info;
+    ASSERT_TRUE(module.linkManager().UpsertLink(upsert, &info).ok());
+    ids[i] = info.conn_id();
+    std::shared_ptr<IEC104::FrameCapture> capture;
+    ASSERT_TRUE(module.linkManager().GetFrameCapture(config->conn_name(), capture).ok());
+    ASSERT_TRUE(capture->HasSubscribers());
+    capture->Publish(IEC104Proto::FRAME_EVENT_KIND_RX, std::array<uint8_t, 2>{0x68, static_cast<uint8_t>(i)});
+    IEC104Proto::FrameEvent event;
+    ASSERT_TRUE(reader->Read(&event));
+    EXPECT_EQ(event.kind(), IEC104Proto::FRAME_EVENT_KIND_RX);
+    EXPECT_EQ(event.sequence(), ready.sequence() + i + 1);
+    EXPECT_EQ(event.conn_id(), ids[i]);
+    EXPECT_EQ(event.conn_name(), config->conn_name());
+    EXPECT_EQ(event.apdu(), (std::string{char(0x68), static_cast<char>(i)}));
+  }
+  EXPECT_NE(ids[0], ids[1]);
+  first.TryCancel();
+  EXPECT_EQ(reader->Finish().error_code(), grpc::StatusCode::CANCELLED);
+
+  grpc::ClientContext legacyContext;
+  legacyContext.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(8));
+  IEC104Proto::SubscribeFramesRequest legacyRequest;
+  legacyRequest.set_conn_name("new-link-1");
+  auto legacy = stub->SubscribeFrames(&legacyContext, legacyRequest);
+  IEC104Proto::FrameEvent event;
+  ASSERT_TRUE(legacy->Read(&event));
+  ASSERT_EQ(event.kind(), IEC104Proto::FRAME_EVENT_KIND_READY);
+
+  grpc::ClientContext second;
+  second.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(8));
+  request.set_capture_id(ready.capture_id());
+  request.set_after_sequence(ready.sequence() + 1);
+  auto resumed = stub->SubscribeAllFrames(&second, request);
+  ASSERT_TRUE(resumed->Read(&event));
+  EXPECT_EQ(event.kind(), IEC104Proto::FRAME_EVENT_KIND_READY);
+  EXPECT_EQ(event.capture_id(), ready.capture_id());
+  EXPECT_EQ(event.sequence(), request.after_sequence());
+  ASSERT_TRUE(resumed->Read(&event));
+  EXPECT_EQ(event.sequence(), ready.sequence() + 2);
+  EXPECT_EQ(event.conn_id(), ids[1]);
+  ASSERT_TRUE(resumed->Read(&event));
+  ASSERT_EQ(event.kind(), IEC104Proto::FRAME_EVENT_KIND_HEARTBEAT);
+  EXPECT_GT(event.timestamp_ms(), 0);
+  EXPECT_EQ(event.sequence(), 0u);
+  EXPECT_EQ(event.conn_id(), 0u);
+  EXPECT_TRUE(event.conn_name().empty());
+  EXPECT_TRUE(event.apdu().empty());
+  std::shared_ptr<IEC104::FrameCapture> capture;
+  ASSERT_TRUE(module.linkManager().GetFrameCapture(legacyRequest.conn_name(), capture).ok());
+  capture->Publish(IEC104Proto::FRAME_EVENT_KIND_TX, std::array<uint8_t, 2>{0x68, 0x02});
+  ASSERT_TRUE(resumed->Read(&event));
+  EXPECT_EQ(event.kind(), IEC104Proto::FRAME_EVENT_KIND_TX);
+  EXPECT_EQ(event.sequence(), ready.sequence() + 3);
+  ASSERT_TRUE(legacy->Read(&event));
+  EXPECT_EQ(event.kind(), IEC104Proto::FRAME_EVENT_KIND_TX);
+  service.StopFrameSubscriptions();
+  EXPECT_FALSE(legacy->Read(&event));
+  EXPECT_EQ(legacy->Finish().error_code(), grpc::StatusCode::CANCELLED);
+  EXPECT_FALSE(resumed->Read(&event));
+  EXPECT_EQ(resumed->Finish().error_code(), grpc::StatusCode::CANCELLED);
+}
+
+// 验证已配置的停止态连接可建立订阅，新旧接口共享服务上限并可停止所有订阅。
 TEST(IEC104GrpcServiceTest, FrameSubscriptionReadyLimitAndShutdown) {
   FakeDataCenterState state;
   IEC104Module module;
@@ -158,6 +263,11 @@ TEST(IEC104GrpcServiceTest, FrameSubscriptionReadyLimitAndShutdown) {
   auto excess = stub->SubscribeFrames(&excessContext, request);
   EXPECT_FALSE(excess->Read(&event));
   EXPECT_EQ(excess->Finish().error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+  grpc::ClientContext allContext;
+  allContext.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  auto all = stub->SubscribeAllFrames(&allContext, IEC104Proto::SubscribeAllFramesRequest{});
+  EXPECT_FALSE(all->Read(&event));
+  EXPECT_EQ(all->Finish().error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
 
   service.StopFrameSubscriptions();
   for (const auto& reader : readers) {

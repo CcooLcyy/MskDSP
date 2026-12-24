@@ -18,6 +18,8 @@ public:
   void StopFrameSubscriptions();
   grpc::Status SubscribeFrames(grpc::ServerContext *context, const IEC104Proto::SubscribeFramesRequest *request,
                                grpc::ServerWriter<IEC104Proto::FrameEvent> *writer) override;
+  grpc::Status SubscribeAllFrames(grpc::ServerContext *context, const IEC104Proto::SubscribeAllFramesRequest *request,
+                                  grpc::ServerWriter<IEC104Proto::FrameEvent> *writer) override;
   grpc::Status UpsertLink(grpc::ServerContext *context, const IEC104Proto::UpsertLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status RenameLink(grpc::ServerContext *context, const IEC104Proto::RenameLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status GetLink(grpc::ServerContext *context, const IEC104Proto::GetLinkRequest *request, IEC104Proto::LinkInfo *response) override;
@@ -40,6 +42,9 @@ public:
   grpc::Status GetSimulationPeriodicStatus(grpc::ServerContext *context, const IEC104Proto::SimulationRequest *request, IEC104Proto::SimulationPeriodicStatus *response) override;
 
 private:
+  grpc::Status streamFrames(grpc::ServerContext *context, grpc::ServerWriter<IEC104Proto::FrameEvent> *writer,
+                            const std::shared_ptr<FrameCapture>& capture, const std::string& connName,
+                            const IEC104Proto::SubscribeAllFramesRequest *all);
   grpc::Status readLinks(IEC104Proto::ListLinksResponse *response);
   mskdsp::display::LinkSnapshots<IEC104Proto::LinkInfo> linkSnapshots_;
   IEC104 *iec104_{nullptr};

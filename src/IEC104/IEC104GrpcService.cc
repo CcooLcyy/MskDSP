@@ -1,6 +1,9 @@
 #include "IEC104GrpcService.h"
 
+#include <chrono>
+#include <functional>
 #include <memory>
+#include <new>
 
 #include <grpcpp/support/sync_stream.h>
 
@@ -53,6 +56,25 @@ grpc::Status IEC104GrpcServiceImpl::SubscribeFrames(
   if (!status.ok()) {
     return status;
   }
+  return streamFrames(context, writer, capture, connName, nullptr);
+}
+
+grpc::Status IEC104GrpcServiceImpl::SubscribeAllFrames(
+    grpc::ServerContext *context, const IEC104Proto::SubscribeAllFramesRequest *request,
+    grpc::ServerWriter<IEC104Proto::FrameEvent> *writer) {
+  if (!iec104_) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
+  }
+  if (!context || !request || !writer) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "全连接报文订阅请求或响应为空");
+  }
+  return streamFrames(context, writer, iec104_->linkManager().AllFrameCapture(), "全部连接", request);
+}
+
+grpc::Status IEC104GrpcServiceImpl::streamFrames(
+    grpc::ServerContext *context, grpc::ServerWriter<IEC104Proto::FrameEvent> *writer,
+    const std::shared_ptr<FrameCapture>& capture, const std::string& connName,
+    const IEC104Proto::SubscribeAllFramesRequest *all) {
   constexpr std::size_t kMaxSubscriptions = 4;
   {
     std::lock_guard lock(frameSubscriptionMutex_);
@@ -71,25 +93,44 @@ grpc::Status IEC104GrpcServiceImpl::SubscribeFrames(
   };
   const std::unique_ptr<grpc::ServerContext, decltype(unregister)> registration(context, unregister);
 
-  auto subscription = capture->Subscribe();
+  std::unique_ptr<FrameCapture::Subscription> subscription;
+  try {
+    subscription = all ? capture->Subscribe(all->capture_id(), all->after_sequence()) : capture->Subscribe();
+  } catch (const std::bad_alloc&) {
+    LOG_ERROR("IEC104 监看缓冲分配失败: 连接={}", connName);
+    return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "无法分配报文监看缓冲");
+  }
   if (!subscription) {
+    if (all) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "报文续传游标不在当前采集实例范围内");
+    }
     return grpc::Status(grpc::StatusCode::NOT_FOUND, "报文订阅对应的连接已删除或改名");
   }
 
-  LOG_INFO("IEC104 报文订阅已建立: conn_name={}", connName);
-  IEC104Proto::FrameEvent ready;
-  ready.set_conn_name(connName);
-  ready.set_timestamp_ms(FrameCapture::TimestampMs());
-  ready.set_kind(IEC104Proto::FRAME_EVENT_KIND_READY);
+  const auto ready = subscription->Ready();
+  LOG_INFO("IEC104 报文订阅已建立: 连接={}, 采集实例={}, 起始游标={}", connName, ready.capture_id(), ready.sequence());
   const auto cancelled = [context] { return context->IsCancelled(); };
 
   if (writer->Write(ready)) {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point nextHeartbeat;
+    const std::function<bool()> stopWaiting = [&] {
+      return cancelled() || (all && Clock::now() >= nextHeartbeat);
+    };
     while (!cancelled()) {
-      auto event = subscription->Read(cancelled);
-      if (!event) {
-        break;
+      if (all) {
+        nextHeartbeat = Clock::now() + std::chrono::seconds(3);
       }
-      event->set_conn_name(connName);
+      auto event = subscription->Read(stopWaiting);
+      if (!event) {
+        if (!all || cancelled() || Clock::now() < nextHeartbeat) {
+          break;
+        }
+        // 仅在全量监看流空闲时发心跳，不写采集环、不消耗序号。
+        event.emplace();
+        event->set_kind(IEC104Proto::FRAME_EVENT_KIND_HEARTBEAT);
+        event->set_timestamp_ms(FrameCapture::TimestampMs());
+      }
       if (!writer->Write(*event)) {
         break;
       }

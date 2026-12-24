@@ -46,6 +46,7 @@ public:
   grpc::Status RenameLink(const std::string &oldConnName, const std::string &newConnName, IEC104Proto::LinkInfo *out);
   grpc::Status GetLink(const std::string &connName, IEC104Proto::LinkInfo *out) const;
   grpc::Status GetFrameCapture(const std::string &connName, std::shared_ptr<FrameCapture>& out) const;
+  std::shared_ptr<FrameCapture> AllFrameCapture() const { return allFrameCapture_; }
   grpc::Status ListLinks(IEC104Proto::ListLinksResponse *out) const;
   grpc::Status StartLink(const std::string &connName);
   grpc::Status StopLink(const std::string &connName);
@@ -123,7 +124,7 @@ private:
     // 配置切换后需主动恢复的点；每次激活取最新快照，后续点表更新过滤已删除或非上报点。
     std::unordered_set<std::string> fixedRefreshTags;
 
-    std::shared_ptr<FrameCapture> frameCapture = std::make_shared<FrameCapture>();
+    std::shared_ptr<FrameCapture> frameCapture;
     std::unique_ptr<TcpLink> transport;
 
     std::shared_ptr<grpc::ClientContext> dcSubscribeContext;
@@ -231,6 +232,8 @@ private:
   std::jthread simulationPeriodicThread_;
   // 必须晚于运行中链路析构，避免会话关闭回调访问已释放的 SOE 存储。
   std::unique_ptr<IEC104SoeStore> soeStore_;
+  // 全量订阅跨连接创建、改名、删除和配置重载，不随某一条传输链路销毁。
+  const std::shared_ptr<FrameCapture> allFrameCapture_ = std::make_shared<FrameCapture>(FrameCapture::kResumeWindow);
   std::unordered_map<std::string, LinkRuntime> linksByName_;
   // 记录 ROLE_SERVER 链路配置的监听端点（含进行中的 UpsertLink 创建）；
   // 仅用于配置索引与恢复，不代表端点当前已成功监听。

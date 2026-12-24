@@ -584,6 +584,7 @@ void LinkManager::loadPersistedConfig(std::string_view trigger) {
       runtime.soeReplayGeneration = 1;
     }
     runtime.connId = connInfo.conn_id();
+    runtime.frameCapture = std::make_shared<FrameCapture>(allFrameCapture_, runtime.connId, connName);
     runtime.state = persisted.pending_delete() ? IEC104Proto::LINK_STATE_PENDING_DELETE : IEC104Proto::LINK_STATE_STOPPED;
     runtime.lastError.clear();
     runtime.lastReportedByTag.clear();
@@ -946,6 +947,7 @@ grpc::Status LinkManager::UpsertLink(const IEC104Proto::UpsertLinkRequest &reque
       }
     } else {
       it->second.connId = connInfo.conn_id();
+      it->second.frameCapture = std::make_shared<FrameCapture>(allFrameCapture_, it->second.connId, connName);
       it->second.state = IEC104Proto::LINK_STATE_STOPPED;
       it->second.connectionState = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
       it->second.lastError.clear();
@@ -1132,7 +1134,7 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
       return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "conn_name 已存在");
     }
 
-    auto newFrameCapture = std::make_shared<FrameCapture>();
+    auto newFrameCapture = std::make_shared<FrameCapture>(allFrameCapture_, connInfo.conn_id(), newConnName);
     auto linkNode = linksByName_.extract(oldConnName);
     linkNode.key() = newConnName;
     linkNode.mapped().config.set_conn_name(newConnName);
