@@ -86,7 +86,9 @@ grpc::Status WriteEncrypted(const BackupIdentity &id, const Snapshot &snapshot, 
   header.set_nonce(nonce.data(), nonce.size());
   header.set_sha256(snapshot.sha256);
   header.set_byte_count(snapshot.payload.size());
-  header.set_schema_version(1);
+  header.set_schema_version(snapshot.schema_version);
+  header.set_address_state(snapshot.address_state);
+  header.set_device_state(snapshot.device_state);
   header.set_section_count(snapshot.section_count);
   rpc::BackupFrame frame;
   if (!header.SerializeToString(frame.mutable_header()) || frame.header().size() > kHeaderBytes)
@@ -128,7 +130,7 @@ grpc::Status ReadRestore(const BackupIdentity &id, const FrameSource &read,
       header->restore().target_device_id() != id.device_id || !header->base_id().empty() ||
       header->source_sn().empty() || header->source_sn().size() > 128 ||
       header->target_sn().empty() || header->target_sn().size() > 128 ||
-      header->nonce().size() != kNonce || header->schema_version() != 1 ||
+      header->nonce().size() != kNonce || (header->schema_version() != 1 && header->schema_version() != 2) ||
       header->sha256().size() != 64 || header->byte_count() == 0 || header->byte_count() > kMaxSnapshotBytes)
     return InvalidPackage();
   Key key;

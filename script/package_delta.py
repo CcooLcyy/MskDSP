@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import gzip
+import io
 from pathlib import Path
 import shutil
 import sys
 import tarfile
 import tempfile
 from typing import BinaryIO, Iterator
+import zipfile
 import zlib
 
 
@@ -110,14 +113,49 @@ def indexed_header(header: bytes, lengths: list[int]) -> bytes:
     return header
 
 
+def trust_checks(path: Path) -> bytes:
+    """从独立更新助手复用已验证的权限检查，禁止把更新、回退或提权入口带入采集器。"""
+    source = path.read_text(encoding='utf-8')
+    required = {'TrustCheckError', 'require_no_acl', 'check_identity_sources', 'verify_root_group', 'source_signature'}
+    parts = ['import os, re, stat, subprocess, time', 'from pathlib import Path']
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in required:
+            required.remove(node.name)
+            parts.append(ast.get_source_segment(source, node))
+    if required:
+        raise ValueError('缺少宿主机权限检查，不能封装纵密采集器')
+    return ('\n\n'.join(parts) + '\n').encode('utf-8')
+
+
+def collector_archive(directory: Path) -> bytes:
+    """只收录固定程序文件。排除本机授权、临时数据和 Python 缓存。"""
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as archive:
+        sources = {'__main__.py': (directory / '__main__.py').read_bytes(), 'update/__init__.py': b'',
+                   'update/lower_update_task.py': trust_checks(directory.parent / 'update/lower_update_task.py')}
+        for name in ('__init__.py', 'host.py', 'protocol.py', 'service.py', 'install.py'):
+            sources['vertical_backup/' + name] = (directory / name).read_bytes()
+        for target, source in sources.items():
+            compile(source, target, 'exec')
+            # 固定时间、平台和权限，重复封装不会因工作机时区改变增量段。
+            entry = zipfile.ZipInfo(target)
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            archive.writestr(entry, source, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    return stream.getvalue()
+
+
 def package(source: Path, output: Path, helper: Path) -> None:
     helper_source = helper.read_bytes()
     compile(helper_source, str(helper), "exec")
     header = output.read_bytes()
     placeholder = b"@@MSKDSP_NETWORKD_POLICY@@"
-    if header.count(placeholder) != 1:
+    collector = b"@@MSKDSP_VERTICAL_BACKUP@@"
+    if header.count(placeholder) != 1 or header.count(collector) != 1:
         sys.exit("安装器宿主机准备器嵌入位置不唯一")
-    header = header.replace(placeholder, base64.b64encode(helper_source))
+    # 释放脚本头空间，避免新增采集器挤占增量传输索引。
+    header = header.replace(placeholder, base64.b64encode(zlib.compress(helper_source, level=9)))
+    header = header.replace(collector, base64.b64encode(collector_archive(Path(__file__).with_name('vertical_backup'))))
     size = source.stat().st_size
     if size > MAX_ARCHIVE_BYTES:
         sys.exit(f"原始镜像 tar 大小超过 4 GiB 限制，不能发布: {size} 字节")

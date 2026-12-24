@@ -162,12 +162,15 @@ class BuildLowerTest(unittest.TestCase):
         root = Path(temporary.name)
         for filename in ("script/gitlab/build_lower.sh", "script/gitlab/lower_metadata.py", "script/gitlab/github_environment.py",
                          "script/gitlab/download_asset.py", "script/gitlab/init_platform_proto.py", "script/make_exe.sh",
-                         "script/package_delta.py", "script/network/networkd_policy.py", "script/workflow/write_lower_update_manifest.py",
+                         "script/package_delta.py", "script/network/networkd_policy.py", "script/update/lower_update_task.py",
+                         "script/workflow/write_lower_update_manifest.py",
                          "Dockerfile", "VERSION", "vcpkg-configuration.json",
                          "cmake/toolchains/aarch64-linux-gcc14.cmake", "cmake/vcpkg-triplets/arm64-linux-dynamic-cross.cmake"):
             destination = root / filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / filename, destination)
+        shutil.copytree(ROOT / "script/vertical_backup", root / "script/vertical_backup",
+                        ignore=shutil.ignore_patterns("__pycache__"))
         tools = root / "bin"
         tools.mkdir()
         for name in ("uname", "git", "cmake", "ctest", "ccache", "buildctl", "docker", "cc", "c++", "gcc-14", "g++-14",

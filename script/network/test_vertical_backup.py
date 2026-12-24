@@ -1,0 +1,498 @@
+"""纵密采集契约。只使用隔离目录、合成协议帧和模拟服务管理器。"""
+
+import base64
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vertical_backup import host, install, protocol, service
+from package_delta import collector_archive
+
+ADDRESSES = ['10.0.0.1', '10.0.0.2', '10.0.0.3', '10.1.0.1', '10.1.0.2', '10.1.0.3']
+SCRIPT = b"""#!/usr/bin/env bash
+set -Eeuo pipefail
+
+#
+readonly TARGET_DEVICE='MskDSP'
+readonly LOCAL_RTU_ADDRESS='10.0.0.1'
+readonly LOCAL_SECURITY_ADDRESS='10.0.0.2'
+readonly LOCAL_GATEWAY_ADDRESS='10.0.0.3'
+readonly REMOTE_RTU_ADDRESS='10.1.0.1'
+readonly REMOTE_SECURITY_ADDRESS='10.1.0.2'
+readonly REMOTE_GATEWAY_ADDRESS='10.1.0.3'
+exit 99
+"""
+TABLES = {
+    'network': b'port,6,3,10.0.0.1,255.255.255.0,0,\r\n',
+    'routes': b'',
+    'tunnels': b'peer,7,0,10.0.0.1,10.0.0.2,primary.pem,10.0.0.3,backup.pem,24,10240,\n',
+    'policies': '1,7,2,10.1.0.1,10.1.0.2,10.2.0.1,10.2.0.2,2,1,0,65535,104,104,站点,\r\n'.encode('gbk'),
+}
+CATALOG = (b'/log/cert_files/primary.pem,5,fixture\n/log/cert_files/backup.pem,5,fixture\n'
+           b'/log/cert_files/admin.pem,4,fixture\n/log/unused.cer,5,fixture\n')
+CREDENTIALS = {'operator': {'username': 'fixture2', 'password': 'operator-fixture'},
+               'administrator': {'username': 'fixture1', 'password': 'admin-fixture'}}
+SOURCES = {'network': 'ip.txt', 'routes': 'route.txt', 'tunnels': 'tunnel.txt', 'policies': 'rule.txt'}
+
+
+def frame(command, value, data=b''):
+    return struct.pack('>ii', command, value) + data
+
+
+def transfer(name, data):
+    response = ('/log/' + name).encode()
+    blocks = b''.join(frame(5, len(data[i:i+89]), data[i:i+89]) for i in range(0, len(data), 89))
+    return frame(4, 1, bytes([len(response)]) + response) + blocks + frame(6, 1)
+
+
+def auth(role, role_override=None, expired=False):
+    account = f'fixture{role},{role_override or role},fixture,0,0,0,0,0,\n'.encode()
+    return (frame(12, 17, bytes((0, 2 if expired else 0, 14)) + b'20241223123456')
+            + transfer('account.txt', account) + transfer('version.txt', b'V1.0\n'))
+
+
+class Channel:
+    """每次只交付三个字节，模拟 TLS 拆包。"""
+
+    def __init__(self, source):
+        self.source = bytearray(source)
+        self.sent = []
+
+    def settimeout(self, value):
+        if value <= 0:
+            raise AssertionError('超时参数必须为正数')
+
+    def recv(self, count):
+        n = min(3, count)
+        data = bytes(self.source[:n])
+        del self.source[:n]
+        return data
+
+    def sendall(self, packet):
+        self.sent.append(bytes(packet))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *errors):
+        pass
+
+
+class ProtocolTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # 只在 CI 临时生成无业务用途的证书和密钥。测试不访问系统账号或实际装置。
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        certificate, key = root / 'fixture.pem', root / 'fixture.key'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                        '-subj', '/CN=fixture.invalid', '-keyout', str(key), '-out', str(certificate)],
+                       check=True, capture_output=True, timeout=30)
+        cls.pem = certificate.read_bytes()
+        cls.der = ssl.PEM_cert_to_DER_cert(cls.pem.decode())
+        cls.authorization = {'version': 1, **CREDENTIALS,
+                             'tls': {'server_name': 'fixture.invalid', 'ca_pem': cls.pem.decode(),
+                                     'client_certificate_pem': cls.pem.decode(),
+                                     'client_private_key_pem': key.read_text()}}
+
+    def test_only_explicit_tls_trust_and_authenticated_roles(self):
+        context = protocol.tls_context(self.authorization)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        for field, value in [('version', True), ('operator', CREDENTIALS['administrator']),
+                             ('tls', {**self.authorization['tls'], 'target': 'other.invalid'}),
+                             ('tls', {**self.authorization['tls'], 'server_certificate_sha256': 'bad'})]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                protocol.tls_context({**self.authorization, field: value})
+
+    def test_pin_mismatch_closes_before_login(self):
+        config = {**self.authorization['tls'], 'server_certificate_sha256': '0' * 64}
+        channel = mock.MagicMock()
+        channel.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = self.der
+        with mock.patch.object(protocol.socket, 'create_connection') as connect:
+            with self.assertRaises(protocol.Unauthorized):
+                with protocol.connection(config, channel, time.monotonic() + 10):
+                    self.fail('证书不匹配不能进入登录阶段')
+            self.assertEqual(connect.call_args.args[0], ('11.22.33.44', 8888))
+            channel.wrap_socket.return_value.__enter__.return_value.sendall.assert_not_called()
+
+    def test_tables_and_all_type_five_certificates_use_read_commands_only(self):
+        operator = b''.join(transfer(filename, TABLES[kind]) for kind, filename in SOURCES.items())
+        first = Channel(auth(2) + operator * 2)
+        downloads = (transfer('cert_files/backup.pem', self.pem) +
+                     transfer('cert_files/primary.pem', self.pem) + transfer('unused.cer', self.der))
+        second = Channel(auth(1) + transfer('certlist.txt', CATALOG) + downloads +
+                         transfer('certlist.txt', CATALOG))
+        with mock.patch.object(protocol, 'connection', side_effect=[first, second]):
+            tables, certificates = protocol.collect(self.authorization, object(), mock.Mock(), mock.Mock())
+        self.assertEqual(tables, TABLES)
+        self.assertEqual(certificates, {'backup.pem': self.pem, 'primary.pem': self.pem, 'unused.cer': self.der})
+        for role, channel in [(2, first), (1, second)]:
+            self.assertFalse(channel.source)
+            credentials = CREDENTIALS['operator' if role == 2 else 'administrator']
+            user = credentials['username'].encode()
+            digest = hashlib.new('sm3', user + credentials['password'].encode()).hexdigest().upper().encode()
+            self.assertEqual(channel.sent[0], frame(12, len(user), user + struct.pack('>i', 64) + digest + bytes([role])))
+            self.assertTrue(all(struct.unpack('>i', packet[:4])[0] in (4, 5, 6) for packet in channel.sent[1:]))
+            self.assertNotIn(b'admin.pem', b''.join(channel.sent))
+            self.assertNotIn(b'device.csr', b''.join(channel.sent))
+
+    def test_empty_tables_and_empty_catalog_are_complete(self):
+        tables = b''.join(transfer(name, b'') for name in SOURCES.values())
+        channels = [Channel(auth(2) + tables * 2), Channel(auth(1) + transfer('certlist.txt', b'') * 2)]
+        with mock.patch.object(protocol, 'connection', side_effect=channels):
+            data, certificates = protocol.collect(self.authorization, object(), mock.Mock(), mock.Mock())
+        self.assertEqual(data, dict.fromkeys(SOURCES, b''))
+        self.assertEqual(certificates, {})
+
+    def test_login_rejection_lock_expiry_or_role_mismatch_never_falls_back(self):
+        for response in (frame(12, 0, b'\x00'), frame(12, 0, b'\x0260'), frame(12, 1),
+                         auth(2, expired=True), auth(2, role_override=1), frame(12, 17, b'\x00')):
+            channel = Channel(response)
+            with self.subTest(size=len(response)), mock.patch.object(protocol, 'connection', return_value=channel) as connect:
+                with self.assertRaises(protocol.Unauthorized):
+                    protocol.collect(self.authorization, object(), mock.Mock(), mock.Mock())
+                self.assertEqual(connect.call_count, 1)
+                self.assertEqual(sum(packet[:4] == b'\0\0\0\x0c' for packet in channel.sent), 1)
+                self.assertNotIn(b'ip.txt', b''.join(channel.sent))
+
+    def test_download_rejects_redirect_truncation_and_invalid_blocks(self):
+        for response in (transfer('route.txt', b'wrong'), frame(4, 0, b'\x08../x.txt'),
+                         frame(4, 0, b'\x06ip.txt') + frame(5, 1453), transfer('ip.txt', b'abc')[:-1],
+                         frame(4, 0, b'\x06ip.txt') + frame(5, -1), frame(4, 2)):
+            with self.subTest(size=len(response)):
+                channel = Channel(response)
+                reader = protocol.Reader(channel, time.monotonic() + 3)
+                reader.allowed = {'ip.txt'}
+                with self.assertRaises((ValueError, OSError)):
+                    reader.download('ip.txt')
+                self.assertEqual(channel.sent[0], frame(4, 6, b'ip.txt'))
+        channel = Channel(b'')
+        with self.assertRaises(ValueError):
+            protocol.Reader(channel, time.monotonic() + 3).download('device.csr')
+        self.assertEqual(channel.sent, [])
+
+    def test_catalog_and_certificates_reject_wrong_type_path_and_hidden_material(self):
+        for invalid in (b'/log/../a.cer,5,c', b'/log/private.key,5,c', b'/log/x.cer,6,c',
+                        b'/log/MAIN.CER,5,c\n/log/cert_files/main.cer,5,c',
+                        b'/log/Mgmt.pem,4,c\n/log/cert_files/mgmt.pem,5,c',
+                        b'/log/a.cer,5,c\n/log/cert_files/a.cer,4,c', b'/log/x.pem,5', b'noname'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                protocol.catalog(invalid)
+        for value in (b'', self.pem + b'PRIVATE KEY', b'CERTIFICATE REQUEST', self.der + b'\x00',
+                      self.authorization['tls']['client_private_key_pem'].encode(), b'bad'):
+            with self.subTest(size=len(value)), self.assertRaises(ValueError):
+                protocol.validate_certificate(value)
+        with self.assertRaises(ValueError):
+            protocol.validate_tables(TABLES, {'primary.pem'})
+        with self.assertRaises(ValueError):
+            protocol.validate_tables({**TABLES, 'tunnels': b'incomplete,row'}, set())
+
+    def test_catalog_numeric_types_and_pem_whitespace_match_restore_client(self):
+        self.assertEqual(protocol.catalog(b'/log/cert_files/GW.CER,05,fixture\r\n/log/other.pem,4,fixture\n'),
+                         {'GW.CER': 'cert_files/GW.CER'})
+        body = base64.b64encode(self.der)
+        protocol.validate_certificate(b'-----BEGIN CERTIFICATE-----\t' + body[:20] + b' \r\n' +
+                                      body[20:] + b'-----END CERTIFICATE-----\n')
+        with self.assertRaises(ValueError):
+            protocol.validate_certificate(self.pem + self.pem)
+
+    def test_table_read_contract_matches_operator_codec(self):
+        names = {'primary.pem', 'backup.pem'}
+        empty = dict.fromkeys(SOURCES, b'')
+        policy = b'1,7,2,10.1.0.1,10.1.0.2,10.2.0.1,10.2.0.2,2,1,0,65535,104,104'
+        route = b'route,10.1.0.0/16,255.255.0.0,10.0.0.2,eth6.12'
+        for suffix in (b'\n', b',\r\n', b',,\n'):
+            protocol.validate_tables({**TABLES, 'policies': policy + suffix}, names)
+        protocol.validate_tables({**TABLES, 'routes': route + b',table,100,10.3.0.0/16,255.255.0.0,\n',
+                                  'network': b'\xef\xbb\xbf# header\r\n' + TABLES['network']}, names)
+        for kind, data in (('network', '站点,6,3,10.0.0.1,255.255.255.0,0,\n'.encode()),
+                           ('network', TABLES['network'].replace(b',6,', b',eth6,')),
+                           ('network', TABLES['network'] * 2),
+                           ('routes', route.replace(b'/16', b'/24')), ('routes', route + b',table,,,,\n'),
+                           ('tunnels', TABLES['tunnels'] * 2),
+                           ('tunnels', TABLES['tunnels'].replace(b'10240', b'1')),
+                           ('policies', policy.replace(b'65535', b'65536')),
+                           ('policies', policy.replace(b'10.1.0.2', b'10.1.0.0'))):
+            with self.subTest(kind=kind, data=data), self.assertRaises(ValueError):
+                protocol.validate_tables({**empty, kind: data}, names)
+
+    def test_changed_between_reads_never_becomes_complete(self):
+        before = b''.join(transfer(filename, TABLES[kind]) for kind, filename in SOURCES.items())
+        first = Channel(auth(2) + before + transfer('ip.txt', b'changed'))
+        with mock.patch.object(protocol, 'connection', return_value=first), self.assertRaises(ValueError):
+            protocol.collect(self.authorization, object(), mock.Mock(), mock.Mock())
+
+
+class HostTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.host = host.Host(self.root, os.getuid())
+        self.host.prepare()
+        (self.root / 'etc/machine-id').write_text('a' * 32 + '\n')
+        self.script = self.root / 'usr/local/libexec/mskdsp-vertical-security'
+        self.unit = self.root / 'etc/systemd/system/mskdsp-vertical-security.service'
+        self.conf = self.root / 'data/mskdsp/conf'
+        for directory in (self.script.parent, self.unit.parent, self.conf):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.output = self.conf / 'vertical-backup.json'
+        self.good = self.root / 'var/lib/mskdsp-vertical-backup/last-good.json'
+        self.script.write_bytes(SCRIPT)
+        self.unit.write_text('[Service]\n')
+        # 固定隔离目录权限，避免运行器的默认 umask 改变权限场景。
+        for path in self.root.rglob('*'):
+            if path.is_dir():
+                path.chmod(0o700 if path in (self.host.state, self.host.auth_dir) else 0o755)
+            else:
+                path.chmod(0o644)
+        busy = mock.patch.object(self.host, 'maintenance_active', return_value=False)
+        self.maintenance = busy.start()
+        self.addCleanup(busy.stop)
+
+    def test_archive_has_only_read_only_trust_checks_and_collector(self):
+        directory = Path(__file__).resolve().parents[1] / 'vertical_backup'
+        payload = collector_archive(directory)
+        self.assertEqual(payload, collector_archive(directory))
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            helper = archive.read('update/lower_update_task.py')
+            self.assertIn(b'def verify_root_group(', helper)
+            self.assertNotIn(b'class Backend', helper)
+            self.assertNotIn(b'def run(self, operation)', helper)
+            self.assertTrue(all(name.endswith('.py') for name in archive.namelist()))
+        # 仅导入构建产物，不能在 CI 主机安装服务或连接实际装置。
+        path = self.root / 'collector.pyz'
+        path.write_bytes(payload)
+        subprocess.run([sys.executable, '-I', '-c',
+                        'import sys; sys.path.insert(0,sys.argv[1]); from vertical_backup import service, host, install',
+                        str(path)], check=True, timeout=10)
+
+    def test_trusted_system_ancestors_do_not_relax_authorization_or_shared_roots(self):
+        parent = self.root / 'usr'
+        parent.chmod(0o775)
+        with mock.patch.object(host, 'verify_root_group') as verify:
+            if parent.stat().st_gid == 0:
+                self.assertEqual(self.host.addresses(), ('ready', ADDRESSES))
+                verify.assert_called_once()
+            else:
+                self.assertEqual(self.host.addresses(), ('error', []))
+                verify.assert_not_called()
+            parent.chmod(0o777)
+            self.assertEqual(self.host.addresses(), ('error', []))
+            self.conf.chmod(0o775)
+            with self.assertRaises(PermissionError):
+                self.host.directory(self.conf)
+
+    def test_static_six_addresses_do_not_require_ppp_or_authorization(self):
+        with mock.patch.object(protocol, 'connection', side_effect=AssertionError('未授权不能连接装置')):
+            result = service.collect_once(self.host)
+        self.assertEqual(result['addresses'], ADDRESSES)
+        self.assertEqual(result['address_state'], 'ready')
+        self.assertEqual(result['device_state'], 'unconfigured')
+        self.assertEqual(result['tables'], {})
+        self.assertEqual(result['certificates'], [])
+        self.assertEqual(json.loads(self.output.read_text()), result)
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.good.exists())
+        self.assertLessEqual(abs(time.time() - result['captured_at']), 2)
+        self.host.auth_dir.rmdir()
+        self.assertEqual(service.collect_once(self.host)['device_state'], 'unconfigured')
+
+    def test_incomplete_symlink_unsafe_or_changed_scripts_fail_closed(self):
+        for data in (SCRIPT + b"readonly LOCAL_RTU_ADDRESS='1.2.3.4'\n",
+                     SCRIPT.replace(b'10.0.0.2', b'$(command)'), SCRIPT.replace(b'MskDSP', b'unknown'),
+                     SCRIPT.replace(b'10.0.0.1', b'256.0.0.1'), b'x' * 1048577):
+            self.script.write_bytes(data)
+            self.assertEqual(self.host.addresses(), ('error', []))
+        self.script.unlink()
+        self.assertEqual(self.host.addresses(), ('error', []))
+        self.script.symlink_to(self.unit)
+        self.assertEqual(self.host.addresses(), ('error', []))
+        self.script.unlink()
+        self.unit.unlink()
+        self.assertEqual(self.host.addresses(), ('missing', []))
+
+    def authorize(self):
+        with mock.patch.object(protocol, 'tls_context', return_value=object()):
+            self.host.authorize(b'{"version":1}')
+
+    def test_published_result_is_stable_private_and_failure_keeps_last_good(self):
+        self.authorize()
+        with mock.patch.object(protocol, 'tls_context', return_value=object()), \
+             mock.patch.object(protocol, 'collect', return_value=(TABLES, {'z.cer': b'z', 'a.cer': b'a'})):
+            result = service.collect_once(self.host)
+        self.assertEqual(result['device_state'], 'ready')
+        self.assertEqual(list(result['tables']), list(SOURCES))
+        self.assertEqual(base64.b64decode(result['tables']['network']), TABLES['network'])
+        self.assertEqual([c['name'] for c in result['certificates']], ['a.cer', 'z.cer'])
+        self.assertEqual(json.loads(self.good.read_text()), result)
+        with mock.patch.object(protocol, 'tls_context', return_value=object()), \
+             mock.patch.object(protocol, 'collect', side_effect=TimeoutError('模拟超时')):
+            current = service.collect_once(self.host)
+        self.assertEqual(current['device_state'], 'unavailable')
+        self.assertEqual(json.loads(self.good.read_text()), result)
+        self.assertEqual(json.loads(self.output.read_text())['tables'], {})
+        self.assertEqual(self.good.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(self.conf.glob('.*tmp*')))
+
+    def test_rejected_credential_does_not_repeat_until_reauthorized(self):
+        self.authorize()
+        def rejected(config, context, gate, check):
+            gate(True)
+            raise protocol.Unauthorized()
+        with mock.patch.object(protocol, 'tls_context', return_value=object()), \
+             mock.patch.object(protocol, 'collect', side_effect=rejected) as collect:
+            for _ in range(2):
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            self.assertEqual(collect.call_count, 1)
+            self.authorize()
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            self.assertEqual(collect.call_count, 2)
+        self.host.revoke()
+        self.assertEqual(service.collect_once(self.host)['device_state'], 'unconfigured')
+
+    def test_credential_file_copied_to_a_different_machine_does_not_login(self):
+        self.authorize()
+        identity = self.root / 'etc/machine-id'
+        identity.write_text('b' * 32 + '\n')
+        with mock.patch.object(protocol, 'collect') as connect:
+            result = service.collect_once(self.host)
+            self.assertEqual(result['device_state'], 'unauthorized')
+            self.assertEqual(result['addresses'], ADDRESSES)
+            self.assertNotIn('b' * 32, self.output.read_text())
+            connect.assert_not_called()
+        identity.unlink()
+        self.host.revoke()
+        self.assertEqual(service.collect_once(self.host)['device_state'], 'unconfigured')
+
+    def test_interactive_source_never_places_keys_in_the_shared_directory(self):
+        for name in ('ca.pem', 'client.pem', 'client.key'):
+            path = self.host.auth_dir / name
+            path.write_bytes(name.encode())
+            path.chmod(0o600)
+        values = ['fixture.invalid', '', 'fixture2', 'fixture-two', 'fixture1', 'fixture-one']
+        with mock.patch.object(protocol, 'tls_context'), mock.patch.object(host, 'getpass', side_effect=values):
+            self.host.authorize(self.host.interactive_authorization())
+            data = self.host.credentials()
+            self.assertEqual(data['tls']['client_private_key_pem'], 'client.key')
+            self.assertNotIn('key_password', data['tls'])
+            self.assertEqual(data['operator']['username'], 'fixture2')
+            self.assertEqual(data['administrator']['username'], 'fixture1')
+        self.assertEqual(list(self.conf.iterdir()), [])
+        (self.host.auth_dir / 'client.key').chmod(0o644)
+        with self.assertRaises(PermissionError):
+            self.host.interactive_authorization()
+
+    def test_private_authorization_and_reentry_protection(self):
+        self.authorize()
+        with self.host.lock(), self.assertRaises(BlockingIOError):
+            service.collect_once(self.host)
+        with self.assertRaises(ValueError):
+            self.host.authorize(b'{"version":1,"version":1}')
+        path = self.root / 'etc/mskdsp/vertical-backup/authorization.json'
+        path.chmod(0o644)
+        with mock.patch.object(protocol, 'collect') as collect:
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            collect.assert_not_called()
+
+    def test_busy_and_paused_still_publish_addresses(self):
+        self.authorize()
+        pause = self.root / 'etc/mskdsp/vertical-backup/paused'
+        pause.touch()
+        with mock.patch.object(protocol, 'collect') as collect, mock.patch.object(protocol, 'tls_context'):
+            for marker in (True, False):
+                if not marker:
+                    pause.unlink()
+                    self.maintenance.return_value = True
+                result = service.collect_once(self.host)
+                self.assertEqual(result['device_state'], 'busy')
+                self.assertEqual(result['addresses'], ADDRESSES)
+            collect.assert_not_called()
+
+    def test_update_lock_blocks_only_the_equipment_login(self):
+        import fcntl
+        self.authorize()
+        lock = self.root / 'var/lib/mskdsp-update/execution.lock'
+        lock.parent.mkdir()
+        with lock.open('wb') as stream, mock.patch.object(protocol, 'collect') as collect, \
+             mock.patch.object(protocol, 'tls_context'):
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            result = service.collect_once(self.host)
+            self.assertEqual(result['device_state'], 'busy')
+            self.assertEqual(result['addresses'], ADDRESSES)
+            collect.assert_not_called()
+
+    def test_aggregate_bound_and_digest_changes(self):
+        self.authorize()
+        with mock.patch.object(protocol, 'tls_context'), mock.patch.object(service, 'MAX_BYTES', 320), \
+             mock.patch.object(protocol, 'collect', return_value=(TABLES, {'a.pem': b'x' * 256})):
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'error')
+        self.assertFalse(self.good.exists())
+        with mock.patch.object(protocol, 'tls_context'), \
+             mock.patch.object(protocol, 'collect', return_value=(TABLES, {})), \
+             mock.patch.object(self.host, 'addresses', side_effect=[('ready', ADDRESSES), ('missing', [])]):
+            result = service.collect_once(self.host)
+            self.assertEqual(result['device_state'], 'error')
+            self.assertEqual(result['addresses'], [])
+            self.assertEqual(result['tables'], {})
+
+    def test_only_live_management_connections_block(self):
+        self.assertTrue(host.has_session('  1: 0100007F:2222 2C21160B:22B8 01 0'))
+        self.assertTrue(host.has_session('  1: 00000000:2222 0000000000000000FFFF00002C21160B:22B8 02 0'))
+        for line in ('  1: 0100007F:2222 2C21160B:22B8 06 0', '  1: 0100007F:2222 2C21160B:1234 01 0'):
+            self.assertFalse(host.has_session(line))
+
+    def test_installation_replaces_only_collector_and_keeps_credentials(self):
+        self.authorize()
+        authorization = self.root / 'etc/mskdsp/vertical-backup/authorization.json'
+        saved = authorization.read_bytes()
+        calls = []
+        for payload in (b'v1', b'v2'):
+            install.deploy(self.host, payload, lambda *args: calls.append(args))
+        self.assertEqual(authorization.read_bytes(), saved)
+        self.assertEqual((self.script.parent / 'mskdsp-vertical-backup.pyz').read_bytes(), b'v2')
+        self.assertEqual(self.script.read_bytes(), SCRIPT)
+        self.assertIn(('enable', '--now', 'mskdsp-vertical-backup.timer'), calls)
+        settings = (self.unit.parent / 'mskdsp-vertical-backup.service').read_text()
+        self.assertIn('ProtectSystem=strict', settings)
+        self.assertNotIn('authorization.json', settings)
+        def fail(*args):
+            if args[0] == 'enable':
+                raise RuntimeError('模拟启用失败')
+        with self.assertRaises(RuntimeError):
+            install.deploy(self.host, b'broken', fail)
+        self.assertEqual((self.script.parent / 'mskdsp-vertical-backup.pyz').read_bytes(), b'v2')
+
+    def test_preflight_checks_host_only_and_never_reads_credentials(self):
+        for path in ('run/systemd/system', 'usr/bin'):
+            (self.root / path).mkdir(parents=True)
+        for name in ('systemctl', 'python3'):
+            command = self.root / 'usr/bin' / name
+            command.touch()
+            command.chmod(0o755)
+        with mock.patch.object(self.host, 'credentials', side_effect=AssertionError('预检禁止加载授权')):
+            install.preflight(self.host)
+            self.assertFalse((self.script.parent / 'mskdsp-vertical-backup.pyz').exists())
+            self.assertFalse((self.host.state / 'collector.lock').exists())
+            self.conf.chmod(0o777)
+            with self.assertRaises(PermissionError):
+                install.preflight(self.host)
+
+
+if __name__ == '__main__':
+    unittest.main()

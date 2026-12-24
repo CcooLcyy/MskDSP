@@ -42,7 +42,6 @@ private:
     std::chrono::steady_clock::time_point expires;
     rpc::RestorePreview details;
     std::string payload;
-    bool loopback{};
   };
   grpc::Status Capture(const BackupIdentity &identity, Snapshot *snapshot, RpcWait *wait = nullptr);
   grpc::Status Check(const BackupIdentity &identity, std::string_view expectedId, RpcWait *wait = nullptr) const;

@@ -564,7 +564,7 @@ ensure_log_dir() {
 prepare_host_network() {
   echo "镜像身份已验证，开始准备宿主机 networkd 策略兼容"
   # 构建时嵌入独立准备器，安装时无需依赖源码目录或运行业务镜像。
-  if ! python3 -c "import base64; exec(compile(base64.b64decode('@@MSKDSP_NETWORKD_POLICY@@'), '<mskdsp-networkd-policy>', 'exec'))"; then
+  if ! python3 -I -c "import base64, zlib; exec(compile(zlib.decompress(base64.b64decode('@@MSKDSP_NETWORKD_POLICY@@')), '<mskdsp-networkd-policy>', 'exec'))"; then
     die "宿主机网络准备失败，未替换既有业务容器"
   fi
 }
@@ -584,6 +584,15 @@ start_container() {
   stage_module_dir
   stage_default_conf
   ensure_log_dir
+  # 解出独立程序，旧容器仍运行时完成归档及宿主机预检。
+  local collector="${INSTALL_STAGING_DIR}/mskdsp-vertical-backup.pyz"
+  if ! python3 -I -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode('@@MSKDSP_VERTICAL_BACKUP@@', validate=True))" > "${collector}" \
+    || ! python3 -I -c "import sys, zipfile; sys.exit(int(zipfile.ZipFile(sys.argv[1]).testzip() is not None))" "${collector}"; then
+    die "纵密只读采集程序解包失败，未替换现有业务容器"
+  fi
+  if ! python3 -I "${collector}" preflight; then
+    die "纵密采集预检失败，请检查管理员权限、Python 3.9、systemd 和固定目录，未替换既有容器"
+  fi
 
   INSTALL_SWITCH_STARTED=1
   stop_container
@@ -625,6 +634,9 @@ start_container() {
     die "mskdsp 容器未处于运行状态，请检查下位机服务日志"
   fi
   echo "mskdsp 容器已处于运行状态，镜像身份校验通过"
+  if ! python3 -I "${collector}" install; then
+    die "纵密只读采集服务安装失败，请检查宿主机环境及服务权限"
+  fi
 }
 
 stop_container() {

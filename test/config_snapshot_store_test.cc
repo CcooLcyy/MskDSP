@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -197,7 +198,9 @@ TEST_F(SnapshotTest, OmitsCredentialsAndVolatileFields) {
   EXPECT_EQ(first.payload, Capture(target).payload);
   EXPECT_FALSE(fs::exists(source / "config.db"));
   EXPECT_FALSE(fs::exists(source / "module_manager.jsonc"));
-  EXPECT_EQ(first.section_count, 2u);
+  EXPECT_EQ(first.section_count, 1u);  // 仅模块自启，普通远程接入及缺项状态都不计入。
+  Access(source, "source-device", "source-secret", 14, true);
+  EXPECT_EQ(first.payload, Capture(source).payload);
   Write(source / "module_manager.jsonc", R"({"auto_start_modules":[]})");
   EXPECT_EQ(first.payload, Capture(source).payload);
   Write(source / "module_manager.jsonc", R"({"boot_config_mode":"CONFIG_PUSHER"})");
@@ -212,7 +215,42 @@ TEST_F(SnapshotTest, OmitsCredentialsAndVolatileFields) {
   EXPECT_NE(dial.payload, Capture(source).payload);
 }
 
-// 验证全部 20 项可换机并导出相同内容，恢复空白版本时已保存的空列表应回到缺项状态。
+// 未授权或维护中仍备份六地址；装置恢复时另发完整版本。私有文件变成公开时不能套用旧值。
+TEST_F(SnapshotTest, DeviceFailureKeepsDispatchSeparateAndDoesNotReuseOldFiles) {
+  const auto path = source / "vertical-backup.json";
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  const auto prefix = R"({"version":1,"captured_at":)" + std::to_string(now) +
+      R"(,"address_state":"ready","addresses":["10.0.1.1","10.0.1.2","10.0.1.3","10.0.2.1","10.0.2.2","10.0.2.3"],)";
+  const auto publish = [&](const std::string &body) {
+    Write(path, prefix + body);
+    fs::permissions(path, fs::perms::owner_write | fs::perms::owner_read);
+    return Capture(source);
+  };
+  const auto unavailable = publish(R"("device_state":"unauthorized","tables":{},"certificates":[]})");
+  EXPECT_EQ(unavailable.address_state, "ready");
+  EXPECT_EQ(unavailable.device_state, "unauthorized");
+  EXPECT_EQ(unavailable.section_count, 2u);
+  EXPECT_NE(unavailable.payload.find("10.0.2.3"), std::string::npos);
+  const auto complete = publish(R"("device_state":"ready","tables":{"policies":"","routes":"","tunnels":"","network":""},"certificates":[]})");
+  EXPECT_EQ(complete.device_state, "ready");
+  EXPECT_EQ(complete.section_count, 6u);
+  EXPECT_NE(complete.sha256, unavailable.sha256);
+  const auto inconsistent = publish(R"("device_state":"busy","tables":{"network":"YQ=="},"certificates":[]})");
+  EXPECT_EQ(inconsistent.device_state, "error");
+  EXPECT_EQ(inconsistent.payload.find("YQ=="), std::string::npos);
+  const auto duplicate = publish(R"("device_state":"ready","tables":{"policies":"","routes":"","tunnels":"","network":""},)"
+                                 R"("certificates":[{"name":"one.cer","data":"YQ=="},{"name":"ONE.CER","data":"Yg=="}]})");
+  EXPECT_EQ(duplicate.device_state, "error");
+  EXPECT_EQ(duplicate.payload.find("one.cer"), std::string::npos);
+  EXPECT_EQ(publish(R"("device_state":"unauthorized","tables":{},"certificates":[]})").sha256, unavailable.sha256);
+  fs::permissions(path, fs::perms::others_read, fs::perm_options::add);
+  const auto unsafe = Capture(source);
+  EXPECT_EQ(unsafe.device_state, "error");
+  EXPECT_EQ(unsafe.address_state, "error");
+  EXPECT_EQ(unsafe.payload.find("10.0.2.3"), std::string::npos);
+}
+
+// 验证全部 19 项可换机并导出相同内容，恢复空白版本时已保存的空列表应回到缺项状态。
 TEST_F(SnapshotTest, RoundTripsAllManagedSectionsAndRestoresMissingRows) {
   const auto blank = Capture(target);
   DataCenterProto::DataCenterState state;
@@ -244,11 +282,12 @@ TEST_F(SnapshotTest, RoundTripsAllManagedSectionsAndRestoresMissingRows) {
   Access(source, "source-device", "source-secret", 4, true);
   Write(source / "module_manager.jsonc", R"({"auto_start_modules":["DataCenter","DLT645"]})");
   const auto full = Capture(source);
-  ASSERT_EQ(full.section_count, 20u);
+  ASSERT_EQ(full.section_count, 19u);
   SnapshotStore store(target);
   RestorePlan plan;
   ASSERT_TRUE(store.Preview(full.payload, &plan).ok());
-  EXPECT_EQ(plan.changes.size(), 20u);
+  EXPECT_EQ(plan.changes.size(), 18u);
+  EXPECT_TRUE(plan.network_changed);  // 拨号差异独立展示，未勾选时不列作业务写入。
   ASSERT_TRUE(store.StageRestore(full.payload, plan.current_sha256, true, "full").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("full", "applied");
@@ -318,8 +357,34 @@ TEST_F(SnapshotTest, RechecksPreviewAndTargetOnRecovery) {
   EXPECT_EQ(store.RestoreResult("unknown", &state, &message).error_code(), grpc::StatusCode::NOT_FOUND);
 }
 
-// 验证未选择网络时原有接入、拨号和自启项均保留，显式选择后仍使用目标机身份。
+// 校验旧版普通网络内容仍可读取，且无论是否选择专网都不会写到新设备。
+TEST_F(SnapshotTest, LegacySnapshotNeverChangesOrdinaryAccess) {
+  auto snapshot = Capture(source);
+  wire::Image legacy;
+  ASSERT_TRUE(legacy.ParseFromString(snapshot.payload));
+  ASSERT_EQ(legacy.version(), 2u);
+  legacy.set_version(1);
+  legacy.clear_vertical_json();
+  wire::Access foreign;
+  foreign.set_enabled(true);
+  foreign.set_ssh_port(10023);
+  foreign.set_interface_name("eth0.101");
+  foreign.set_gateway("192.168.1.1");
+  legacy.mutable_parts(18)->set_value(foreign.SerializeAsString());
+  const auto settings = Read(target / "platform_access.json");
+  SnapshotStore store(target);
+  RestorePlan plan;
+  ASSERT_TRUE(store.Preview(legacy.SerializeAsString(), &plan).ok());
+  EXPECT_FALSE(plan.network_changed);
+  ASSERT_TRUE(store.StageRestore(legacy.SerializeAsString(), plan.current_sha256, true, "legacy").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("legacy", "applied");
+  EXPECT_EQ(settings, Read(target / "platform_access.json"));
+}
+
+// 验证未选择专网时保留拨号及自启，显式选择只改专网，不改普通外网、SSH 或平台身份。
 TEST_F(SnapshotTest, KeepsLocalNetworkUnlessExplicitlySelected) {
+  const auto original = Read(target / "platform_access.json");
   Access(source, "source-device", "source-secret", 12, true);
   Dial(source, "from-source", 20);
   Dial(target, "own", 3);
@@ -343,6 +408,9 @@ TEST_F(SnapshotTest, KeepsLocalNetworkUnlessExplicitlySelected) {
   ModbusRTUProto::MqttConfig mqtt;
   EXPECT_FALSE(Load(target, "ModbusRTU", "mqtt", &mqtt));
   EXPECT_EQ(pa::PlatformAccessStore(target / "platform_access.json").Load().saved.revision, 7u);
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan).ok());
+  EXPECT_TRUE(plan.network_changed);
+  EXPECT_TRUE(plan.changes.empty());  // 仅剩拨号和对应自启区别。
   ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, true, "with-network").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("with-network", "applied");
@@ -352,12 +420,11 @@ TEST_F(SnapshotTest, KeepsLocalNetworkUnlessExplicitlySelected) {
   const auto restored = pa::PlatformAccessStore(target / "platform_access.json").Load();
   EXPECT_EQ(restored.saved.config.deviceId, "target-device");
   EXPECT_EQ(restored.saved.config.token, "target-secret");
-  EXPECT_EQ(restored.saved.revision, 8u);
-  EXPECT_EQ(restored.saved.config.networkConfig.interfaceName, "eth0.101");
-  EXPECT_FALSE(restored.saved.config.sshEnabled);
+  EXPECT_EQ(restored.saved.revision, 7u);
+  EXPECT_EQ(Read(target / "platform_access.json"), original);
   EXPECT_EQ(Capture(target).sha256, incoming.sha256);
   ASSERT_TRUE(store.RecoverPending().ok());
-  EXPECT_EQ(pa::PlatformAccessStore(target / "platform_access.json").Load().saved.revision, 8u);
+  EXPECT_EQ(pa::PlatformAccessStore(target / "platform_access.json").Load().saved.revision, 7u);
 }
 
 // 验证显式自启顺序去重，排除旧插件、未知模块和非业务参数，不读取或覆盖废弃目录。

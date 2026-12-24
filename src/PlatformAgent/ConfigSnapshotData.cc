@@ -414,7 +414,7 @@ void Translate(int slot, Part *part, Connections *registry, const Part *previous
 }
 }  // namespace
 
-bool NetworkSlot(int slot) { return slot == Dialer || slot == Access; }
+bool NetworkSlot(int slot) { return slot == Dialer; }
 
 std::string Digest(std::string_view bytes) {
   unsigned char hash[SHA256_DIGEST_LENGTH];
@@ -441,10 +441,14 @@ std::string Encode(const google::protobuf::Message &message) {
   return result;
 }
 
-Image Project(const Image &raw) {
+Image Project(const Image &raw, bool legacy) {
   CheckLayout(raw);
-  Require(raw.parts(Access).has_value(), "快照缺少平台接入与普通外网设置");
+  if (legacy) Require(raw.parts(Access).has_value(), "旧快照缺少平台接入与普通外网设置");
   Image result = raw;
+  if (!legacy) {
+    result.set_version(2);
+    result.mutable_parts(Access)->clear_value();
+  }
   const auto state = Center(raw.parts(State));
   if (raw.parts(State).has_value()) result.mutable_parts(State)->set_value(Encode(state));
   Connections registry(state);
@@ -460,16 +464,23 @@ Image Decode(std::string_view payload) {
   // 解析消息前检查固定分区数量，避免由大量空分区触发远超传输上限的对象分配。
   google::protobuf::io::CodedInputStream input(reinterpret_cast<const uint8_t *>(payload.data()), static_cast<int>(payload.size()));
   uint32_t version = 0;
-  Require(input.ReadTag() == 8 && input.ReadVarint32(&version) && version == 1, "快照版本不受支持");
+  Require(input.ReadTag() == 8 && input.ReadVarint32(&version) && (version == 1 || version == 2),
+          "快照版本不受支持");
   for (int slot = 0; slot < Count; ++slot) {
     uint32_t length = 0;
     Require(input.ReadTag() == 18 && input.ReadVarint32(&length) && length <= kMaximumPayload &&
                 input.Skip(static_cast<int>(length)), "快照分区不完整");
   }
+  if (version == 2) {
+    uint32_t length = 0;
+    Require(input.ReadTag() == 26 && input.ReadVarint32(&length) && length > 0 && length <= kMaximumVertical &&
+                input.Skip(static_cast<int>(length)), "纵密分区不完整");
+  }
   Require(input.CurrentPosition() == static_cast<int>(payload.size()), "快照包含未授权的额外内容");
   auto image = Parse<Image>(payload);
   // 重新投影必须逐字节相等，禁止额外字段、未授权分区、非规范编码和可变状态进入写入阶段。
-  Require(Encode(Project(image)) == payload, "快照包含不受支持的字段或非规范配置");
+  if (version == 2) (void)DecodeVertical(image.vertical_json());
+  Require(Encode(Project(image, version == 1)) == payload, "快照包含不受支持的字段或非规范配置");
   ValidateTables<IEC104Proto::PointTablesConfig, IEC104::PointTable>(image.parts(IecPoints));
   ValidateTables<DLT645Proto::PointTablesConfig, DLT645::PointTable>(image.parts(DltPoints));
   ValidateTables<ModbusRTUProto::PointTablesConfig, ModbusRTU::PointTable>(image.parts(RtuPoints));
@@ -482,7 +493,8 @@ Image Merge(const Image &incoming, const Image &current, const Image &raw, bool 
   Connections registry(Parse<dc::DataCenterState>(raw.parts(State).value()));
   if (!Equal(incoming.parts(State), current.parts(State)))
     MergeCenter(incoming.parts(State), result.mutable_parts(State), &registry);
-  for (int slot = IecLinks; slot <= Access; ++slot) {
+  // 即使来源是旧版，平台接入、普通外网和 SSH 也始终沿用目标机文件。
+  for (int slot = IecLinks; slot < Access; ++slot) {
     if ((!includeNetwork && NetworkSlot(slot)) || Equal(incoming.parts(slot), current.parts(slot))) continue;
     auto *part = result.mutable_parts(slot);
     *part = incoming.parts(slot);

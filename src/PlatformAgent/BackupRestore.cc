@@ -13,11 +13,6 @@ bool SameSelection(const rpc::RestoreSelection &a, const rpc::RestoreSelection &
          a.snapshot_id() == b.snapshot_id() && a.current_sha256() == b.current_sha256() &&
          a.request_id() == b.request_id();
 }
-// 平台管理隧道的设备侧连接只拨 127.0.0.1。只有可明确识别的非回环直连才能恢复网络。
-bool LocalTunnel(const grpc::ServerContext &ctx) {
-  const auto peer = ctx.peer();
-  return !peer.starts_with("ipv4:") || peer.starts_with("ipv4:127.");
-}
 grpc::Status Expired() {
   return {grpc::StatusCode::FAILED_PRECONDITION, "恢复预演已失效，请重新核对目标并预演"};
 }
@@ -78,6 +73,9 @@ grpc::Status BackupRelay::PreviewRestore(grpc::ServerContext *context, grpc::Ser
   RestorePlan plan;
   status = store_.ForDevice(identity.device_id, identity.token).Preview(payload, &plan);
   if (!status.ok()) return Rejected("预演本机配置校验", id, status);
+  if (plan.schema_version != header.schema_version() || plan.address_state != header.address_state() ||
+      plan.device_state != header.device_state())
+    return Rejected("预演采集状态校验", id, {grpc::StatusCode::DATA_LOSS, "预演头与快照采集状态不一致"});
   if (context->IsCancelled()) return Rejected("预演结果已取消", id, Cancelled());
   if (!ValidChallenge(identity)) return Rejected("预演挑战过期", id, Expired());
   if (plan.current_sha256 != selection.current_sha256() || !IsCurrent(identity))
@@ -89,12 +87,13 @@ grpc::Status BackupRelay::PreviewRestore(grpc::ServerContext *context, grpc::Ser
   result->set_source_sn(header.source_sn());
   result->set_target_sn(header.target_sn());
   result->set_network_changed(plan.network_changed);
+  result->set_address_state(plan.address_state);
+  result->set_device_state(plan.device_state);
   for (const auto &change : plan.changes) result->add_changes(change);
   std::unique_lock changing(confirming_, std::try_to_lock);
   if (!changing.owns_lock()) return Rejected("恢复确认进行中，未替换预演结果", id, InProgress());
   preview_->details = *result;
   preview_->payload = std::move(payload);
-  preview_->loopback = LocalTunnel(*context);
   LOG_INFO("收到加密恢复包并完成预演，请求={}，差异项={}，网络变化={}",
            RequestTag(id), result->changes_size(), result->network_changed());
   return grpc::Status::OK;
@@ -127,8 +126,11 @@ grpc::Status BackupRelay::ApplyRestore(grpc::ServerContext *context, const rpc::
     return Rejected("恢复许可与本机预演比对", id, {grpc::StatusCode::PERMISSION_DENIED, "恢复许可与本机预演不一致"});
   if (selected.source_device_id() != selected.target_device_id() && !confirmed.confirm_replacement())
     return Rejected("未确认换机", id, {grpc::StatusCode::FAILED_PRECONDITION, "换机恢复需要再次确认新旧设备编号"});
-  if (confirmed.include_network() && (preview_->loopback || LocalTunnel(*context)))
-    return Rejected("远程恢复网络限制", id, {grpc::StatusCode::PERMISSION_DENIED, "远程恢复必须保留目标设备的网络设置"});
+  if (confirmed.include_network())
+    return Rejected("旧网络选项", id, {grpc::StatusCode::PERMISSION_DENIED, "已停用旧网络覆盖，请升级上位机"});
+  if ((confirmed.include_dispatch() && details.address_state() != "ready" && details.address_state() != "missing") ||
+      (confirmed.include_vertical() && details.device_state() != "ready"))
+    return Rejected("扩展恢复范围", id, {grpc::StatusCode::FAILED_PRECONDITION, "所选专网或纵密配置未完成采集"});
 
   std::unique_lock lock(work_, std::defer_lock);
   status = wait.Acquire(lock, "恢复确认工作锁", id);
@@ -149,7 +151,7 @@ grpc::Status BackupRelay::ApplyRestore(grpc::ServerContext *context, const rpc::
   result->set_message("已登记恢复任务，下位机将停止业务模块并重启应用进程");
   bool published = false;
   status = store_.ForDevice(identity.device_id, identity.token)
-               .StageRestore(pending.payload, selected.current_sha256(), confirmed.include_network(),
+               .StageRestore(pending.payload, selected.current_sha256(), confirmed.include_dispatch(),
                              selected.request_id(), &published);
   if (!status.ok() && !published)
     return Rejected(status.error_code() == grpc::StatusCode::ABORTED ? "恢复确认目标配置已变化" : "恢复任务暂存",
@@ -160,8 +162,9 @@ grpc::Status BackupRelay::ApplyRestore(grpc::ServerContext *context, const rpc::
     LOG_ERROR("恢复任务文件已替换，接入已冻结，目录同步未确认，重启后按原编号核实，请求={}", RequestTag(id));
     return {grpc::StatusCode::UNKNOWN, "恢复任务持久性未确认，请按原编号查询"};
   }
-  LOG_INFO("恢复任务已暂存，接入已冻结，等待应用重启，请求={}，换机={}，覆盖网络={}", RequestTag(id),
-           selected.source_device_id() != identity.device_id, confirmed.include_network());
+  LOG_INFO("恢复任务已暂存，等待应用重启，请求={}，换机={}，调度专网={}，纵密由上位机写回={}",
+           RequestTag(id), selected.source_device_id() != identity.device_id, confirmed.include_dispatch(),
+           confirmed.include_vertical());
   return grpc::Status::OK;
 } catch (...) {
   LOG_ERROR("恢复请求处理异常，请按原任务编号查询结果");

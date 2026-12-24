@@ -174,7 +174,7 @@ void Recover(const fs::path &dir) {
       Reject(dir, task.request_id(), "设备接入身份已变化，本次恢复未执行。");
       return;
     }
-    const auto current = Project(before.raw);
+    const auto current = CaptureImage(dir, before.raw);
     if (Digest(Encode(current)) != task.expected_digest()) {
       Reject(dir, task.request_id(), "目标配置已变化，本次恢复未执行，请重新预演。");
       return;
@@ -230,8 +230,8 @@ grpc::Status SnapshotStore::Capture(Snapshot *out) const {
     Exclusive lock(dir_);
     const auto local = ReadConfiguration(dir_);
     CheckBinding(local.identity);
-    const auto image = Project(local.raw);
     Snapshot data;
+    const auto image = CaptureImage(dir_, local.raw, &data);
     data.payload = Encode(image);
     data.sha256 = Digest(data.payload);
     for (const auto &part : image.parts()) data.section_count += part.has_value();
@@ -248,17 +248,24 @@ grpc::Status SnapshotStore::Preview(std::string_view payload, RestorePlan *out) 
     const auto incoming = Decode(payload);
     const auto local = ReadConfiguration(dir_);
     CheckBinding(local.identity);
-    const auto current = Project(local.raw);
-    // 先验证与本机排除项的合并结果，避免确认后才发现路由冲突。
-    (void)Project(Merge(incoming, current, local.raw, true));
+    const auto current = CaptureImage(dir_, local.raw);
+    // 主清单仅列实际会恢复的业务变化，拨号及其自启单独提示。合并时一并校验本机保留路由。
+    const auto business = Project(Merge(incoming, current, local.raw, false));
     RestorePlan plan;
+    plan.schema_version = incoming.version();
+    if (incoming.version() == 2) {
+      const auto external = DecodeVertical(incoming.vertical_json());
+      plan.address_state = external.addresses;
+      plan.device_state = external.device;
+    }
     plan.current_sha256 = Digest(Encode(current));
-    plan.network_changed = BootNetworkChanged(incoming, current);
+    plan.network_changed = BootNetworkChanged(incoming, current) ||
+                           !Equal(incoming.parts(Dialer), current.parts(Dialer));
     for (int slot = 0; slot < Count; ++slot) {
+      if (slot == Access || slot == Dialer) continue;
       const auto &from = current.parts(slot);
-      const auto &to = incoming.parts(slot);
+      const auto &to = business.parts(slot);
       if (Equal(from, to)) continue;
-      plan.network_changed |= NetworkSlot(slot);
       const char *action = !to.has_value() ? "移除" : (!from.has_value() ? "新增" : "更新");
       plan.changes.emplace_back(std::string(action) + kLabels[slot]);
     }
@@ -286,7 +293,7 @@ grpc::Status SnapshotStore::StageRestore(std::string_view payload, std::string_v
       if (published) *published = true;
       return;
     }
-    const auto current = Project(local.raw);
+    const auto current = CaptureImage(dir_, local.raw);
     Require(expected_current_sha256 == Digest(Encode(current)), "目标配置与预演时不同，请重新预演", Code::ABORTED);
     const auto incoming = Decode(payload);
     (void)Project(Merge(incoming, current, local.raw, include_network));

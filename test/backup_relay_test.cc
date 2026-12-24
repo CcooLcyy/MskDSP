@@ -1,11 +1,15 @@
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +32,42 @@ namespace b = mskdsp::backup;
 namespace rpc = mskdsp::platform::remote::v1;
 namespace pa = mskdsp::platformagent;
 using Frames = std::vector<rpc::BackupFrame>;
+
+// 使用测试令牌模拟接收端，独立解封两路上传流，不将随机数或密文相等当作验收条件。
+void OpenUpload(const Frames &frames, rpc::BackupHeader *header, std::string *plain) {
+  ASSERT_GE(frames.size(), 2u);
+  const auto &aad = frames.front().header();
+  ASSERT_TRUE(header->ParseFromString(aad));
+  ASSERT_EQ(header->purpose(), "upload");
+  ASSERT_EQ(header->nonce().size(), 12u);
+  std::string body;
+  for (size_t i = 1; i < frames.size(); ++i) body += frames[i].data();
+  ASSERT_EQ(body.size(), header->byte_count() + 16);
+  std::string verifier;
+  ASSERT_TRUE(b::BackupDigest("test-token", &verifier).ok());
+  const auto label = "mskdsp/config-backup/v1/upload/" + header->device_id();
+  std::array<unsigned char, 32> key{};
+  unsigned count = 0;
+  const auto data = [](const std::string &s) { return reinterpret_cast<const unsigned char *>(s.data()); };
+  ASSERT_NE(HMAC(EVP_sha256(), verifier.data(), static_cast<int>(verifier.size()), data(label), label.size(),
+                 key.data(), &count), nullptr);
+  ASSERT_EQ(count, key.size());
+  std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+  ASSERT_TRUE(ctx);
+  ASSERT_EQ(EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, key.data(), data(header->nonce())), 1);
+  int size = 0;
+  ASSERT_EQ(EVP_DecryptUpdate(ctx.get(), nullptr, &size, data(aad), static_cast<int>(aad.size())), 1);
+  plain->resize(body.size());
+  auto *out = reinterpret_cast<unsigned char *>(plain->data());
+  ASSERT_EQ(EVP_DecryptUpdate(ctx.get(), out, &size, data(body), static_cast<int>(body.size() - 16)), 1);
+  ASSERT_EQ(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16, body.data() + body.size() - 16), 1);
+  int tail = 0;
+  ASSERT_EQ(EVP_DecryptFinal_ex(ctx.get(), out + size, &tail), 1);
+  plain->resize(static_cast<size_t>(size + tail));
+  std::string digest;
+  ASSERT_TRUE(b::BackupDigest(*plain, &digest).ok());
+  ASSERT_EQ(header->sha256(), digest);
+}
 
 bool ReportsBusy(const grpc::ClientContext &context) {
   const auto &metadata = context.GetServerTrailingMetadata();
@@ -134,7 +174,9 @@ public:
         header.purpose() != "upload" || header.device_id() != "test-dsp" || header.base_id() != (latest ? latest->snapshot_id() : ""))
       return grpc::Status(grpc::StatusCode::ABORTED, "基线不一致");
     size_t length = 0;
+    received = {frame};
     while (reader->Read(&frame)) {
+      received.push_back(frame);
       if (!frame.header().empty() || frame.data().empty() || frame.data().size() > b::kFrameBytes)
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "无效帧");
       length += frame.data().size();
@@ -143,13 +185,16 @@ public:
     record->set_snapshot_id(std::string(32, uploads++ == 0 ? 'a' : 'b'));
     record->set_device_id(header.device_id());
     record->set_sha256(header.sha256());
-    record->set_schema_version(1);
+    record->set_schema_version(header.schema_version());
+    record->set_address_state(header.address_state());
+    record->set_device_state(header.device_state());
     record->set_section_count(header.section_count());
     record->set_byte_count(header.byte_count());
     latest = *record;
     if (invalidReceipt) record->set_section_count(record->section_count() + 1);
     return grpc::Status::OK;
   }
+  Frames received;
   std::atomic<unsigned> uploads{0};
   std::atomic_bool unavailable{false};
   std::atomic_bool invalidHead{false}, invalidReceipt{false};
@@ -223,7 +268,8 @@ protected:
     if (busy) *busy = ReportsBusy(ctx);
     return status;
   }
-  grpc::Status Transfer(const rpc::BackupExport &request, const rpc::BackupStatus &observed) {
+  grpc::Status Transfer(const rpc::BackupExport &request, const rpc::BackupStatus &observed,
+                        Frames *output = nullptr) {
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + 10s);
     auto reader = client->ExportBackup(&ctx, request);
@@ -231,6 +277,7 @@ protected:
     rpc::BackupHeader header;
     std::size_t frames = 0, ciphertext = 0;
     while (reader->Read(&frame)) {
+      if (output) output->push_back(frame);
       EXPECT_EQ(frame.SerializeAsString().find("test-token"), std::string::npos);
       if (frames++ == 0) {
         EXPECT_TRUE(header.ParseFromString(frame.header()));
@@ -251,6 +298,9 @@ protected:
       EXPECT_EQ(header.sha256(), observed.sha256());
       EXPECT_EQ(header.byte_count(), observed.byte_count());
       EXPECT_EQ(header.section_count(), observed.section_count());
+      EXPECT_EQ(header.schema_version(), observed.schema_version());
+      EXPECT_EQ(header.address_state(), observed.address_state());
+      EXPECT_EQ(header.device_state(), observed.device_state());
       EXPECT_EQ(ciphertext, observed.byte_count() + 16);
     } else {
       EXPECT_EQ(frames, 0u);
@@ -359,6 +409,90 @@ TEST_F(BackupRelayTest, DirectFirstBackupAndDigestDeduplication) {
   EXPECT_EQ(platform.uploads.load(), 2U);
 }
 
+// 相同配置直传和断网代传解密后逐字节一致，采集时间不生成新版本，纵密独立变更必须上传。
+TEST_F(BackupRelayTest, BothChannelsExportIdenticalVerticalAndBusinessContent) {
+  ChangeConfig();
+  const auto path = dir / "vertical-backup.json";
+  const auto publish = [&](long long when, const std::string &route, std::string_view cert = "ZA==") {
+    std::ofstream output(path);
+    output << R"({"version":1,"captured_at":)" << when
+           << R"(,"address_state":"ready","addresses":["1.1.1.1","1.1.1.2","1.1.1.3","1.1.2.1","1.1.2.2","1.1.2.3"],)"
+           << R"("device_state":"ready","tables":{"network":"YQ==","routes":")" << route
+           << R"(","tunnels":"","policies":""},"certificates":[{"name":"gateway.cer","data":")"
+           << cert << R"("}]})";
+    output.close();
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+  };
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  publish(now - 60, "Yg==");
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  rpc::BackupHeader direct, relayed;
+  std::string a, bpayload;
+  ASSERT_NO_FATAL_FAILURE(OpenUpload(platform.received, &direct, &a));
+  EXPECT_EQ(direct.schema_version(), 2u);
+  EXPECT_EQ(direct.address_state(), "ready");
+  EXPECT_EQ(direct.device_state(), "ready");
+  EXPECT_NE(a.find("1.1.2.3"), std::string::npos);
+  EXPECT_NE(a.find("Yg=="), std::string::npos);
+  EXPECT_NE(a.find("gateway.cer"), std::string::npos);
+  EXPECT_NE(a.find("ZA=="), std::string::npos);
+  EXPECT_NE(a.find("broker.local"), std::string::npos);
+  publish(now, "Yg==");
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  EXPECT_EQ(platform.uploads.load(), 1u);
+  online = false;
+  rpc::BackupStatus status;
+  ASSERT_TRUE(Probe(&status).ok());
+  rpc::BackupExport request;
+  request.set_device_id(status.device_id());
+  request.set_expected_sha256(status.sha256());
+  Frames frames;
+  ASSERT_TRUE(Transfer(request, status, &frames).ok());
+  ASSERT_NO_FATAL_FAILURE(OpenUpload(frames, &relayed, &bpayload));
+  EXPECT_EQ(a, bpayload);
+  EXPECT_EQ(direct.sha256(), relayed.sha256());
+  EXPECT_EQ(direct.section_count(), relayed.section_count());
+  EXPECT_EQ(direct.address_state(), relayed.address_state());
+  EXPECT_EQ(direct.device_state(), relayed.device_state());
+  publish(now, "Yw==");
+  EXPECT_FALSE(Transfer(request, status).ok());
+  online = true;
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  EXPECT_EQ(platform.uploads.load(), 2u);
+  publish(now, "Yw==", "ZQ==");
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  EXPECT_EQ(platform.uploads.load(), 3u);
+  publish(now - 3600, "Yw==");
+  ASSERT_TRUE(Probe(&status).ok());
+  EXPECT_EQ(status.device_state(), "stale");
+  EXPECT_EQ(status.address_state(), "error");
+  EXPECT_NE(status.sha256(), direct.sha256());
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  EXPECT_EQ(platform.uploads.load(), 4u);
+  ASSERT_NO_FATAL_FAILURE(OpenUpload(platform.received, &direct, &a));
+  online = false;
+  frames.clear();
+  request.set_expected_sha256(status.sha256());
+  ASSERT_TRUE(Transfer(request, status, &frames).ok());
+  ASSERT_NO_FATAL_FAILURE(OpenUpload(frames, &relayed, &bpayload));
+  EXPECT_EQ(a, bpayload);
+  EXPECT_EQ(direct.sha256(), relayed.sha256());
+  EXPECT_EQ(direct.section_count(), relayed.section_count());
+  EXPECT_EQ(direct.device_state(), "stale");
+  EXPECT_EQ(relayed.device_state(), "stale");
+  EXPECT_EQ(a.find("gateway.cer"), std::string::npos);
+  EXPECT_EQ(a.find("1.1.2.3"), std::string::npos);
+  EXPECT_NE(a.find("broker.local"), std::string::npos);
+  // 授权和采集恢复后要补传，不能停留在仅业务已同步的版本。
+  online = true;
+  publish(now, "Yw==", "ZQ==");
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  EXPECT_EQ(platform.uploads.load(), 5u);
+  ASSERT_NO_FATAL_FAILURE(OpenUpload(platform.received, &direct, &a));
+  EXPECT_EQ(direct.device_state(), "ready");
+  EXPECT_NE(a.find("gateway.cer"), std::string::npos);
+}
+
 // 事务已提交但回执损坏时先报错，下一次按平台真实版本去重，不能制造空首备。
 TEST_F(BackupRelayTest, RejectsInconsistentVersionHeadAndReceipt) {
   platform.invalidReceipt = true;
@@ -387,7 +521,7 @@ TEST_F(BackupRelayTest, OfflineRelayIsBoundToIdentityAndObservedDigest) {
   EXPECT_FALSE(Transfer(request, current).ok());
 }
 
-// 预演不影响运行，换机须再次确认，回环远程通道不能覆盖网络，重复许可不会再次重启。
+// 预演不影响运行，换机须再次确认，禁用旧网络覆盖，重复许可不会再次重启。
 TEST_F(BackupRelayTest, RequiresReplacementConfirmationAndSingleUsePermit) {
   rpc::RestoreConfirmation confirmation;
   ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation));

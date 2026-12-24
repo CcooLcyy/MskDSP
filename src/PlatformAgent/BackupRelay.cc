@@ -114,7 +114,9 @@ grpc::Status BackupRelay::GetBackupStatus(grpc::ServerContext *context, const rp
   if (context->IsCancelled()) return Cancelled();
   result->set_device_id(identity.device_id);
   result->set_platform_target(platformagent::kPlatformTarget);
-  result->set_schema_version(1);
+  result->set_schema_version(current.schema_version);
+  result->set_address_state(current.address_state);
+  result->set_device_state(current.device_state);
   result->set_section_count(current.section_count);
   result->set_sha256(current.sha256);
   result->set_byte_count(current.payload.size());

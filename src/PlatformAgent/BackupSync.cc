@@ -37,7 +37,7 @@ grpc::Status BackupRelay::SyncOnce(rpc::BackupService::StubInterface &client, st
     if (!status.ok()) return status;
   }
   if (head.has_latest() && (head.latest().device_id() != id.device_id ||
-      !HexId(head.latest().snapshot_id()) || head.latest().schema_version() != 1 ||
+      !HexId(head.latest().snapshot_id()) || (head.latest().schema_version() != 1 && head.latest().schema_version() != 2) ||
       head.latest().byte_count() == 0 || head.latest().byte_count() > kMaxSnapshotBytes ||
       head.latest().sha256().size() != 64 || !std::all_of(head.latest().sha256().begin(), head.latest().sha256().end(),
           [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })))
@@ -52,8 +52,10 @@ grpc::Status BackupRelay::SyncOnce(rpc::BackupService::StubInterface &client, st
     if (!status.ok()) return status;
   }
   if (head.has_latest() && head.latest().sha256() == current.sha256) {
-    if (head.latest().byte_count() != current.payload.size() || head.latest().section_count() != current.section_count)
-      return {grpc::StatusCode::DATA_LOSS, "平台已有配置的大小或项目数不一致"};
+    if (head.latest().byte_count() != current.payload.size() || head.latest().section_count() != current.section_count ||
+        head.latest().schema_version() != current.schema_version || head.latest().address_state() != current.address_state ||
+        head.latest().device_state() != current.device_state)
+      return {grpc::StatusCode::DATA_LOSS, "平台已有配置的大小、项目数、版本或采集状态不一致"};
     LOG_DEBUG("平台已有设备当前配置，跳过重复备份，设备={}", id.device_id);
     return grpc::Status::OK;
   }
@@ -76,9 +78,11 @@ grpc::Status BackupRelay::SyncOnce(rpc::BackupService::StubInterface &client, st
   if (!status.ok()) return status;
   if (!written || record.device_id() != id.device_id || !HexId(record.snapshot_id()) ||
       record.sha256() != current.sha256 || record.byte_count() != current.payload.size() ||
-      record.schema_version() != 1 || record.section_count() != current.section_count)
+      record.schema_version() != current.schema_version || record.section_count() != current.section_count ||
+      record.address_state() != current.address_state || record.device_state() != current.device_state)
     return {grpc::StatusCode::DATA_LOSS, "备份回执不完整，稍后重新核对平台版本"};
-  LOG_INFO("平台已确认完整配置备份，设备={}，版本={}", id.device_id, record.snapshot_id());
+  LOG_INFO("平台已确认设备配置备份，设备={}，版本={}，专网地址={}，纵密装置={}", id.device_id,
+           record.snapshot_id(), record.address_state(), record.device_state());
   return grpc::Status::OK;
 }
 

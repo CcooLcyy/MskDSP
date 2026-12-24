@@ -71,7 +71,8 @@ inline Image Blank() {
   return image;
 }
 inline void CheckLayout(const Image &image) {
-  Require(image.version() == 1 && image.parts_size() == Count, "不支持的快照版本或配置项不完整");
+  Require((image.version() == 1 || image.version() == 2) && image.parts_size() == Count,
+          "不支持的快照版本或配置项不完整");
   for (int slot = 0; slot < Count; ++slot)
     Require(image.parts(slot).id() == static_cast<uint32_t>(slot + 1), "快照含有重复、未知或顺序错误的分区");
 }
@@ -111,7 +112,17 @@ bool NetworkSlot(int slot);
 void ProjectStartup(Part *startup);
 void MergeStartup(const Image &incoming, const Image &current, bool includeNetwork, Image *next);
 bool BootNetworkChanged(const Image &incoming, const Image &current);
-Image Project(const Image &raw);
+struct Vertical {
+  std::string encoded;
+  std::string addresses;
+  std::string device;
+  uint32_t sections{};
+};
+constexpr size_t kMaximumVertical = 32u * 1024u * 1024u;
+std::optional<std::string> ReadVerticalFile(const fs::path &dir);
+Vertical DecodeVertical(std::string_view bytes);
+Image CaptureImage(const fs::path &dir, const Image &raw, Snapshot *metadata = nullptr);
+Image Project(const Image &raw, bool legacy = false);
 Image Decode(std::string_view payload);
 Image Merge(const Image &incoming, const Image &current, const Image &raw, bool includeNetwork);
 void ValidateAccess(const wire::Access &access);

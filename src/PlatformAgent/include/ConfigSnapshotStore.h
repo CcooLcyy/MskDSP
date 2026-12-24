@@ -13,12 +13,18 @@ struct Snapshot {
   std::string payload;
   std::string sha256;
   uint32_t section_count{};
+  uint32_t schema_version{1};
+  std::string address_state;
+  std::string device_state;
 };
 
 struct RestorePlan {
   std::string current_sha256;
   std::vector<std::string> changes;
   bool network_changed{};
+  uint32_t schema_version{};
+  std::string address_state;
+  std::string device_state;
 };
 
 class SnapshotStore {

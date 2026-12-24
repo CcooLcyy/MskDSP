@@ -238,36 +238,15 @@ pa::PlatformAccessLoad ReadAccess(const fs::path &dir) {
   Require(access.error.empty(), "无法核对本机平台接入配置", Code::FAILED_PRECONDITION);
   return access;
 }
-wire::Access Settings(const pa::StoredPlatformAccess &saved) {
-  wire::Access access;
-  access.set_enabled(saved.config.enabled);
-  access.set_ssh_enabled(saved.config.sshEnabled);
-  access.set_ssh_port(saved.config.sshPort);
-  access.set_revision(saved.revision);
-  const auto &network = saved.config.networkConfig;
-  access.set_interface_name(network.interfaceName);
-  access.set_gateway(network.gateway);
-  for (const auto &address : network.dnsServers) access.add_dns_servers(address);
-  return access;
-}
 pa::OrdinaryNetworkConfig Network(const wire::Access &access) {
   return {access.interface_name(), access.gateway(), {access.dns_servers().begin(), access.dns_servers().end()}};
 }
-void ReplaceAccess(const fs::path &dir, const Local &next) {
-  auto local = ReadAccess(dir);
-  Require(!next.identity.empty() && Identity(local.saved.config) == next.identity, "目标设备接入身份已变化", Code::ABORTED);
-  auto settings = Parse<wire::Access>(next.raw.parts(Access).value());
-  ValidateAccess(settings);
-  local.saved.revision = settings.revision();
-  local.saved.config.sshEnabled = settings.ssh_enabled();
-  local.saved.config.sshPort = static_cast<uint16_t>(settings.ssh_port());
-  local.saved.config.enabled = settings.enabled();
-  local.saved.config.networkConfig = Network(settings);
-  Require(pa::ValidatePlatformAccess(local.saved.config).empty(), "目标机当前身份不满足接入要求", Code::FAILED_PRECONDITION);
-  CheckIO(pa::PlatformAccessStore(dir / "platform_access.json").Save(local.saved) == pa::PlatformAccessSave::Durable);
-}
 
 }  // namespace
+
+std::optional<std::string> ReadVerticalFile(const fs::path &dir) {
+  return ReadFile(dir / "vertical-backup.json", kMaximumVertical, true);
+}
 
 std::string ReadIdentity(const fs::path &dir) {
   return Identity(ReadAccess(dir).saved.config);
@@ -283,7 +262,6 @@ Local ReadConfiguration(const fs::path &dir) {
   (void)Exists(dir, true);
   const auto access = ReadAccess(dir);
   local.identity = Identity(access.saved.config);
-  local.raw.mutable_parts(Access)->set_value(Encode(Settings(access.saved)));
   size_t remaining = kMaximumLocal;
   if (auto content = ReadFile(dir / kStartupFile, remaining)) {
     remaining -= content->size();
@@ -292,8 +270,7 @@ Local ReadConfiguration(const fs::path &dir) {
   ReadRows(dir / "config.db", &local.raw, &remaining);
   // 明文文件与 SQLite 没有共享事务，二次验证两侧边界，若中途保存则由调用方稍后重取。
   const auto last = ReadAccess(dir);
-  Require(Identity(last.saved.config) == local.identity && Encode(Settings(last.saved)) == local.raw.parts(Access).value(),
-          "接入配置正在变化，请重试", Code::ABORTED);
+  Require(Identity(last.saved.config) == local.identity, "接入身份正在变化，请重试", Code::ABORTED);
   const auto startup = ReadFile(dir / kStartupFile, kMaximumLocal);
   const auto &part = local.raw.parts(Boot);
   Require(startup.has_value() == part.has_value() && (!startup || *startup == part.value()),
@@ -316,11 +293,12 @@ void ApplyConfiguration(const fs::path &dir, const Local &next) {
   if (!Equal(startup, current.raw.parts(Boot)))
     Replace(dir / kStartupFile, startup.has_value() ? std::optional<std::string_view>(startup.value()) : std::nullopt);
   ReplaceRows(database, current.raw, next.raw);
-  if (!Equal(current.raw.parts(Access), next.raw.parts(Access))) ReplaceAccess(dir, next);
   const auto readback = ReadConfiguration(dir);
   Require(readback.identity == next.identity, "目标设备身份回读不一致", Code::DATA_LOSS);
-  for (int slot = 0; slot < Count; ++slot)
+  for (int slot = 0; slot < Count; ++slot) {
+    if (slot == Access) continue;  // 旧版回退副本也不得恢复目标设备的普通联网设置。
     Require(Equal(readback.raw.parts(slot), next.raw.parts(slot)), "持久化配置回读不一致", Code::DATA_LOSS);
+  }
 }
 
 void EnsurePrivateDirectory(const fs::path &dir) {

@@ -44,6 +44,7 @@ add_library(platformAgent STATIC
   PlatformAccessSupervisor.cc OrdinaryNetworkRuntime.cc
   BackupCipher.cc BackupRelay.cc BackupRestore.cc BackupSync.cc
   ConfigSnapshotStore.cc ConfigSnapshotData.cc ConfigSnapshotFiles.cc ConfigSnapshotStartup.cc
+  ConfigSnapshotVertical.cc
   "${PLATFORM_PROTO_GENERATED}/ConfigSnapshot.pb.cc"
   # 预演复用各模块的校验逻辑，不加载插件或启动现场任务。
   ../AGVC/AGC/AGCGroupValidation.cc ../AGVC/AGC/AGCDefaultPoints.cc ../AGVC/AGC/AGCControlProfileStore.cc

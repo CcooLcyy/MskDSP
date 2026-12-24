@@ -203,6 +203,23 @@ s["calls"].append(["host-network-prepare"])
 p.write_text(json.dumps(s))
 sys.exit(31 if s.get("host_prepare_fail") else 0)
 ''', encoding='utf-8')
+        # 安装包实际解出并执行 zipapp，但绝不让安装器测试接触真实服务或授权。
+        collector = scripts / 'vertical_backup'
+        collector.mkdir()
+        (scripts / 'update').mkdir()
+        shutil.copyfile(Path(__file__).with_name('update') / 'lower_update_task.py',
+                        scripts / 'update/lower_update_task.py')
+        for source in Path(__file__).with_name('vertical_backup').glob('*.py'):
+            (collector / source.name).write_bytes(b'')
+        (collector / '__main__.py').write_text('''import json, os, sys
+from pathlib import Path
+assert sys.argv[1:] in (["preflight"], ["install"])
+p = Path(os.environ["MOCK_DOCKER_STATE"])
+s = json.loads(p.read_text())
+s["calls"].append(["vertical-backup-" + sys.argv[1]])
+p.write_text(json.dumps(s))
+sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
+''', encoding='utf-8')
         self.payload = self.root / "payload.tar"
         self.installed = self.root / "installed.tar"
         self.state_path = self.root / "state.json"
@@ -337,12 +354,40 @@ sys.exit(31 if s.get("host_prepare_fail") else 0)
         self.assertLess(next(i for i, call in enumerate(state) if call[0] == 'load'), prepared)
         stopped = state.index(['stop', '--time', '25', 'a' * 64])
         removed = state.index(['rm', 'a' * 64])
+        self.assertLess(state.index(['vertical-backup-preflight']), stopped)
         for index, call in enumerate(state):
             if call[0] == "cp":
                 self.assertLess(prepared, index)
                 self.assertLess(index, stopped)
         self.assertLess(stopped, removed)
         self.assertEqual(state[stopped + 1][0], "inspect")
+
+    # 新装和托管升级共用同一内置采集器，容器运行检查通过后才部署。
+    def test_vertical_backup_installed_after_container_check(self):
+        for managed in (False, True):
+            with self.subTest(managed=managed):
+                result = self.run_installer(managed_update=managed)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = json.loads(self.state_path.read_text())["calls"]
+                self.assertEqual(calls.count(["vertical-backup-install"]), 1)
+                installed = calls.index(["vertical-backup-install"])
+                self.assertTrue(any(call[0] == "inspect" and "Running" in " ".join(call)
+                                    for call in calls[:installed]))
+                self.assertNotIn(b"@@MSKDSP_VERTICAL_BACKUP@@", self.package.read_bytes())
+
+    # 宿主服务安装失败必须报告给托管升级，避免误报已启用备份。
+    def test_vertical_backup_install_failure_is_not_success(self):
+        result = self.run_installer(managed_update=True, collector_preflight_fail=True, container_status="running")
+        self.assertEqual(result.returncode, 78)
+        self.assertEqual(self.calls("stop"), [])
+        self.assertEqual(self.calls("vertical-backup-install"), [])
+        result = self.run_installer(managed_update=True, collector_install_fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(result.returncode, 78)
+        self.assertEqual(len(self.calls("vertical-backup-install")), 1)
+        result = self.run_installer(host_prepare_fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls("vertical-backup-install"), [])
 
     # 停止无法确认时不移除业务容器、不修改现场文件，也不创建新容器。
     def test_unconfirmed_stop_preserves_existing_installation(self):

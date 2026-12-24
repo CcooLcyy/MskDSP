@@ -7,7 +7,12 @@ service BackupService {
   rpc GetBackupHead(BackupTarget) returns (BackupHead);
   rpc UploadBackup(stream BackupFrame) returns (BackupRecord);
   rpc ListBackups(BackupQuery) returns (BackupList);
+  // 只读查询有备份的来源设备，按设备分页。选定后用 ListBackups 查单机历史。
+  rpc ListBackupDevices(BackupDeviceQuery) returns (BackupDeviceList);
   rpc PrepareRestore(RestoreSelection) returns (stream BackupFrame);
+  // 预演后只读获取所选专网或纵密的受保护补充材料，仅限原维护会话。
+  // 首帧携带随机数，后续帧为密文。选择过期或两端状态不满足时必须重新预演。
+  rpc GetRestoreSupplement(RestoreSupplementRequest) returns (stream BackupFrame);
   rpc AuthorizeRestore(RestoreConfirmation) returns (RestorePermit);
 }
 
@@ -38,6 +43,8 @@ message BackupRecord {
   // 由服务端按认证通道填写 direct 或 relay。
   string via = 10;
   bool retired = 11;
+  string address_state = 12;
+  string device_state = 13;
 }
 message BackupQuery {
   // 空值列出可访问的全部历史，支持按名称、编号或设备 ID 搜索。
@@ -48,6 +55,26 @@ message BackupQuery {
 }
 message BackupList {
   repeated BackupRecord records = 1;
+  bool has_more = 2;
+}
+message BackupDeviceQuery {
+  // 换机时排除当前恢复目标。未连接目标时留空。
+  string exclude_device_id = 1;
+  string search = 2; // 按设备名称、铭牌编号或 ID 搜索。
+  uint32 limit = 3; // 缺省 50 台，最多 100 台。
+  uint32 offset = 4; // 跳过的设备数。
+}
+message BackupDevice {
+  string device_id = 1;
+  string device_sn = 2;
+  string display_name = 3;
+  int64 last_backup_at_ms = 4; // 与单机历史首条的 created_at_ms 一致。
+  uint64 backup_count = 5; // 此设备的全部版本数。
+  bool retired = 6; // 已注销设备仅对管理员可见。
+}
+message BackupDeviceList {
+  // 最近入库的设备在前。按完整设备 ID 去重，离线原机也可查询。
+  repeated BackupDevice devices = 1;
   bool has_more = 2;
 }
 message BackupProbe {
@@ -64,6 +91,8 @@ message BackupStatus {
   uint32 schema_version = 6;
   // 仅在预演前生成。32 位随机小写十六进制，10 分钟后失效。
   string request_id = 7;
+  string address_state = 8;
+  string device_state = 9;
 }
 message BackupExport {
   string device_id = 1;
@@ -87,6 +116,8 @@ message BackupHeader {
   RestoreSelection restore = 9;
   string source_sn = 10; // 恢复时由平台核实
   string target_sn = 11;
+  string address_state = 12;
+  string device_state = 13;
 }
 message RestoreSelection {
   string source_device_id = 1;
@@ -101,6 +132,13 @@ message RestorePreview {
   string target_sn = 3;
   repeated string changes = 4;
   bool network_changed = 5;
+  string address_state = 6;
+  string device_state = 7;
+}
+message RestoreSupplementRequest {
+  RestoreSelection selection = 1;
+  bool include_dispatch = 2;
+  bool include_vertical = 3;
 }
 message RestoreConfirmation {
   RestoreSelection selection = 1;
@@ -108,7 +146,9 @@ message RestoreConfirmation {
   string target_sn = 3;
   bool confirmed = 4;
   bool confirm_replacement = 5;
-  bool include_network = 6;
+  bool include_network = 6; // 旧版使用，不得映射为 v2 选项。
+  bool include_dispatch = 7;
+  bool include_vertical = 8;
 }
 message RestorePermit {
   bytes confirmation = 1;
