@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ import subprocess
 import tempfile
 import warnings
 
-from update.lower_update_task import require_no_acl, verify_root_group
+from update.lower_update_task import TrustCheckError, require_no_acl, verify_root_group
 
 from . import protocol
 
@@ -104,6 +105,13 @@ def atomic_write(path, payload, mode=0o600):
             pass
 
 
+def reject_directory(path, info, reason):
+    # 仅记录固定目录和权限信息，不转发账号查询结果或底层异常。
+    logging.error('纵密采集目录检查失败，路径 %s，权限 %04o，UID %d，GID %d，原因 %s',
+                  path, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, reason)
+    raise PermissionError(reason) from None
+
+
 class Host:
     def __init__(self, root=Path('/'), owner=0):
         self.root = root
@@ -113,7 +121,8 @@ class Host:
         self.conf = root / 'data/mskdsp/conf'
         self.authorization = self.auth_dir / 'authorization.json'
         self.blocked = self.state / 'authentication.blocked'
-        self.system_dirs = {root / name for name in ('usr', 'usr/local', 'usr/local/libexec', 'etc')}
+        # 仅对固定的系统祖先核验 root 组写权限，不能扩展到存放服务定义的 system 目录。
+        self.system_dirs = {root / name for name in ('usr', 'usr/local', 'usr/local/libexec', 'etc', 'etc/systemd')}
 
     def directory(self, path, *, private=False, create=False):
         # 生产入口始终从 / 开始，不允许由环境变量、账号字符串或装置回包选择路径。
@@ -129,16 +138,19 @@ class Host:
             info = current.lstat()
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != self.owner
                     or info.st_mode & (0o077 if restricted else 0o002)):
-                raise PermissionError('宿主机目录权限不安全')
-            require_no_acl(current)
+                reject_directory(current, info, '目录类型、属主或访问权限不符合要求')
+            try:
+                require_no_acl(current)
+            except TrustCheckError:
+                reject_directory(current, info, '目录存在额外 ACL 或无法核验 ACL')
             if info.st_mode & 0o020:
                 if current not in self.system_dirs or info.st_gid != 0:
-                    raise PermissionError('宿主机目录允许非受信组写入')
+                    reject_directory(current, info, '此目录不允许组写或所属组不是 root')
                 if not checked:
                     try:
                         verify_root_group()
                     except (OSError, ValueError, subprocess.SubprocessError):
-                        raise PermissionError('无法确认系统目录的受信组') from None
+                        reject_directory(current, info, '无法确认 root 组仅包含特权账号')
                     checked = True
         return path
 
