@@ -196,6 +196,9 @@ grpc::Status LinkManager::validateLinkConfig(const IEC104Proto::LinkConfig &conf
   if (config.role() != IEC104Proto::ROLE_SERVER && config.role() != IEC104Proto::ROLE_CLIENT) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "role 不能为空");
   }
+  if (!IEC104Proto::CommunicationMode_IsValid(config.communication_mode())) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "IEC104 通信模式无效");
+  }
   if (config.station_role() != IEC104Proto::STATION_ROLE_UNSPECIFIED &&
       config.station_role() != IEC104Proto::STATION_ROLE_MASTER &&
       config.station_role() != IEC104Proto::STATION_ROLE_SLAVE) {
@@ -362,6 +365,8 @@ grpc::Status LinkManager::fillLinkInfoLocked(const LinkRuntime &link, IEC104Prot
   }
   out->Clear();
   *out->mutable_config() = link.config;
+  // 旧的落盘配置缺少此字段，回读时也要显式告知上位机实际使用的标准模式。
+  out->mutable_config()->set_communication_mode(link.config.communication_mode());
   out->set_conn_id(link.connId);
   out->set_state(link.state);
   out->set_last_error(link.lastError);
@@ -732,6 +737,10 @@ grpc::Status LinkManager::saveLinkConfigLocked(LinkRuntime &link, const IEC104Pr
     ++link.soeReplayGeneration;
   }
   link.config = config;
+  // 旧上位机更新其他参数时不携带通信模式，保留已保存的选择。显式传 0 则恢复标准模式。
+  if (!config.has_communication_mode() && previousConfig.has_communication_mode()) {
+    link.config.set_communication_mode(previousConfig.communication_mode());
+  }
   const auto status = saveLinksLocked();
   if (!status.ok()) {
     link.config = previousConfig;
@@ -741,6 +750,10 @@ grpc::Status LinkManager::saveLinkConfigLocked(LinkRuntime &link, const IEC104Pr
   if (wasReplayEnabled != replayEnabled) {
     LOG_INFO("IEC104 更新 SOE 重连补传: conn_name={}, 开启={}, 批次={}",
              config.conn_name(), replayEnabled, link.soeReplayGeneration);
+  }
+  if (link.config.communication_mode() != previousConfig.communication_mode()) {
+    LOG_INFO("IEC104 通信模式已保存: conn_name={}, 模式={}", config.conn_name(),
+             link.config.communication_mode() == IEC104Proto::COMMUNICATION_MODE_COMPATIBLE ? "兼容模式" : "标准模式");
   }
   return grpc::Status::OK;
 }
@@ -1203,6 +1216,7 @@ grpc::Status LinkManager::ListLinks(IEC104Proto::ListLinksResponse *out) const {
   }
   std::lock_guard<std::mutex> lock(mu_);
   out->Clear();
+  out->set_supports_communication_mode(true);
   for (const auto &[_, link] : linksByName_) {
     auto *elem = out->add_links();
     fillLinkInfoLocked(link, elem);

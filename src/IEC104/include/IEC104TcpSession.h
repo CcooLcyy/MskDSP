@@ -133,6 +133,8 @@ private:
   uint16_t sendAckedSeq_ = 0;
   uint16_t recvSeqExpected_ = 0;
   size_t sendUnacked_ = 0;
+  // 仅在本次数据传输中生效，累计确认推进前只允许忽略一次越界 S 帧。
+  bool ignoredOutOfRangeSFrame_ = false;
   size_t recvSinceLastAck_ = 0;
   bool dataTransferActive_ = false;
   // 仅为跨线程查询与周期发送门控提供原子镜像，其余会话状态仍由 io_ 线程维护。
@@ -276,7 +278,7 @@ private:
   static uint16_t seqDistance(uint16_t from, uint16_t to);
   static Apci parseApci(const IEC104Proto::APCIParameters& in);
 
-  void handleAck(uint16_t remoteAckSeq);
+  void handleAck(uint16_t remoteAckSeq, bool canRestoreTolerance);
   void setDataTransferActive(bool active, const char* reason);
   bool isMasterStation() const;
   void sendAutoInterrogation(uint8_t qoi);

@@ -541,7 +541,24 @@ TEST_F(SnapshotTest, RebindsLinksWithoutOverwritingLocalConnections) {
   EXPECT_EQ(Capture(target).sha256, incoming.sha256);
 }
 
-// 验证点表变化只隔离受影响链路的旧补传批次，顺序和来源批次变化不构成新的配置。
+// 验证快照拒绝无法识别的 IEC104 通信模式，防止恢复后设备无法加载链路。
+TEST_F(SnapshotTest, RejectsUnknownIec104CommunicationMode) {
+  IEC104Proto::LinksConfig links;
+  auto *link = links.add_links();
+  link->set_conn_id(1);
+  auto *config = link->mutable_config();
+  config->set_conn_name("station");
+  config->set_role(IEC104Proto::ROLE_SERVER);
+  config->mutable_local()->set_port(2404);
+  Save(source, "IEC104", "links", links);
+  Snapshot result;
+  ASSERT_TRUE(SnapshotStore(source).Capture(&result).ok());
+  config->set_communication_mode(static_cast<IEC104Proto::CommunicationMode>(2));
+  Save(source, "IEC104", "links", links);
+  EXPECT_FALSE(SnapshotStore(source).Capture(&result).ok());
+}
+
+// 验证点表变化只隔离受影响链路的旧补传批次，保留通信模式和未变更链路的批次。
 TEST_F(SnapshotTest, ReplacesReplayGenerationOnlyForChangedLink) {
   IEC104Proto::LinksConfig links;
   for (int index : {1, 2}) {
@@ -553,6 +570,7 @@ TEST_F(SnapshotTest, ReplacesReplayGenerationOnlyForChangedLink) {
     cfg->mutable_local()->set_port(2403 + index);
     cfg->set_conn_name("station-" + std::to_string(index));
     cfg->set_soe_replay_enabled(true);
+    if (index == 2) cfg->set_communication_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
   }
   Save(target, "IEC104", "links", links);
   links.mutable_links()->SwapElements(0, 1);
@@ -572,6 +590,7 @@ TEST_F(SnapshotTest, ReplacesReplayGenerationOnlyForChangedLink) {
     if (item.config().conn_name() == "station-1") {
       EXPECT_GT(item.soe_replay_generation(), 101u);
     } else {
+      EXPECT_EQ(item.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
       EXPECT_EQ(item.soe_replay_generation(), 102u);
     }
   }

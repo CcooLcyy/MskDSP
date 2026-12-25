@@ -174,7 +174,47 @@ TEST(IEC104LinkManagerTest, UpsertLinkCreateOnlyReturnsConnId) {
   EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_STOPPED);
   EXPECT_EQ(info.connection_state(), IEC104Proto::CONNECTION_STATE_DISCONNECTED);
   EXPECT_EQ(info.config().conn_name(), "conn-1");
+  EXPECT_TRUE(info.config().has_communication_mode());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
   EXPECT_TRUE(state.HasConnection("IEC104", "conn-1"));
+}
+
+// 验证：空设备也声明通信模式能力，未知值在建链和修改前拒绝，旧客户端更新保留原模式。
+TEST(IEC104LinkManagerTest, ValidatesAndPreservesCommunicationModePerLink) {
+  FakeDataCenterState state;
+  LinkManager mgr("IEC104");
+  mgr.setDataCenterStub(MakeStub(&state));
+  IEC104Proto::ListLinksResponse links;
+  ASSERT_TRUE(mgr.ListLinks(&links).ok());
+  EXPECT_TRUE(links.supports_communication_mode());
+  EXPECT_EQ(links.links_size(), 0);
+
+  auto request = MakeClientLinkReq("mode-a");
+  IEC104Proto::LinkInfo info;
+  request.mutable_config()->set_communication_mode(static_cast<IEC104Proto::CommunicationMode>(2));
+  EXPECT_EQ(mgr.UpsertLink(request, &info).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_FALSE(state.HasConnection("IEC104", "mode-a"));
+
+  request.mutable_config()->set_communication_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  ASSERT_TRUE(mgr.UpsertLink(request, &info).ok());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  ASSERT_TRUE(mgr.UpsertLink(MakeClientLinkReq("mode-b"), &info).ok());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+
+  request.set_create_only(false);
+  request.mutable_config()->clear_communication_mode();
+  request.mutable_config()->set_ca(2);
+  ASSERT_TRUE(mgr.UpsertLink(request, &info).ok());
+  EXPECT_EQ(info.config().ca(), 2u);
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  request.mutable_config()->set_communication_mode(static_cast<IEC104Proto::CommunicationMode>(9));
+  EXPECT_EQ(mgr.UpsertLink(request, &info).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(mgr.GetLink("mode-a", &info).ok());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  request.mutable_config()->set_communication_mode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  ASSERT_TRUE(mgr.UpsertLink(request, &info).ok());
+  EXPECT_TRUE(info.config().has_communication_mode());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
 }
 
 // 验证：当 DataCenter 已存在相同 (module_name, conn_name) 时，create_only UpsertLink 返回 ALREADY_EXISTS。
@@ -455,7 +495,7 @@ TEST(IEC104LinkManagerTest, UpsertPointTableRejectsWhenLinkRunning) {
   ASSERT_TRUE(mgr.StopLink("conn-running").ok());
 }
 
-// 验证：已具备点表的停止态链路执行 UpsertLink 更新后，仍保持 STOPPED。
+// 验证：运行时禁止切换通信模式，停止后更新仍保持 STOPPED，原连接编号不变。
 TEST(IEC104LinkManagerTest, UpsertLinkUpdateKeepsStoppedWhenPointTableReady) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
@@ -464,7 +504,7 @@ TEST(IEC104LinkManagerTest, UpsertLinkUpdateKeepsStoppedWhenPointTableReady) {
   mgr.setDataCenterStub(stub);
 
   const auto port = AllocateFreeTcpPort();
-  auto createReq = MakeServerLinkReq("conn-update", "0.0.0.0", port);
+  auto createReq = MakeServerLinkReq("conn-update", "127.0.0.1", port);
   IEC104Proto::LinkInfo created;
   ASSERT_TRUE(mgr.UpsertLink(createReq, &created).ok());
 
@@ -473,18 +513,26 @@ TEST(IEC104LinkManagerTest, UpsertLinkUpdateKeepsStoppedWhenPointTableReady) {
   *ptReq.add_points() = MakePoint("A", 100);
   ptReq.set_replace(true);
   ASSERT_TRUE(mgr.UpsertPointTable(ptReq).ok());
-  ASSERT_TRUE(mgr.StopLink("conn-update").ok());
+  ASSERT_TRUE(mgr.StartLink("conn-update").ok());
 
-  auto updateReq = MakeServerLinkReq("conn-update", "0.0.0.0", port);
+  auto updateReq = MakeServerLinkReq("conn-update", "127.0.0.1", port);
   updateReq.set_create_only(false);
   updateReq.mutable_config()->set_ca(2);
+  updateReq.mutable_config()->set_communication_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
 
   IEC104Proto::LinkInfo updated;
+  EXPECT_EQ(mgr.UpsertLink(updateReq, &updated).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  ASSERT_TRUE(mgr.GetLink("conn-update", &updated).ok());
+  EXPECT_EQ(updated.state(), IEC104Proto::LINK_STATE_RUNNING);
+  EXPECT_EQ(updated.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  ASSERT_TRUE(mgr.StopLink("conn-update").ok());
   ASSERT_TRUE(mgr.UpsertLink(updateReq, &updated).ok());
   EXPECT_EQ(updated.config().ca(), 2);
 
   IEC104Proto::LinkInfo got;
   ASSERT_TRUE(mgr.GetLink("conn-update", &got).ok());
+  EXPECT_EQ(got.conn_id(), created.conn_id());
+  EXPECT_EQ(got.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
   EXPECT_EQ(got.state(), IEC104Proto::LINK_STATE_STOPPED);
   EXPECT_TRUE(got.last_error().empty());
 }
@@ -646,7 +694,7 @@ TEST(IEC104LinkManagerTest, RenameLinkRejectsWhenLinkRunning) {
   ASSERT_TRUE(mgr.StopLink("conn-running-rename").ok());
 }
 
-// 验证：链路配置与点表落盘后，新实例恢复时仍会自动恢复链路连接功能。
+// 验证：通信模式随链路配置与点表落盘，新实例恢复时仍会自动恢复链路连接功能。
 TEST(IEC104LinkManagerTest, LoadPersistedConfigAutoStartsRestoredReadyLink) {
   ScopedTempDir dir;
   const auto configDbPath = dir.path() / "config.db";
@@ -661,6 +709,7 @@ TEST(IEC104LinkManagerTest, LoadPersistedConfigAutoStartsRestoredReadyLink) {
     mgr.setDataCenterStub(stub);
 
     auto req = MakeServerLinkReq("conn-persist", "0.0.0.0", port);
+    req.mutable_config()->set_communication_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
     IEC104Proto::LinkInfo info;
     ASSERT_TRUE(mgr.UpsertLink(req, &info).ok());
     connId = info.conn_id();
@@ -681,6 +730,7 @@ TEST(IEC104LinkManagerTest, LoadPersistedConfigAutoStartsRestoredReadyLink) {
     IEC104Proto::LinkInfo info;
     ASSERT_TRUE(mgr.GetLink("conn-persist", &info).ok());
     EXPECT_EQ(info.conn_id(), connId);
+    EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
     EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_RUNNING);
     EXPECT_TRUE(info.last_error().empty());
 

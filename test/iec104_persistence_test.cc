@@ -154,7 +154,7 @@ TEST(IEC104PersistenceTest, FixedPointSettingsSurviveModuleRestart) {
   ASSERT_TRUE(manager.StopLink("fixed-persist").ok());
 }
 
-// 验证：链路配置与点表在落盘后可被新 LinkManager 实例恢复，且恢复后会自动启动链路功能。
+// 验证：未指定通信模式的旧配置按标准模式回读，恢复链路连接功能和点表。
 TEST(IEC104PersistenceTest, LoadsPersistedLinkAndPointTableAfterRestart) {
   ScopedTempDir dir;
   const auto configDbPath = dir.path() / "config.db";
@@ -189,6 +189,8 @@ TEST(IEC104PersistenceTest, LoadsPersistedLinkAndPointTableAfterRestart) {
     EXPECT_EQ(info.conn_id(), connId);
     EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_RUNNING);
     EXPECT_EQ(info.config().station_role(), IEC104Proto::STATION_ROLE_SLAVE);
+    EXPECT_TRUE(info.config().has_communication_mode());
+    EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
     EXPECT_EQ(info.config().time_sync_tag(), "__time_sync__");
     EXPECT_TRUE(info.last_error().empty());
 

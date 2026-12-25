@@ -170,6 +170,7 @@ void TcpSession::Start(boost::asio::ip::tcp::socket socket) {
   sendAckedSeq_ = 0;
   recvSeqExpected_ = 0;
   sendUnacked_ = 0;
+  ignoredOutOfRangeSFrame_ = false;
   recvSinceLastAck_ = 0;
   testFramePending_ = false;
   pendingControlAsdu_.clear();
@@ -217,6 +218,7 @@ void TcpSession::Stop() {
     self->socket_.close(ec);
     self->dataTransferActive_ = false;
     self->sendUnacked_ = 0;
+    self->ignoredOutOfRangeSFrame_ = false;
     self->ackPending_ = false;
     self->recvSinceLastAck_ = 0;
     // 异步写入完成前，套接字仍引用队首报文的缓冲区。
@@ -723,7 +725,9 @@ void TcpSession::handleIFrame(const std::vector<uint8_t> &apdu) {
     return;
   }
 
-  handleAck(remoteAckSeq);
+  // 沿用原有确认与发送序号检查顺序，只有控制域有效的 I 帧才恢复容错资格。
+  const bool validControl = (apdu[2] & 0x01) == 0 && (apdu[4] & 0x01) == 0 && remoteSendSeq == recvSeqExpected_;
+  handleAck(remoteAckSeq, validControl);
   if (closing_) {
     return;
   }
@@ -756,7 +760,17 @@ void TcpSession::handleSFrame(const std::vector<uint8_t> &apdu) {
     LOG_WARNING("IEC104 未 STARTDT 即收到 S 帧: conn_name={}, nr={}", config_.conn_name(), remoteAckSeq);
     return;
   }
-  handleAck(remoteAckSeq);
+  // 起始字节和 S 帧类型已由分帧入口校验。仅在这里容错，避免放行携带错误确认的控制 I 帧。
+  const bool validFormat = apdu.size() == 6 && apdu[1] == 0x04 && apdu[3] == 0 && (apdu[4] & 0x01) == 0;
+  if (config_.communication_mode() == IEC104Proto::COMMUNICATION_MODE_COMPATIBLE && validFormat &&
+      !ignoredOutOfRangeSFrame_ && sendUnacked_ != 0 && seqDistance(sendAckedSeq_, remoteAckSeq) > sendUnacked_) {
+    ignoredOutOfRangeSFrame_ = true;
+    LOG_WARNING("IEC104 兼容模式忽略一次越界 S 帧，等待有效确认: conn_name={}, 确认号={}, 最旧={}, 未确认={}",
+                config_.conn_name(), remoteAckSeq, sendAckedSeq_, sendUnacked_);
+    return;
+  }
+  // 格式异常时保持原确认处理，但不能恢复兼容模式的单次容错资格。
+  handleAck(remoteAckSeq, validFormat);
 }
 
 void TcpSession::handleUFrame(const std::vector<uint8_t> &apdu) {
@@ -1971,7 +1985,7 @@ uint16_t TcpSession::seqDistance(uint16_t from, uint16_t to) {
   return static_cast<uint16_t>((to + 32768 - from) % 32768);
 }
 
-void TcpSession::handleAck(uint16_t remoteAckSeq) {
+void TcpSession::handleAck(uint16_t remoteAckSeq, bool canRestoreTolerance) {
   if (sendUnacked_ == 0) {
     if (remoteAckSeq != sendAckedSeq_) {
       LOG_ERROR("IEC104 无效确认: conn_name={}, 确认号={}, 期望={}", config_.conn_name(), remoteAckSeq, sendAckedSeq_);
@@ -2008,6 +2022,11 @@ void TcpSession::handleAck(uint16_t remoteAckSeq) {
   }
   sendAckedSeq_ = remoteAckSeq;
   sendUnacked_ -= diff;
+  if (ignoredOutOfRangeSFrame_ && canRestoreTolerance) {
+    ignoredOutOfRangeSFrame_ = false;
+    LOG_INFO("IEC104 兼容模式累计确认恢复: conn_name={}, 确认号={}, 本次确认={}, 剩余={}",
+             config_.conn_name(), remoteAckSeq, diff, sendUnacked_);
+  }
   LOG_DEBUG("IEC104 确认更新: conn_name={}, 已确认={}, 剩余={}", config_.conn_name(), diff, sendUnacked_);
   if (!acknowledgedSoeSequences.empty() && onSoeAcknowledged_) {
     LOG_DEBUG("IEC104 SOE 收到累计确认: conn_name={}, 条数={}, nr={}",
@@ -2057,6 +2076,7 @@ void TcpSession::setDataTransferActive(bool active, const char *reason) {
   ackPending_ = false;
   recvSinceLastAck_ = 0;
   sendUnacked_ = 0;
+  ignoredOutOfRangeSFrame_ = false;
   sendAckedSeq_ = sendSeq_;
   pendingControlAsdu_.clear();
   pendingAsdu_.clear();

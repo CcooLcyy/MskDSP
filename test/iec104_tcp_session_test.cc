@@ -11,6 +11,7 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <poll.h>
 #include <string>
 #include <thread>
@@ -43,6 +44,7 @@ constexpr uint8_t kApduStart = 0x68;
 constexpr uint8_t kUStartDtAct = 0x07;
 constexpr uint8_t kUStartDtCon = 0x0B;
 constexpr uint8_t kUTestFrAct = 0x43;
+constexpr uint8_t kUTestFrCon = 0x83;
 constexpr uint8_t kTypeIdSinglePoint = 1;
 constexpr uint8_t kTypeIdSinglePointWithTime = 30;
 constexpr uint8_t kTypeIdMeasuredValueShort = 13;
@@ -330,7 +332,214 @@ IEC104Proto::LinkConfig MakeConfig(const std::string& name,
   apci->set_t3(t3);
   return config;
 }
+
+// 使用真实回环连接观察窗口、确认回调及关闭行为，不直接修改会话内部序号。
+struct AckSession {
+  boost::asio::io_context io;
+  SocketPair sockets = MakeConnectedSockets(io);
+  std::shared_ptr<IEC104::TcpSession> session;
+  std::promise<void> closed;
+  std::atomic<int> commands{0};
+  std::mutex mutex;
+  std::vector<uint64_t> acknowledged;
+  std::jthread worker;
+
+  explicit AckSession(IEC104Proto::CommunicationMode mode, int t1 = 10) {
+    auto config = MakeConfig("确认序号校验", IEC104Proto::ROLE_SERVER, 5, t1, 5, 15, 8);
+    config.mutable_apci()->set_k(2);
+    config.set_communication_mode(mode);
+    session = std::make_shared<IEC104::TcpSession>(io, config, false);
+    session->SetClosedCallback([this]() { closed.set_value(); });
+    session->SetCommandCallback([this](const IEC104::CommandValue&) {
+      ++commands;
+      return IEC104::CommandResult{};
+    });
+    session->SetSoeAcknowledgedCallback([this](const std::vector<uint64_t>& sequences) {
+      std::lock_guard lock(mutex);
+      acknowledged.insert(acknowledged.end(), sequences.begin(), sequences.end());
+    });
+    session->Start(std::move(sockets.session_socket));
+    worker = ModuleManager::StartModuleThread(IEC104LibInfo.LIB_NAME, [this]() { io.run(); });
+  }
+
+  ~AckSession() { io.stop(); }
+
+  void Send(const std::vector<uint8_t>& frame) {
+    boost::asio::write(sockets.peer_socket, boost::asio::buffer(frame));
+  }
+
+  std::vector<uint8_t> Read() {
+    return ReadApduWithTimeout(sockets.peer_socket, std::chrono::seconds(2), "确认序号测试");
+  }
+
+  void Activate() {
+    Send(BuildUFrame(kUStartDtAct));
+    ASSERT_EQ(Read(), BuildUFrame(kUStartDtCon));
+  }
+
+  void QueueSoe(uint64_t id) {
+    IEC104::SoeEvent event;
+    event.eventSequence = id;
+    event.value.ioa = 9;
+    event.value.type = IEC104Proto::POINT_TYPE_SINGLE;
+    event.value.boolValue = id % 2 != 0;
+    event.value.tsMs = 1710000000000;
+    session->SendSoe(event);
+  }
+
+  void ExpectSoe(uint16_t sendSeq) {
+    const auto frame = Read();
+    ASSERT_GT(frame.size(), 6u);
+    EXPECT_EQ(FrameTypeOf(frame), FrameType::I);
+    EXPECT_EQ(frame[6], kTypeIdSinglePointWithTime);
+    EXPECT_EQ(ParseSeq(frame, 2), sendSeq);
+  }
+
+  std::vector<uint64_t> Acknowledged() {
+    std::lock_guard lock(mutex);
+    return acknowledged;
+  }
+
+  void ExpectClosed(const std::vector<uint64_t>& expectedAcknowledged = {}) {
+    ASSERT_EQ(closed.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(commands.load(), 0);
+    EXPECT_EQ(Acknowledged(), expectedAcknowledged);
+  }
+};
 }  // 命名空间结束
+
+// 验证标准模式仍在收到第一条越界 S 帧时断开，未确认 SOE 不会被标记送达。
+TEST(IEC104TcpSessionTest, StandardRejectsFirstOutOfRangeAck) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+  link.Send(BuildSFrame(8463));
+  link.ExpectClosed();
+}
+
+// 验证兼容模式忽略一次越界，不释放满窗口。只有 S 或 I 帧的有效累计确认推进后才能再次容错。
+TEST(IEC104TcpSessionTest, CompatibleKeepsWindowUntilCumulativeAckAdvances) {
+  for (const bool useIFrame : {false, true}) {
+    SCOPED_TRACE(useIFrame ? "I 帧确认" : "S 帧确认");
+    AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    ASSERT_NO_FATAL_FAILURE(link.Activate());
+    link.QueueSoe(101);
+    link.QueueSoe(102);
+    link.QueueSoe(103);
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
+    link.Send(BuildSFrame(8463));
+    link.Send(BuildUFrame(kUTestFrAct));
+    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+    EXPECT_TRUE(link.Acknowledged().empty());
+
+    link.Send(useIFrame ? BuildIFrame(0, 1, {0xFF, 1, 0, 0, 0, 0}) : BuildSFrame(1));
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(2));
+    EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+    link.Send(BuildSFrame(0));
+    link.Send(BuildUFrame(kUTestFrAct));
+    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+    EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+    link.Send(BuildSFrame(3));
+    link.Send(BuildUFrame(kUTestFrAct));
+    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+    EXPECT_EQ(link.Acknowledged(), (std::vector<uint64_t>{101, 102, 103}));
+  }
+}
+
+// 验证重复确认、测试帧、重复激活和新发数据均不恢复单次容错资格。
+TEST(IEC104TcpSessionTest, CompatibleRejectsSecondInvalidAckWithoutProgress) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+  link.Send(BuildSFrame(8463));
+  link.Send(BuildSFrame(0));
+  link.Send(BuildUFrame(kUTestFrAct));
+  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(102);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
+  link.Send(BuildSFrame(8463));
+  link.ExpectClosed();
+}
+
+// 验证兼容模式不会放宽无待确认数据、异常格式 S 帧及携带非法序号的控制 I 帧。
+TEST(IEC104TcpSessionTest, CompatibleStillRejectsEmptyWindowMalformedAndCommandFrames) {
+  const auto reject = [](const std::vector<uint8_t>& frame, bool pending) {
+    SCOPED_TRACE(::testing::PrintToString(frame));
+    AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    ASSERT_NO_FATAL_FAILURE(link.Activate());
+    if (pending) {
+      link.QueueSoe(101);
+      ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+    }
+    link.Send(frame);
+    link.ExpectClosed();
+  };
+  reject(BuildSFrame(2), false);
+  reject({0x68, 0x05, 0x01, 0, 4, 0, 0}, true);
+  reject({0x68, 0x04, 0x01, 1, 4, 0}, true);
+  reject({0x68, 0x04, 0x01, 0, 5, 0}, true);
+  reject(BuildIFrame(0, 2, BuildSetpointCommandAsdu(25089, 0.6F, false, kCotActivation)), true);
+  reject(BuildIFrame(1, 0, BuildSingleCommandAsdu(1, true, false, kCotActivation)), true);
+}
+
+// 验证保留位异常的 S 帧或 I 帧沿用原有确认处理，但不能恢复单次容错资格。
+TEST(IEC104TcpSessionTest, MalformedAckCannotRestoreTolerance) {
+  auto malformedS = BuildSFrame(1);
+  malformedS[3] = 1;
+  auto malformedI = BuildIFrame(0, 1, {0xFF, 1, 0, 0, 0, 0});
+  malformedI[4] |= 1;
+  for (const auto &malformed : {malformedS, malformedI}) {
+    SCOPED_TRACE(::testing::PrintToString(malformed));
+    AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    ASSERT_NO_FATAL_FAILURE(link.Activate());
+    link.QueueSoe(101);
+    link.QueueSoe(102);
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
+    link.Send(BuildSFrame(8463));
+    link.Send(malformed);
+    link.Send(BuildUFrame(kUTestFrAct));
+    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+    EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+    link.Send(BuildSFrame(8463));
+    link.ExpectClosed({101});
+  }
+}
+
+// 验证 STOPDT 后重新激活可再次容错，停止前的未确认 SOE 不会被新确认误认。
+TEST(IEC104TcpSessionTest, StopDataTransferClearsAckTolerance) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+  link.Send(BuildSFrame(8463));
+  link.Send(BuildUFrame(0x13));
+  ASSERT_EQ(link.Read(), BuildUFrame(0x23));
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(102);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
+  link.Send(BuildSFrame(8463));
+  link.Send(BuildSFrame(2));
+  link.Send(BuildUFrame(kUTestFrAct));
+  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+  EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{102});
+}
+
+// 验证兼容模式忽略越界确认后，未获有效确认仍由 T1 到期断开。
+TEST(IEC104TcpSessionTest, IgnoredInvalidAckDoesNotPreventT1Timeout) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+  link.Send(BuildSFrame(8463));
+  link.Send(BuildUFrame(kUTestFrAct));
+  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+  link.ExpectClosed();
+}
 
 // 验证 TCP 会话建立和停止时都会回调独立的连接状态。
 TEST(IEC104TcpSessionTest, ConnectionStateCallbackTracksStartAndStop) {

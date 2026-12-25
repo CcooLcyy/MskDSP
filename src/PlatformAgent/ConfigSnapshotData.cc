@@ -152,6 +152,7 @@ void MergeCenter(const Part &source, Part *target, Connections *registry) {
 }
 
 void CheckIecLink(const IEC104Proto::LinkConfig &config) {
+  Require(IEC104Proto::CommunicationMode_IsValid(config.communication_mode()), "IEC104 通信模式无效");
   const auto bytes = config.point_max_asdu_bytes();
   Require(IEC104Proto::StationRole_IsValid(config.station_role()) && config.ca() <= 65535 && config.oa() <= 255 &&
               (!bytes || (bytes >= 21 && bytes <= 249)), "IEC104 链路站址或报文参数无效");
