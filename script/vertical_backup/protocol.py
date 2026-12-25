@@ -18,6 +18,7 @@ import time
 
 
 ENDPOINT = ('11.22.33.44', 8888)
+MAINTENANCE_SOURCE = ('11.22.33.2', 0)
 TABLE_FILES = {'network': 'ip.txt', 'routes': 'route.txt', 'tunnels': 'tunnel.txt', 'policies': 'rule.txt'}
 LOGIN_FILES = ('account.txt', 'version.txt')
 MAX_FILE = 4 * 1024 * 1024
@@ -28,6 +29,20 @@ LOG = logging.getLogger(__name__)
 
 class Unauthorized(Exception):
     """不允许尝试其他身份、自动改密或重发认证包。"""
+
+    reason = 'authentication_failed'
+
+
+class LicenseRequired(Unauthorized):
+    reason = 'license_required'
+
+
+class PasswordExpired(Unauthorized):
+    reason = 'password_expired'
+
+
+class Busy(Exception):
+    """检测到前台操作，留待下一轮。"""
 
 
 def require(expression: bool) -> None:
@@ -46,15 +61,21 @@ def memory_file(contents):
         yield f'/proc/self/fd/{descriptor}'
 
 
-def tls_context(config):
-    require(isinstance(config, dict) and set(config) == {'version', 'operator', 'administrator', 'tls'})
-    require(type(config['version']) is int and config['version'] == 1)
+def validate_accounts_config(config):
+    require(type(config['version']) is int and config['version'] in (1, 2))
+    field = 'login_digest' if config['version'] == 2 else 'password'
     for role in ('operator', 'administrator'):
         account = config[role]
-        require(isinstance(account, dict) and set(account) == {'username', 'password'})
+        require(isinstance(account, dict) and set(account) == {'username', field})
         require(isinstance(account['username'], str) and USER.fullmatch(account['username']))
-        require(isinstance(account['password'], str) and re.fullmatch(r'[ -~]{1,32}', account['password']))
+        pattern = r'[0-9A-F]{64}' if field == 'login_digest' else r'[ -~]{1,32}'
+        require(isinstance(account[field], str) and re.fullmatch(pattern, account[field]))
     require(config['operator']['username'] != config['administrator']['username'])
+
+
+def tls_context(config):
+    require(isinstance(config, dict) and set(config) == {'version', 'operator', 'administrator', 'tls'})
+    validate_accounts_config(config)
     tls = config['tls']
     mandatory = {'server_name', 'ca_pem', 'client_certificate_pem', 'client_private_key_pem'}
     require(isinstance(tls, dict) and mandatory <= set(tls) <= mandatory | {'key_password', 'server_certificate_sha256'})
@@ -68,6 +89,14 @@ def tls_context(config):
     hashlib.new('sm3')
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if config['version'] == 2:
+        # 新版配套信任文件是由 CA 签发的指定服务端证书，不是自签根。
+        # 仅对这一个锚点限定信任，握手仍检查名称和有效期，发登录前再核对叶证书。
+        require(tls['server_name'] == 'NARI' and 'server_certificate_sha256' in tls)
+        anchor = ssl.PEM_cert_to_DER_cert(tls['ca_pem'])
+        require(hmac.compare_digest(hashlib.sha256(anchor).hexdigest(), tls['server_certificate_sha256']))
+        # Python 3.9 尚未导出该枚举，宿主机 OpenSSL 1.1.1 已支持相同验证标志。
+        context.verify_flags |= getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0x80000)
     context.load_verify_locations(cadata=tls['ca_pem'])
     with memory_file(tls['client_certificate_pem']) as cert, memory_file(tls['client_private_key_pem']) as key:
         context.load_cert_chain(cert, key, password=lambda: tls.get('key_password', ''))
@@ -83,10 +112,18 @@ def remaining(deadline):
 
 @contextlib.contextmanager
 def connection(tls, context, deadline):
-    with socket.create_connection(ENDPOINT, timeout=remaining(deadline)) as transport:
+    # 维护通路由现场独立部署，采集器既不修改网络也不借用调度专网或默认出口。
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as transport:
+        transport.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'eth0.108\0')
+        transport.bind(MAINTENANCE_SOURCE)
+        transport.settimeout(remaining(deadline))
+        transport.connect(ENDPOINT)
         transport.settimeout(remaining(deadline))
         try:
             stream = context.wrap_socket(transport, server_hostname=tls['server_name'])
+        except ssl.SSLEOFError:
+            # 只在建立 TLS 前识别对端断流。此时还没有发送装置登录报文。
+            raise
         except ssl.SSLError as failure:
             raise Unauthorized() from failure
         with stream as session:
@@ -275,14 +312,23 @@ def validate_tables(tables, names):
 
 
 class Reader:
-    def __init__(self, stream, deadline):
+    def __init__(self, stream, deadline, check=None):
         self.stream = stream
         self.deadline = deadline
         self.allowed = set(LOGIN_FILES)
+        self.check = check
+        self.next_check = None
+
+    def yield_to_maintenance(self):
+        if self.check is not None:
+            self.check(self.stream)
+            self.next_check = time.monotonic() + 1
 
     def read(self, size):
         result = bytearray()
         while len(result) < size:
+            if self.next_check is not None and time.monotonic() >= self.next_check:
+                self.yield_to_maintenance()
             self.stream.settimeout(remaining(self.deadline))
             chunk = self.stream.recv(size - len(result))
             if not chunk:
@@ -303,23 +349,39 @@ class Reader:
 
     def login(self, account, role, gate):
         name = account['username'].encode('ascii')
-        digest = hashlib.new('sm3', name + account['password'].encode('ascii')).hexdigest().upper().encode()
+        if 'login_digest' in account:
+            digest = account['login_digest'].encode('ascii')
+        else:
+            digest = hashlib.new('sm3', name + account['password'].encode('ascii')).hexdigest().upper().encode()
         data = name + struct.pack('>i', len(digest)) + digest + bytes([role])
+        self.yield_to_maintenance()
+        # 在登录结果确定前，断电或应答中断不能被当作一次可重试的让行。
+        self.next_check = None
         # 发包前落盘。认证拒绝、断电或应答不明确都保留标记，不能定时盲重试。
         gate(True)
         try:
             self.send(12, len(name), data)
-            require(self.pair() == (12, 17))
+            command, reply = self.pair()
+            require(command == 12)
+            if reply == 1:
+                raise LicenseRequired()
+            require(reply == 17)
             _, update, length = self.read(3)
-            require(update == 0 and length == 14)
+            require(update in (0, 2) and length == 14)
             value = self.read(length).decode('ascii')
             require(value.isdigit())
             datetime.datetime.strptime(value, '%Y%m%d%H%M%S')
+            if update == 2:
+                raise PasswordExpired()
             validate_accounts(self.download('account.txt'), account['username'], role)
             version, newline, _ = self.download('version.txt').decode('utf-8').partition('\n')
             version = version.rstrip('\r')
             require(newline and 0 < len(version) <= 128 and re.fullmatch(r'[ -~]+', version))
             require(version.replace('wireless', '').strip())
+        except Busy:
+            # 仅在装置已明确接受登录、读取初始化文件时才可能让行。
+            gate(False)
+            raise
         except (OSError, ValueError) as failure:
             raise Unauthorized() from failure
         self.allowed = set(TABLE_FILES.values()) if role == 2 else {'certlist.txt'}
@@ -327,6 +389,7 @@ class Reader:
 
     def download(self, path):
         require(path in self.allowed)
+        self.yield_to_maintenance()
         base = path.rsplit('/', 1)[-1].encode('ascii')
         self.send(4, len(base), base)
         command, status = self.pair()
@@ -354,7 +417,7 @@ def collect(config, context, gate, check):
     deadline = time.monotonic() + 75
     check()
     with connection(config['tls'], context, deadline) as channel:
-        operator = Reader(channel, deadline)
+        operator = Reader(channel, deadline, check)
         operator.login(config['operator'], 2, gate)
         tables = {kind: operator.download(filename) for kind, filename in TABLE_FILES.items()}
         # 原协议没有原子导出命令，复读比对，避免一轮中跨越人工配置变更。
@@ -362,7 +425,7 @@ def collect(config, context, gate, check):
             require(tables[key] == operator.download(filename))
     check()
     with connection(config['tls'], context, deadline) as channel:
-        administrator = Reader(channel, deadline)
+        administrator = Reader(channel, deadline, check)
         administrator.login(config['administrator'], 1, gate)
         directory = administrator.download('certlist.txt')
         paths = catalog(directory)

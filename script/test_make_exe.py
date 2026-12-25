@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import gzip
 import bz2
@@ -374,6 +375,12 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
                 self.assertTrue(any(call[0] == "inspect" and "Running" in " ".join(call)
                                     for call in calls[:installed]))
                 self.assertNotIn(b"@@MSKDSP_VERTICAL_BACKUP@@", self.package.read_bytes())
+                header = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[0]
+                marks = [line for line in header.splitlines() if line.startswith(b"# MSKDSP_COLLECTOR_V1=")]
+                self.assertEqual(len(marks), 1)
+                encoded = header.split(b"sys.stdout.buffer.write(zlib.decompress(base64.b64decode('", 1)[1].split(b"'", 1)[0]
+                collector = zlib.decompress(base64.b64decode(encoded, validate=True))
+                self.assertEqual(marks[0].split(b"=", 1)[1], hashlib.sha256(collector).hexdigest().encode())
 
     # 宿主服务安装失败必须报告给托管升级，避免误报已启用备份。
     def test_vertical_backup_install_failure_is_not_success(self):

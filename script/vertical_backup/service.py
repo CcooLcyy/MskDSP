@@ -9,7 +9,7 @@ import ssl
 import time
 
 from . import protocol
-from .host import Busy, atomic_write
+from .host import BLOCK_REASONS, Busy, atomic_write
 
 
 MAX_BYTES = 32 * 1024 * 1024
@@ -36,7 +36,10 @@ def read_device(host):
         return 'ready', tables, certificates
     except Busy:
         return 'busy', {}, {}
-    except (protocol.Unauthorized, ssl.SSLCertVerificationError):
+    except (protocol.Unauthorized, ssl.SSLCertVerificationError) as error:
+        reason = error.reason if isinstance(error, protocol.Unauthorized) else 'authentication_failed'
+        host.gate(True, reason)
+        LOG.warning('%s', BLOCK_REASONS[reason])
         return 'unauthorized', {}, {}
     except OSError:
         return 'unavailable', {}, {}

@@ -16,11 +16,14 @@ import re
 import stat
 import subprocess
 import tempfile
+from time import monotonic, sleep
 import warnings
 
 from update.lower_update_task import TrustCheckError, require_no_acl, verify_root_group
 
-from . import protocol
+from . import activity, protocol, provision
+from .activity import has_session
+from .protocol import Busy
 
 
 MAX_AUTH = 1024 * 1024
@@ -28,8 +31,11 @@ KEYS = ('TARGET_DEVICE', 'LOCAL_RTU_ADDRESS', 'LOCAL_SECURITY_ADDRESS', 'LOCAL_G
         'REMOTE_RTU_ADDRESS', 'REMOTE_SECURITY_ADDRESS', 'REMOTE_GATEWAY_ADDRESS')
 
 
-class Busy(Exception):
-    """检测到前台操作，留待下一轮。"""
+BLOCK_REASONS = {
+    'authentication_failed': '纵密认证未通过或结果不确定，已暂停自动认证',
+    'license_required': '纵密要求激活，请在纵密工作台处理厂商 License，采集器不会申请或导入',
+    'password_expired': '纵密密码已到期，请在纵密工作台处理，采集器不会修改密码',
+}
 
 
 def unique_object(pairs):
@@ -70,16 +76,6 @@ def parse_addresses(raw):
     return addresses
 
 
-def has_session(text):
-    # Linux 的 /proc/net/tcp 以主机字节序展示 IPv4，兼容映射的 IPv6 连接。
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) >= 4 and fields[3] in ('01', '02', '03') and fields[2].upper() in (
-                '2C21160B:22B8', '0000000000000000FFFF00002C21160B:22B8'):
-            return True
-    return False
-
-
 def sync_directory(path):
     fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -88,7 +84,7 @@ def sync_directory(path):
         os.close(fd)
 
 
-def atomic_write(path, payload, mode=0o600):
+def atomic_write(path, payload, mode=0o600, *, replace=True):
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.tmp.')
     try:
         with os.fdopen(descriptor, 'wb') as stream:
@@ -96,7 +92,12 @@ def atomic_write(path, payload, mode=0o600):
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            # 自动补缺时不允许覆盖最终检查后才出现的现场文件。
+            os.link(temporary, path)
+            os.unlink(temporary)
         sync_directory(path.parent)
     finally:
         try:
@@ -120,6 +121,7 @@ class Host:
         self.state = root / 'var/lib/mskdsp-vertical-backup'
         self.conf = root / 'data/mskdsp/conf'
         self.authorization = self.auth_dir / 'authorization.json'
+        self.revoked = self.auth_dir / 'revoked'
         self.blocked = self.state / 'authentication.blocked'
         # 仅对固定的系统祖先核验 root 组写权限，不能扩展到存放服务定义的 system 目录。
         self.system_dirs = {root / name for name in ('usr', 'usr/local', 'usr/local/libexec', 'etc', 'etc/systemd')}
@@ -184,7 +186,7 @@ class Host:
             return 'error', []
 
     @contextmanager
-    def lock(self, wait=False):
+    def lock(self, wait=False, *, timeout=0):
         self.directory(self.state, private=True)
         descriptor = os.open(self.state / 'collector.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         with os.fdopen(descriptor, 'r+b') as stream:
@@ -192,15 +194,32 @@ class Host:
             if (info.st_uid != self.owner or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or info.st_mode & 0o077):
                 raise PermissionError('采集锁权限不安全')
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = monotonic() + timeout if timeout else None
+            while True:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if deadline is None or (remaining := deadline - monotonic()) <= 0:
+                        raise
+                    sleep(min(remaining, 0.05))
             yield
 
-    def gate(self, pending):
+    def gate(self, pending, reason='authentication_failed'):
         if pending:
-            atomic_write(self.blocked, b'1\n')
+            if reason not in BLOCK_REASONS:
+                raise ValueError('认证暂停原因无效')
+            atomic_write(self.blocked, (reason + '\n').encode('ascii'))
         else:
             self.blocked.unlink(missing_ok=True)
             sync_directory(self.state)
+
+    def block_reason(self):
+        try:
+            value = self.read(self.blocked, 64, private=True).decode('ascii').strip()
+        except (OSError, ValueError):
+            return 'authentication_failed'
+        return value if value in BLOCK_REASONS else 'authentication_failed'
 
     def machine_binding(self):
         identity = self.read(self.root / 'etc/machine-id', 64).strip()
@@ -226,20 +245,60 @@ class Host:
                 config[key] = {'username': getpass(label + '账号:'), 'password': getpass(label + '密码:')}
         return json.dumps(config, separators=(',', ':')).encode('utf-8')
 
+    def _save(self, raw, *, replace=True):
+        if len(raw) > MAX_AUTH:
+            raise ValueError('采集资料过大')
+        self.directory(self.auth_dir, private=True)
+        # 本机绑定不会写入共享目录，调度业务备份也不携带采集身份。
+        binding = self.machine_binding().encode('ascii')
+        content = b'{"local":"' + binding + b'","authorization":' + raw + b'}'
+        atomic_write(self.authorization, content, replace=replace)
+
+    def provision_status(self):
+        self.directory(self.auth_dir, private=True)
+        self.directory(self.state, private=True)
+        if any(os.path.lexists(path) for path in (self.blocked, self.revoked, self.auth_dir / 'paused')):
+            return 'paused'
+        if not os.path.lexists(self.authorization):
+            self.machine_binding()
+            return 'needed'
+        try:
+            return 'existing' if self.credentials() is not None else 'paused'
+        except (protocol.Unauthorized, OSError, ValueError, RecursionError):
+            return 'paused'
+
+    def provision(self, raw):
+        # 探测与投递之间允许管理员修改资料。只在持锁复核后补缺，不能重置认证暂停。
+        with self.lock(timeout=2):
+            status = self.provision_status()
+            if status != 'needed':
+                return status
+            prepared = provision.convert(parse_authorization(raw))
+            status = self.provision_status()
+            if status != 'needed':
+                return status
+            try:
+                self._save(prepared, replace=False)
+            except FileExistsError:
+                return self.provision_status()
+            logging.info('已自动准备本机纵密只读采集资料，留待定时任务执行')
+            return 'prepared'
+
     def authorize(self, raw):
         config = parse_authorization(raw)
+        if not isinstance(config, dict) or config.get('version') != 1:
+            raise ValueError('现场专用资料格式错误')
         protocol.tls_context(config)
         with self.lock():
-            self.directory(self.auth_dir, private=True)
-            # 额外的本机绑定从不写入共享目录。现场同 CA 合法轮换服务端证书时无需重新授权。
-            binding = self.machine_binding().encode('ascii')
-            content = b'{"local":"' + binding + b'","authorization":' + raw + b'}'
-            atomic_write(self.authorization, content)
+            self._save(raw)
+            self.revoked.unlink(missing_ok=True)
+            sync_directory(self.auth_dir)
             self.gate(False)
 
     def revoke(self):
         with self.lock():
             self.directory(self.auth_dir, private=True)
+            atomic_write(self.revoked, b'1\n')
             self.authorization.unlink(missing_ok=True)
             sync_directory(self.auth_dir)
             self.gate(False)
@@ -247,11 +306,16 @@ class Host:
     def credentials(self):
         try:
             self.directory(self.auth_dir, private=True)
+            if os.path.lexists(self.revoked):
+                return None
             if os.path.lexists(self.blocked):
                 raise protocol.Unauthorized()
-            raw = self.read(self.authorization, MAX_AUTH + 128, private=True)
+            return self._bound_credentials()
         except FileNotFoundError:
             return None
+
+    def _bound_credentials(self):
+        raw = self.read(self.authorization, MAX_AUTH + 128, private=True)
         document = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
         if (not isinstance(document, dict) or set(document) != {'local', 'authorization'}
                 or not isinstance(document['local'], str) or not document['local'].isascii()
@@ -259,19 +323,27 @@ class Host:
             raise protocol.Unauthorized()
         return document['authorization']
 
-    def maintenance_active(self):
-        for name in ('tcp', 'tcp6'):
-            try:
-                with (self.root / 'proc/net' / name).open('r', encoding='ascii') as stream:
-                    if any(has_session(line) for line in stream):
-                        return True
-            except FileNotFoundError:
-                if name == 'tcp':
-                    raise
-        return False
+    def resume_managed(self):
+        """仅供管理员确认已完成投运后使用。不会联机、换身份或解除人工暂停。"""
+        with self.lock():
+            self.directory(self.auth_dir, private=True)
+            if os.path.lexists(self.revoked) or os.path.lexists(self.auth_dir / 'paused'):
+                raise PermissionError('采集已撤销或处于人工暂停')
+            if not os.path.lexists(self.blocked):
+                return False
+            config = self._bound_credentials()
+            if not isinstance(config, dict) or config.get('version') != 2:
+                raise PermissionError('仅能恢复本机自动准备的身份')
+            protocol.tls_context(config)
+            self.check_available()
+            self.gate(False)
+            return True
 
-    def check_available(self):
-        if os.path.lexists(self.auth_dir / 'paused') or self.maintenance_active():
+    def maintenance_active(self, own_socket=None):
+        return activity.maintenance_active(self.root, own_socket)
+
+    def check_available(self, own_socket=None):
+        if os.path.lexists(self.auth_dir / 'paused') or self.maintenance_active(own_socket):
             raise Busy()
         # 只探测既有升级锁，立即释放，绝不持锁访问装置或要求升级等待采集。
         try:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import base64
 import gzip
+import hashlib
 import io
 from pathlib import Path
 import shutil
@@ -133,7 +134,7 @@ def collector_archive(directory: Path) -> bytes:
     with zipfile.ZipFile(stream, 'w') as archive:
         sources = {'__main__.py': (directory / '__main__.py').read_bytes(), 'update/__init__.py': b'',
                    'update/lower_update_task.py': trust_checks(directory.parent / 'update/lower_update_task.py')}
-        for name in ('__init__.py', 'host.py', 'protocol.py', 'service.py', 'install.py'):
+        for name in ('__init__.py', 'host.py', 'protocol.py', 'service.py', 'install.py', 'activity.py', 'provision.py'):
             sources['vertical_backup/' + name] = (directory / name).read_bytes()
         for target, source in sources.items():
             compile(source, target, 'exec')
@@ -141,7 +142,8 @@ def collector_archive(directory: Path) -> bytes:
             entry = zipfile.ZipInfo(target)
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
-            archive.writestr(entry, source, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            # 整个归档统一压缩，复用各模块的公共文本并保留安装包头的增量索引空间。
+            archive.writestr(entry, source, compress_type=zipfile.ZIP_STORED)
     return stream.getvalue()
 
 
@@ -151,11 +153,14 @@ def package(source: Path, output: Path, helper: Path) -> None:
     header = output.read_bytes()
     placeholder = b"@@MSKDSP_NETWORKD_POLICY@@"
     collector = b"@@MSKDSP_VERTICAL_BACKUP@@"
-    if header.count(placeholder) != 1 or header.count(collector) != 1:
+    if header.count(placeholder) != 1 or header.count(collector) != 1 or not header.endswith(MARKER):
         sys.exit("安装器宿主机准备器嵌入位置不唯一")
     # 释放脚本头空间，避免新增采集器挤占增量传输索引。
     header = header.replace(placeholder, base64.b64encode(zlib.compress(helper_source, level=9)))
-    header = header.replace(collector, base64.b64encode(collector_archive(Path(__file__).with_name('vertical_backup'))))
+    archive = collector_archive(Path(__file__).with_name('vertical_backup'))
+    header = header.replace(collector, base64.b64encode(zlib.compress(archive, level=9)))
+    header = header[:-len(MARKER)] + b'# MSKDSP_COLLECTOR_V1=' + hashlib.sha256(archive).hexdigest().encode() + b'\n' + MARKER
+    print('已记录纵密只读采集程序校验标识，安装包不包含现场采集资料')
     size = source.stat().st_size
     if size > MAX_ARCHIVE_BYTES:
         sys.exit(f"原始镜像 tar 大小超过 4 GiB 限制，不能发布: {size} 字节")

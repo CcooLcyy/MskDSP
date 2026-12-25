@@ -18,8 +18,8 @@ def show_status(system):
         logging.warning('纵密采集状态已过期，请检查定时器和宿主机时间')
     elif status['device_state'] != 'ready':
         logging.warning({
-            'unconfigured': '本机尚未授予装置读取权限，六个业务地址独立采集',
-            'unauthorized': '本机授权或证书校验未通过，请核对装置身份、角色和凭据后重新授权',
+            'unconfigured': '本机纵密采集资料尚未就绪，六个业务地址独立采集',
+            'unauthorized': host.BLOCK_REASONS[system.block_reason()],
             'unavailable': '无法读取装置，请检查维护通路和目标端口',
             'busy': '检测到维护、暂停标记或升级任务，已避让本轮装置读取',
             'error': '装置回包、内容或一致性校验失败，请核对本机采集日志',
@@ -49,6 +49,23 @@ def main():
         install.deploy(system, Path(sys.argv[0]).read_bytes())
     elif command == 'collect':
         service.collect_once(system)
+    elif command == 'resume-managed':
+        if system.resume_managed():
+            logging.info('已解除本机自动采集的认证暂停，下一轮定时采集时生效')
+        else:
+            logging.info('未发现需要解除的认证暂停，未更改本机资料')
+    elif command == 'provision-status':
+        print(system.provision_status())
+    elif command == 'provision':
+        if not stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode):
+            raise PermissionError('自动准备仅接受部署管道')
+        state = system.provision_status()
+        if state != 'needed':
+            print(state)
+            return
+        # 只有 sudo 成功，且目标确认缺少资料后，才请求部署端传入正文。
+        print('MSKDSP_COLLECTOR_READY_V1', flush=True)
+        print(system.provision(sys.stdin.buffer.read(host.MAX_AUTH + 1)))
     elif command == 'authorize':
         source = os.fstat(sys.stdin.fileno())
         if sys.stdin.isatty():

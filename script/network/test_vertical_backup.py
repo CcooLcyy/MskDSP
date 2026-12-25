@@ -18,7 +18,7 @@ from unittest import mock
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vertical_backup import host, install, protocol, service
+from vertical_backup import host, install, provision, protocol, service
 from package_delta import collector_archive
 
 ADDRESSES = ['10.0.0.1', '10.0.0.2', '10.0.0.3', '10.1.0.1', '10.1.0.2', '10.1.0.3']
@@ -98,6 +98,7 @@ class ProtocolTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temporary.cleanup)
         root = Path(temporary.name)
+        cls.fixture_dir = root
         certificate, key = root / 'fixture.pem', root / 'fixture.key'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=fixture.invalid', '-keyout', str(key), '-out', str(certificate)],
@@ -120,16 +121,143 @@ class ProtocolTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 protocol.tls_context({**self.authorization, field: value})
 
+    def managed_wire(self, trust):
+        tls = self.authorization['tls']
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / 'cert').write_bytes(self.pem)
+            (directory / 'key').write_text(tls['client_private_key_pem'])
+            archive = subprocess.run(['openssl', 'pkcs12', '-export', '-in', 'cert', '-inkey', 'key',
+                                      '-passout', 'stdin'], cwd=temp, input=b'fixture-pass\n',
+                                     capture_output=True, check=True, timeout=10).stdout
+        accounts = {role: {'username': account['username'], 'login_digest': hashlib.new(
+            'sm3', (account['username'] + account['password']).encode()).hexdigest().upper()}
+            for role, account in CREDENTIALS.items()}
+        return {'version': 2, **accounts, 'tls': {'server_name': 'NARI', 'trust_der': [base64.b64encode(trust).decode()],
+                'identity_pkcs12': base64.b64encode(archive).decode(), 'unlock': 'fixture-pass'}}
+
+    def test_managed_profile_import_uses_existing_login_contract_and_no_account_password(self):
+        wire = self.managed_wire(self.der)
+        raw = provision.convert(wire)
+        for secret in (b'operator-fixture', b'admin-fixture', b'fixture-pass', b'identity_pkcs12'):
+            self.assertNotIn(secret, raw)
+        saved = host.parse_authorization(raw)
+        self.assertEqual(saved['tls']['server_certificate_sha256'], hashlib.sha256(self.der).hexdigest())
+        context = protocol.tls_context(saved)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        first, second = Channel(auth(2)), Channel(auth(2))
+        for channel, account in ((first, CREDENTIALS['operator']), (second, saved['operator'])):
+            protocol.Reader(channel, time.monotonic() + 5).login(account, 2, mock.Mock())
+        self.assertEqual(first.sent, second.sent)
+        for bad in ({**wire, 'operator': CREDENTIALS['operator']}, {**wire, 'extra': 'invalid'},
+                    {**wire, 'tls': {**wire['tls'], 'server_name': 'other.invalid'}},
+                    {**wire, 'tls': {**wire['tls'], 'unlock': 'wrong'}}):
+            with self.assertRaises(ValueError):
+                provision.convert(bad)
+
+    def test_managed_trust_matches_the_issued_leaf_and_still_checks_the_service_name(self):
+        root = self.fixture_dir
+        (root / 'leaf.ext').write_text('basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:NARI\n'
+                                       'extendedKeyUsage=serverAuth\n')
+        for command in (
+                ['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=NARI',
+                 '-keyout', 'leaf.key', '-out', 'leaf.csr'],
+                ['x509', '-req', '-in', 'leaf.csr', '-CA', 'fixture.pem', '-CAkey', 'fixture.key',
+                 '-extfile', 'leaf.ext', '-set_serial', '2', '-days', '1', '-out', 'leaf.pem']):
+            subprocess.run(['openssl', *command], cwd=root, capture_output=True, check=True, timeout=30)
+        der = ssl.PEM_cert_to_DER_cert((root / 'leaf.pem').read_text())
+        saved = host.parse_authorization(provision.convert(self.managed_wire(der)))
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(root / 'leaf.pem', root / 'leaf.key')
+        context = protocol.tls_context(saved)
+
+        def handshake(name):
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            client = context.wrap_bio(incoming, outgoing, server_hostname=name)
+            peer = server.wrap_bio(outgoing, incoming, server_side=True)
+            for _ in range(10):
+                try:
+                    client.do_handshake()
+                    return client.getpeercert(binary_form=True)
+                except ssl.SSLWantReadError:
+                    pass
+                try:
+                    peer.do_handshake()
+                except ssl.SSLWantReadError:
+                    pass
+            self.fail('模拟证书握手未在预期轮次结束')
+
+        self.assertEqual(handshake('NARI'), der)
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            handshake('other.invalid')
+        with self.assertRaises(ValueError):
+            protocol.tls_context({**saved, 'tls': {**saved['tls'], 'server_certificate_sha256': '0' * 64}})
+
     def test_pin_mismatch_closes_before_login(self):
         config = {**self.authorization['tls'], 'server_certificate_sha256': '0' * 64}
         channel = mock.MagicMock()
         channel.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = self.der
-        with mock.patch.object(protocol.socket, 'create_connection') as connect:
+        with mock.patch.object(protocol.socket, 'socket') as create:
             with self.assertRaises(protocol.Unauthorized):
                 with protocol.connection(config, channel, time.monotonic() + 10):
                     self.fail('证书不匹配不能进入登录阶段')
-            self.assertEqual(connect.call_args.args[0], ('11.22.33.44', 8888))
+            transport = create.return_value.__enter__.return_value
+            transport.setsockopt.assert_called_once_with(protocol.socket.SOL_SOCKET, protocol.socket.SO_BINDTODEVICE,
+                                                         b'eth0.108\0')
+            transport.bind.assert_called_once_with(('11.22.33.2', 0))
+            transport.connect.assert_called_once_with(('11.22.33.44', 8888))
             channel.wrap_socket.return_value.__enter__.return_value.sendall.assert_not_called()
+
+    def test_missing_maintenance_address_never_falls_back_to_another_interface(self):
+        with mock.patch.object(protocol.socket, 'socket') as create:
+            transport = create.return_value.__enter__.return_value
+            transport.bind.side_effect = OSError('未配置维护地址')
+            with self.assertRaises(OSError):
+                with protocol.connection(self.authorization['tls'], mock.Mock(), time.monotonic() + 10):
+                    self.fail('维护地址不可用时禁止建立 TLS')
+            transport.connect.assert_not_called()
+            create.assert_called_once()
+
+    def test_disconnected_before_tls_login_is_not_a_credential_rejection(self):
+        with mock.patch.object(protocol.socket, 'socket'):
+            context = mock.Mock()
+            context.wrap_socket.side_effect = ssl.SSLEOFError()
+            with self.assertRaises(ssl.SSLEOFError):
+                with protocol.connection(self.authorization['tls'], context, time.monotonic() + 10):
+                    self.fail('握手断流不能发送认证资料')
+            context.wrap_socket.side_effect = ssl.SSLCertVerificationError()
+            with self.assertRaises(protocol.Unauthorized):
+                with protocol.connection(self.authorization['tls'], context, time.monotonic() + 10):
+                    self.fail('证书失败时不能进入登录')
+
+    def test_maintenance_before_login_or_during_download_aborts_only_this_collection(self):
+        for before in (True, False):
+            first = Channel(auth(2) + transfer('ip.txt', TABLES['network']))
+            def check(own=None):
+                if own is first and (before or any(b'ip.txt' in packet for packet in first.sent)):
+                    raise host.Busy()
+            gate = mock.Mock()
+            with self.subTest(before=before), mock.patch.object(protocol, 'connection', return_value=first) as connect:
+                with self.assertRaises(host.Busy):
+                    protocol.collect(self.authorization, object(), gate, check)
+                connect.assert_called_once()
+                if before:
+                    self.assertEqual(first.sent, [])
+                    gate.assert_not_called()
+                else:
+                    self.assertNotIn(b'route.txt', b''.join(first.sent))
+                    self.assertEqual(gate.call_args_list, [mock.call(True), mock.call(False)])
+
+    def test_long_download_rechecks_activity_without_waiting_for_next_file(self):
+        channel = Channel(transfer('ip.txt', b'x' * 180))
+        check = mock.Mock(side_effect=[None, host.Busy()])
+        reader = protocol.Reader(channel, time.monotonic() + 30, check)
+        reader.allowed = {'ip.txt'}
+        with mock.patch.object(protocol.time, 'monotonic', side_effect=range(10000)), self.assertRaises(host.Busy):
+            reader.download('ip.txt')
+        self.assertEqual(check.call_args_list, [mock.call(channel), mock.call(channel)])
+        self.assertTrue(channel.source)
 
     def test_tables_and_all_type_five_certificates_use_read_commands_only(self):
         operator = b''.join(transfer(filename, TABLES[kind]) for kind, filename in SOURCES.items())
@@ -275,6 +403,8 @@ class HostTest(unittest.TestCase):
             self.assertIn(b'def verify_root_group(', helper)
             self.assertNotIn(b'class Backend', helper)
             self.assertNotIn(b'def run(self, operation)', helper)
+            self.assertIn('vertical_backup/provision.py', archive.namelist())
+            self.assertIn('vertical_backup/activity.py', archive.namelist())
             self.assertTrue(all(name.endswith('.py') for name in archive.namelist()))
         # 仅导入构建产物，不能在 CI 主机安装服务或连接实际装置。
         path = self.root / 'collector.pyz'
@@ -328,9 +458,80 @@ class HostTest(unittest.TestCase):
         self.unit.unlink()
         self.assertEqual(self.host.addresses(), ('missing', []))
 
-    def authorize(self):
+    def authorize(self, config=None):
         with mock.patch.object(protocol, 'tls_context', return_value=object()):
-            self.host.authorize(b'{"version":1}')
+            self.host.authorize(json.dumps(config or {'version': 1}).encode())
+
+    def test_automatic_provision_is_local_only_idempotent_and_preserves_explicit_revoke(self):
+        with mock.patch.object(provision, 'convert', return_value=b'{"version":2}') as convert, \
+                mock.patch.object(protocol, 'connection') as connection:
+            self.assertEqual(self.host.provision_status(), 'needed')
+            self.assertEqual(self.host.provision(b'{"version":2}'), 'prepared')
+            self.assertEqual(self.host.credentials(), {'version': 2})
+            saved = self.host.authorization.read_bytes()
+            self.assertEqual(self.host.authorization.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.host.provision(b'invalid'), 'existing')
+            self.assertEqual(self.host.authorization.read_bytes(), saved)
+            self.host.gate(True)
+            self.assertEqual(self.host.provision(b'invalid'), 'paused')
+            self.assertTrue(self.host.blocked.exists())
+            self.host.revoke()
+            self.assertIsNone(self.host.credentials())
+            install.deploy(self.host, b'update', mock.Mock())
+            self.assertEqual(self.host.provision(b'invalid'), 'paused')
+            self.assertFalse(self.host.authorization.exists())
+            self.assertEqual(list(self.conf.iterdir()), [])
+            convert.assert_called_once()
+            connection.assert_not_called()
+
+    def test_automatic_preparation_does_not_replace_manual_invalid_or_cross_machine_credentials(self):
+        self.authorize()
+        saved = self.host.authorization.read_bytes()
+        with mock.patch.object(provision, 'convert') as convert:
+            self.assertEqual(self.host.provision(b'invalid'), 'existing')
+            (self.root / 'etc/machine-id').write_text('b' * 32 + '\n')
+            self.assertEqual(self.host.provision(b'invalid'), 'paused')
+            self.assertEqual(self.host.authorization.read_bytes(), saved)
+            self.host.authorization.write_bytes(b'invalid')
+            self.assertEqual(self.host.provision(b'invalid'), 'paused')
+            self.assertEqual(self.host.authorization.read_bytes(), b'invalid')
+            convert.assert_not_called()
+
+    def test_automatic_preparation_refuses_paused_or_in_use_and_incomplete_payloads(self):
+        marker = self.host.auth_dir / 'paused'
+        marker.touch()
+        self.assertEqual(self.host.provision(b'invalid'), 'paused')
+        marker.unlink()
+        with self.host.lock(), mock.patch.object(host, 'monotonic', side_effect=[0, 3]), \
+                self.assertRaises(BlockingIOError):
+            self.host.provision(b'{}')
+        for bad in (b'{}', b'{"version":2,"version":2}', b'x' * (host.MAX_AUTH + 1)):
+            with self.assertRaises(ValueError):
+                self.host.provision(bad)
+        self.assertFalse(self.host.authorization.exists())
+
+    def test_first_timer_capture_does_not_prevent_preparation_after_short_local_contention(self):
+        with mock.patch.object(host.fcntl, 'flock', side_effect=[BlockingIOError(), None]), \
+                mock.patch.object(host, 'sleep') as pause, \
+                mock.patch.object(provision, 'convert', return_value=b'{"version":2}') as convert, \
+                mock.patch.object(protocol, 'connection') as connect:
+            self.assertEqual(self.host.provision(b'{"version":2}'), 'prepared')
+            pause.assert_called_once()
+            convert.assert_called_once()
+            connect.assert_not_called()
+
+    def test_late_manual_profile_is_never_overwritten_at_publication(self):
+        path = self.host.authorization
+        def late_file(source, target):
+            self.assertEqual(target, path)
+            path.write_bytes(b'local-profile')
+            path.chmod(0o600)
+            raise FileExistsError()
+        with mock.patch.object(host.os, 'link', side_effect=late_file), \
+                mock.patch.object(provision, 'convert', return_value=b'{"version":2}'):
+            self.assertEqual(self.host.provision(b'{"version":2}'), 'paused')
+        self.assertEqual(path.read_bytes(), b'local-profile')
+        self.assertEqual(list(self.host.auth_dir.iterdir()), [path])
 
     def test_published_result_is_stable_private_and_failure_keeps_last_good(self):
         self.authorize()
@@ -366,6 +567,71 @@ class HostTest(unittest.TestCase):
             self.assertEqual(collect.call_count, 2)
         self.host.revoke()
         self.assertEqual(service.collect_once(self.host)['device_state'], 'unconfigured')
+
+    def test_license_and_expired_password_suspend_login_without_device_writes(self):
+        for response, reason in ((frame(12, 1), 'license_required'), (auth(2, expired=True), 'password_expired'),
+                                 (frame(12, 0, b'\x00'), 'authentication_failed')):
+            self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
+            channel = Channel(response)
+            with self.subTest(reason=reason), mock.patch.object(protocol, 'tls_context', return_value=object()), \
+                    mock.patch.object(protocol, 'connection', return_value=channel) as connect:
+                for _ in range(2):
+                    result = service.collect_once(self.host)
+                    self.assertEqual(result['device_state'], 'unauthorized')
+                    self.assertEqual(result['addresses'], ADDRESSES)
+                    self.assertEqual((result['tables'], result['certificates']), ({}, []))
+                self.assertEqual(self.host.block_reason(), reason)
+                connect.assert_called_once()
+                self.assertEqual([struct.unpack('>i', packet[:4])[0] for packet in channel.sent], [12])
+
+    def test_failed_tls_verification_is_not_retried_on_next_scheduled_collection(self):
+        self.authorize()
+        with mock.patch.object(protocol, 'tls_context', return_value=object()), \
+                mock.patch.object(protocol, 'collect', side_effect=protocol.Unauthorized()) as collect:
+            for _ in range(2):
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            collect.assert_called_once()
+            self.assertEqual(self.host.block_reason(), 'authentication_failed')
+
+    def test_confirming_initialization_only_releases_the_local_managed_pause(self):
+        with mock.patch.object(provision, 'convert', return_value=b'{"version":2}'):
+            self.host.provision(b'{"version":2}')
+        saved = self.host.authorization.read_bytes()
+        self.host.gate(True, 'license_required')
+        with mock.patch.object(protocol, 'tls_context'), mock.patch.object(protocol, 'collect') as collect:
+            self.assertTrue(self.host.resume_managed())
+            self.assertFalse(self.host.resume_managed())
+            collect.assert_not_called()
+            self.assertFalse(self.host.blocked.exists())
+            self.assertEqual(self.host.authorization.read_bytes(), saved)
+            collect.side_effect = protocol.PasswordExpired()
+            for _ in range(2):
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            collect.assert_called_once()
+            self.assertEqual(self.host.block_reason(), 'password_expired')
+
+    def test_managed_resume_cannot_override_manual_pause_revoke_binding_or_invalid_material(self):
+        self.authorize()
+        self.host.gate(True)
+        with self.assertRaises(PermissionError):
+            self.host.resume_managed()
+        self.assertTrue(self.host.blocked.exists())
+        self.host.authorization.unlink()
+        self.host.gate(False)
+        with mock.patch.object(provision, 'convert', return_value=b'{"version":2}'):
+            self.host.provision(b'{"version":2}')
+        self.host.gate(True)
+        for marker in (self.host.auth_dir / 'paused', self.host.revoked):
+            marker.touch()
+            with self.assertRaises(PermissionError):
+                self.host.resume_managed()
+            marker.unlink()
+        with self.assertRaises(ValueError):
+            self.host.resume_managed()
+        (self.root / 'etc/machine-id').write_text('b' * 32 + '\n')
+        with self.assertRaises(protocol.Unauthorized):
+            self.host.resume_managed()
+        self.assertTrue(self.host.blocked.exists())
 
     def test_credential_file_copied_to_a_different_machine_does_not_login(self):
         self.authorize()

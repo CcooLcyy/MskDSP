@@ -16,6 +16,7 @@
 #include <semaphore>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -259,6 +260,24 @@ protected:
     ASSERT_TRUE(mskdsp::ConfigDatabase(dir / "config.db").SaveBlob("ModbusRTU", "mqtt",
                 cfg.GetTypeName(), cfg.SerializeAsString()).ok());
   }
+  void PublishVertical(long long when, std::string_view state, std::string_view route = "Yg==",
+                       std::string_view cert = "ZA==") {
+    const auto path = dir / "vertical-backup.json";
+    std::ofstream output(path);
+    output << R"({"version":1,"captured_at":)" << when
+           << R"(,"address_state":"ready","addresses":["1.1.1.1","1.1.1.2","1.1.1.3","1.1.2.1","1.1.2.2","1.1.2.3"],)"
+           << R"("device_state":")" << state;
+    if (state == "ready") {
+      output << R"(","tables":{"network":"YQ==","routes":")" << route
+             << R"(","tunnels":"","policies":""},"certificates":[{"name":"gateway.cer","data":")"
+             << cert << R"("}]})";
+    } else {
+      output << R"(","tables":{},"certificates":[]})";
+    }
+    output.close();
+    ASSERT_TRUE(output.good());
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+  }
   grpc::Status Probe(rpc::BackupStatus *response, bool prepare = false, bool *busy = nullptr) {
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + 5s);
@@ -412,19 +431,8 @@ TEST_F(BackupRelayTest, DirectFirstBackupAndDigestDeduplication) {
 // 相同配置直传和断网代传解密后逐字节一致，采集时间不生成新版本，纵密独立变更必须上传。
 TEST_F(BackupRelayTest, BothChannelsExportIdenticalVerticalAndBusinessContent) {
   ChangeConfig();
-  const auto path = dir / "vertical-backup.json";
-  const auto publish = [&](long long when, const std::string &route, std::string_view cert = "ZA==") {
-    std::ofstream output(path);
-    output << R"({"version":1,"captured_at":)" << when
-           << R"(,"address_state":"ready","addresses":["1.1.1.1","1.1.1.2","1.1.1.3","1.1.2.1","1.1.2.2","1.1.2.3"],)"
-           << R"("device_state":"ready","tables":{"network":"YQ==","routes":")" << route
-           << R"(","tunnels":"","policies":""},"certificates":[{"name":"gateway.cer","data":")"
-           << cert << R"("}]})";
-    output.close();
-    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-  };
   const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-  publish(now - 60, "Yg==");
+  PublishVertical(now - 60, "ready");
   ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
   rpc::BackupHeader direct, relayed;
   std::string a, bpayload;
@@ -437,7 +445,7 @@ TEST_F(BackupRelayTest, BothChannelsExportIdenticalVerticalAndBusinessContent) {
   EXPECT_NE(a.find("gateway.cer"), std::string::npos);
   EXPECT_NE(a.find("ZA=="), std::string::npos);
   EXPECT_NE(a.find("broker.local"), std::string::npos);
-  publish(now, "Yg==");
+  PublishVertical(now, "ready");
   ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
   EXPECT_EQ(platform.uploads.load(), 1u);
   online = false;
@@ -454,15 +462,15 @@ TEST_F(BackupRelayTest, BothChannelsExportIdenticalVerticalAndBusinessContent) {
   EXPECT_EQ(direct.section_count(), relayed.section_count());
   EXPECT_EQ(direct.address_state(), relayed.address_state());
   EXPECT_EQ(direct.device_state(), relayed.device_state());
-  publish(now, "Yw==");
+  PublishVertical(now, "ready", "Yw==");
   EXPECT_FALSE(Transfer(request, status).ok());
   online = true;
   ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
   EXPECT_EQ(platform.uploads.load(), 2u);
-  publish(now, "Yw==", "ZQ==");
+  PublishVertical(now, "ready", "Yw==", "ZQ==");
   ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
   EXPECT_EQ(platform.uploads.load(), 3u);
-  publish(now - 3600, "Yw==");
+  PublishVertical(now - 3600, "ready", "Yw==");
   ASSERT_TRUE(Probe(&status).ok());
   EXPECT_EQ(status.device_state(), "stale");
   EXPECT_EQ(status.address_state(), "error");
@@ -483,14 +491,59 @@ TEST_F(BackupRelayTest, BothChannelsExportIdenticalVerticalAndBusinessContent) {
   EXPECT_EQ(a.find("gateway.cer"), std::string::npos);
   EXPECT_EQ(a.find("1.1.2.3"), std::string::npos);
   EXPECT_NE(a.find("broker.local"), std::string::npos);
-  // 授权和采集恢复后要补传，不能停留在仅业务已同步的版本。
+  // 采集恢复后要补传，不能停留在仅业务已同步的版本。
   online = true;
-  publish(now, "Yw==", "ZQ==");
+  PublishVertical(now, "ready", "Yw==", "ZQ==");
   ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
   EXPECT_EQ(platform.uploads.load(), 5u);
   ASSERT_NO_FATAL_FAILURE(OpenUpload(platform.received, &direct, &a));
   EXPECT_EQ(direct.device_state(), "ready");
   EXPECT_NE(a.find("gateway.cer"), std::string::npos);
+}
+
+// 装置避让或采集失败后旧摘要失效，直传与断网代传仍一致保留业务和六地址，不沿用旧表或证书。
+TEST_F(BackupRelayTest, BothChannelsKeepDispatchAndOmitPreviousDeviceDataWhenCollectionIsIncomplete) {
+  ChangeConfig();
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  PublishVertical(now - 60, "ready");
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  rpc::BackupStatus previous;
+  ASSERT_TRUE(Probe(&previous).ok());
+  ASSERT_EQ(previous.device_state(), "ready");
+  const auto completeSections = previous.section_count();
+  for (const auto *state : {"busy", "unconfigured", "unauthorized", "unavailable", "error"}) {
+    SCOPED_TRACE(state);
+    online = false;
+    PublishVertical(now, state);
+    rpc::BackupExport request;
+    request.set_device_id(previous.device_id());
+    request.set_expected_sha256(previous.sha256());
+    EXPECT_EQ(Transfer(request, previous).error_code(), grpc::StatusCode::ABORTED);
+    rpc::BackupStatus current;
+    ASSERT_TRUE(Probe(&current).ok());
+    ASSERT_EQ(current.address_state(), "ready");
+    ASSERT_EQ(current.device_state(), state);
+    EXPECT_EQ(current.section_count() + 5u, completeSections);
+    request.set_expected_sha256(current.sha256());
+    Frames frames;
+    ASSERT_TRUE(Transfer(request, current, &frames).ok());
+    online = true;
+    ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+    rpc::BackupHeader direct, relayed;
+    std::string directBytes, relayedBytes;
+    ASSERT_NO_FATAL_FAILURE(OpenUpload(platform.received, &direct, &directBytes));
+    ASSERT_NO_FATAL_FAILURE(OpenUpload(frames, &relayed, &relayedBytes));
+    EXPECT_EQ(directBytes, relayedBytes);
+    EXPECT_EQ(direct.sha256(), relayed.sha256());
+    EXPECT_EQ(direct.section_count(), relayed.section_count());
+    EXPECT_EQ(direct.address_state(), relayed.address_state());
+    EXPECT_EQ(direct.device_state(), relayed.device_state());
+    EXPECT_NE(directBytes.find("broker.local"), std::string::npos);
+    EXPECT_NE(directBytes.find("1.1.2.3"), std::string::npos);
+    EXPECT_NE(directBytes.find(R"("tables":{},"certificates":[])"), std::string::npos);
+    EXPECT_EQ(directBytes.find("gateway.cer"), std::string::npos);
+    previous = current;
+  }
 }
 
 // 事务已提交但回执损坏时先报错，下一次按平台真实版本去重，不能制造空首备。

@@ -586,7 +586,7 @@ start_container() {
   ensure_log_dir
   # 解出独立程序，旧容器仍运行时完成归档及宿主机预检。
   local collector="${INSTALL_STAGING_DIR}/mskdsp-vertical-backup.pyz"
-  if ! python3 -I -c "import base64, sys; sys.stdout.buffer.write(base64.b64decode('@@MSKDSP_VERTICAL_BACKUP@@', validate=True))" > "${collector}" \
+  if ! python3 -I -c "import base64, sys, zlib; sys.stdout.buffer.write(zlib.decompress(base64.b64decode('@@MSKDSP_VERTICAL_BACKUP@@', validate=True)))" > "${collector}" \
     || ! python3 -I -c "import sys, zipfile; sys.exit(int(zipfile.ZipFile(sys.argv[1]).testzip() is not None))" "${collector}"; then
     die "纵密只读采集程序解包失败，未替换现有业务容器"
   fi
