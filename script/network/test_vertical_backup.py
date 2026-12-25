@@ -847,7 +847,12 @@ class HostTest(unittest.TestCase):
         with mock.patch.object(protocol, 'collect') as collect:
             self.sync_roles(self.role_state(admin=-2), 'pending')
             self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
-            self.sync_roles(self.role_state(generation=2, admin=0, operator=0), 'pending')
+            reset = self.role_state(generation=2, admin=0, operator=0)
+            with mock.patch.object(verified, 'atomic_write'):
+                self.sync_roles(reset, 'stale')
+            self.sync_roles(reset, 'disabled')
+            self.sync_roles(reset, 'disabled')
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
             self.sync_roles(self.role_state(generation=2, operator=0), 'pending')
             self.sync_roles(self.role_state(admin=10, operator=10), 'stale')
             self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')

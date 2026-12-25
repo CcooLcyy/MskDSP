@@ -291,6 +291,12 @@ def _receive(system, stream, pins):
                 require(_target(system) == snapshot)
 
             atomic_write(system.authorization, payload, before_publish=recheck)
+        if (record['generation'] > 1 and all(record[role]['revision'] == 0 for role in ROLES)
+                and updated['record'] == record):
+            # 等锁、等首次验证和明确停用不能共用回执。重放也须确认同一绑定已持久化。
+            actual, stored, _, _ = _target(system)
+            require(actual == current and stored.get('verified') == updated)
+            return 'disabled'
         if not all(updated['record'][role]['verified_at_ms'] for role in ROLES) or not _eligible(updated, marker):
             return 'pending'
         return 'applied'
