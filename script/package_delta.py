@@ -134,7 +134,8 @@ def collector_archive(directory: Path) -> bytes:
     with zipfile.ZipFile(stream, 'w') as archive:
         sources = {'__main__.py': (directory / '__main__.py').read_bytes(), 'update/__init__.py': b'',
                    'update/lower_update_task.py': trust_checks(directory.parent / 'update/lower_update_task.py')}
-        for name in ('__init__.py', 'host.py', 'protocol.py', 'service.py', 'install.py', 'activity.py', 'provision.py'):
+        for name in ('__init__.py', 'host.py', 'protocol.py', 'service.py', 'install.py', 'activity.py',
+                     'provision.py', 'verified.py'):
             sources['vertical_backup/' + name] = (directory / name).read_bytes()
         for target, source in sources.items():
             compile(source, target, 'exec')

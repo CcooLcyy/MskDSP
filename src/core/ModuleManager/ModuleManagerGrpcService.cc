@@ -2,6 +2,8 @@
 
 #include <grpcpp/support/status.h>
 
+#include <iterator>
+
 #include "Logger.h"
 #include "ModuleManager.h"
 #include "ModuleManager.pb.h"
@@ -72,10 +74,18 @@ void ModuleManagerServiceImpl::SetPlatformAccessControl(std::shared_ptr<Platform
   platformAccess_ = std::move(control);
 }
 
-grpc::Status ModuleManagerServiceImpl::GetPlatformAccessConfig(grpc::ServerContext *, const ModuleManagerProto::Empty *, ModuleManagerProto::PlatformAccessStatus *status) {
+grpc::Status ModuleManagerServiceImpl::GetPlatformAccessConfig(grpc::ServerContext *context, const ModuleManagerProto::Empty *, ModuleManagerProto::PlatformAccessStatus *status) {
   std::shared_ptr<PlatformAccessControl> control;
   { std::lock_guard lock(platformAccessMutex_); control = platformAccess_; }
   if (!control) return {grpc::StatusCode::UNAVAILABLE, "平台接入控制器未安装"};
+  if (context) {
+    const auto [first, end] = context->client_metadata().equal_range("x-mskdsp-identity-only");
+    if (first != end && std::next(first) == end && first->second == "1") {
+      auto result = control->GetIdentity(status);
+      LOG_DEBUG("收到仅查询平台备案身份请求，返回修订={}，令牌已配置={}，不核验外网", status->revision(), status->token_configured());
+      return result;
+    }
+  }
   return control->Get(status);
 }
 

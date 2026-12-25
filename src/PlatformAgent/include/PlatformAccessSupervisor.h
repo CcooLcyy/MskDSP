@@ -21,6 +21,7 @@ class PlatformAccessSupervisor : public ModuleManager::PlatformAccessControl {
 public:
   explicit PlatformAccessSupervisor(std::filesystem::path path, PlatformAccessRunner runner = {}, OrdinaryNetworkApply networkApply = {}, OrdinaryNetworkApply networkCheck = {});
   grpc::Status Get(ModuleManagerProto::PlatformAccessStatus *status) const override;
+  grpc::Status GetIdentity(ModuleManagerProto::PlatformAccessStatus *status) const override;
   grpc::Status Set(const ModuleManagerProto::SetPlatformAccessConfigRequest &request, ModuleManagerProto::PlatformAccessStatus *status) override;
   void Run(std::stop_token stop);
   // 凭据只供本进程备份组件使用，不能放入状态 RPC。
@@ -35,7 +36,9 @@ public:
   void MarkRestorePending() { restorePending_ = true; }
 
 private:
+  bool HasBackupIdentityLocked() const { return persisted_ && !paused_; }
   bool CanRelayLocked() const;
+  void FillIdentity(ModuleManagerProto::PlatformAccessStatus *status) const;
   void FillStatus(ModuleManagerProto::PlatformAccessStatus *status) const;
   PlatformAccessStore store_;
   PlatformAccessRunner runner_;

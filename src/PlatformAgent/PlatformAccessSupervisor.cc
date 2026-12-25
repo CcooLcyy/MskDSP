@@ -86,8 +86,17 @@ void PlatformAccessSupervisor::RecordNetworkResult(const OrdinaryNetworkResult &
 
 backup::BackupIdentity PlatformAccessSupervisor::ReadBackupIdentity() const {
   std::lock_guard lock(mutex_);
-  if (!persisted_ || paused_) return {};
+  if (!HasBackupIdentityLocked()) return {};
   return {saved_.config.deviceId, saved_.config.token, saved_.config.enabled && online_};
+}
+
+grpc::Status PlatformAccessSupervisor::GetIdentity(ModuleManagerProto::PlatformAccessStatus *status) const {
+  // 现场读取不依赖主动接入或在线状态，也不等待网络执行器。
+  std::lock_guard lock(mutex_);
+  status->Clear();
+  if (HasBackupIdentityLocked())
+    FillIdentity(status);
+  return grpc::Status::OK;
 }
 
 bool PlatformAccessSupervisor::CanRelayLocked() const {
@@ -116,15 +125,19 @@ bool PlatformAccessSupervisor::FieldRelayCurrent(uint64_t revision) const {
   return CanRelayLocked() && saved_.revision == revision;
 }
 
-void PlatformAccessSupervisor::FillStatus(ModuleManagerProto::PlatformAccessStatus *status) const {
-  status->Clear();
+void PlatformAccessSupervisor::FillIdentity(ModuleManagerProto::PlatformAccessStatus *status) const {
   status->set_enabled(saved_.config.enabled);
   status->set_platform_target(kPlatformTarget);
   status->set_device_id(saved_.config.deviceId);
   status->set_token_configured(!saved_.config.token.empty());
+  status->set_revision(saved_.revision);
+}
+
+void PlatformAccessSupervisor::FillStatus(ModuleManagerProto::PlatformAccessStatus *status) const {
+  status->Clear();
+  FillIdentity(status);
   status->set_ssh_enabled(saved_.config.sshEnabled);
   status->set_ssh_port(saved_.config.sshPort);
-  status->set_revision(saved_.revision);
   status->set_online(online_);
   status->set_last_error(lastError_);
   auto *network = status->mutable_network_config();

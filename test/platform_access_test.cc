@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <mutex>
 #include <semaphore>
@@ -342,6 +343,8 @@ TEST_F(PlatformAccessTest, RejectsCredentialFileWithPublicPermissions) {
   pa::PlatformAccessSupervisor restored(path);
   EXPECT_FALSE(Read(restored).enabled());
   EXPECT_FALSE(Read(restored).last_error().empty());
+  ASSERT_TRUE(restored.GetIdentity(&saved).ok());
+  EXPECT_EQ(saved.ByteSizeLong(), 0u);
 }
 
 // 连接任务意外退出后，相同配置重新保存也能恢复；普通连接重试无需重新配置。
@@ -362,18 +365,24 @@ TEST_F(PlatformAccessTest, SameConfigurationRecoversFailedRunner) {
     std::this_thread::sleep_for(10ms);
   ASSERT_FALSE(Read(control).last_error().empty());
   EXPECT_EQ(Read(control).last_error().find("不应输出"), std::string::npos);
+  ASSERT_TRUE(control.GetIdentity(&status).ok());
+  EXPECT_EQ(status.ByteSizeLong(), 0u);
   request.set_expected_revision(1);
   request.clear_device_token();
   ASSERT_TRUE(control.Set(request, &status).ok());
   ASSERT_TRUE(runner.Wait(1, 0));
   EXPECT_TRUE(Read(control).last_error().empty());
+  ASSERT_TRUE(control.GetIdentity(&status).ok());
+  EXPECT_TRUE(status.token_configured());
+  EXPECT_EQ(status.device_id(), request.device_id());
   background.request_stop();
   background.join();
   EXPECT_EQ(attempts.load(), 2);
 }
 
-// 真正的管理gRPC拒绝未装控制器，注入后脱敏读取并持久保存，旧修订错误保持一致。
+// 管理接口仅对单个明确的身份读取标志跳过外网核验，普通查询、未安装控制器和旧修订行为不变。
 TEST_F(PlatformAccessTest, ServesManagementRpcOnRandomLocalPort) {
+  std::atomic_int checks{0};
   ModuleManager::ModuleManagerServiceImpl service;
   grpc::ServerBuilder builder;
   int port = 0;
@@ -382,25 +391,53 @@ TEST_F(PlatformAccessTest, ServesManagementRpcOnRandomLocalPort) {
   auto server = builder.BuildAndStart();
   ASSERT_NE(server, nullptr);
   auto stub = ModuleManagerProto::ModuleManage::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
-  auto get = [&] {
+  ModuleManagerProto::PlatformAccessStatus response;
+  auto get = [&](std::initializer_list<const char *> flags = {}) {
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + 5s);
+    for (const auto *flag : flags)
+      context.AddMetadata("x-mskdsp-identity-only", flag);
     ModuleManagerProto::Empty request;
-    ModuleManagerProto::PlatformAccessStatus response;
     return stub->GetPlatformAccessConfig(&context, request, &response);
   };
   EXPECT_EQ(get().error_code(), grpc::StatusCode::UNAVAILABLE);
-  auto control = std::make_shared<pa::PlatformAccessSupervisor>(path);
+  EXPECT_EQ(get({"1"}).error_code(), grpc::StatusCode::UNAVAILABLE);
+  auto control = std::make_shared<pa::PlatformAccessSupervisor>(path, pa::PlatformAccessRunner{}, pa::OrdinaryNetworkApply{}, [&](const pa::OrdinaryNetworkConfig &) {
+    ++checks;
+    return pa::OrdinaryNetworkResult{false, "外网断开", ""};
+  });
   service.SetPlatformAccessControl(control);
+  ASSERT_TRUE(get({"1"}).ok());
+  EXPECT_EQ(response.ByteSizeLong(), 0u);
+  EXPECT_EQ(checks.load(), 0);
+  EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(get().ok());
+  EXPECT_EQ(checks.load(), 1);
   for (int attempt = 0; attempt < 2; ++attempt) {
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + 5s);
-    ModuleManagerProto::PlatformAccessStatus response;
-    const auto status = stub->SetPlatformAccessConfig(&context, Request(), &response);
+    ModuleManagerProto::PlatformAccessStatus saved;
+    const auto status = stub->SetPlatformAccessConfig(&context, Request(), &saved);
     EXPECT_EQ(status.error_code(), attempt == 0 ? grpc::StatusCode::OK : grpc::StatusCode::ABORTED);
-    EXPECT_EQ(response.SerializeAsString().find("test-token"), std::string::npos);
+    EXPECT_EQ(saved.SerializeAsString().find("test-token"), std::string::npos);
   }
+  ModuleManagerProto::PlatformAccessStatus identity;
+  identity.set_device_id(Request().device_id());
+  identity.set_token_configured(true);
+  identity.set_platform_target("60.208.15.90:50000");
+  identity.set_revision(1);
+  identity.set_enabled(true);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    ASSERT_TRUE(get({"1"}).ok());
+    EXPECT_EQ(response.SerializeAsString(), identity.SerializeAsString());
+  }
+  EXPECT_EQ(checks.load(), 1);
+  EXPECT_TRUE(get({"0"}).ok());
+  EXPECT_TRUE(get({"1", "1"}).ok());
+  ASSERT_TRUE(get().ok());
+  EXPECT_EQ(checks.load(), 4);
+  EXPECT_EQ(response.network_error(), "外网断开");
+  EXPECT_EQ(response.revision(), identity.revision());
   server->Shutdown(std::chrono::system_clock::now() + 2s);
 }
 // 平台关闭时仍应用普通出口，旧请求省略网络消息时保留配置，并能从持久文件恢复。
@@ -488,6 +525,12 @@ TEST_F(PlatformAccessTest, FieldRelayRequiresEnabledDurableIdentityAndTracksRevi
   request.set_enabled(false);
   ASSERT_TRUE(control.Set(request, &status).ok());
   EXPECT_FALSE(control.ReadFieldRelayAccess(access, verifier));
+  // 关闭主动接入不影响上位机现场核对已持久化的 DSP 备案。
+  ASSERT_TRUE(control.GetIdentity(&status).ok());
+  EXPECT_FALSE(status.enabled());
+  EXPECT_TRUE(status.token_configured());
+  EXPECT_EQ(status.device_id(), request.device_id());
+  EXPECT_EQ(status.revision(), 1);
   ASSERT_TRUE(control.Set(Request(1), &status).ok());
   ASSERT_TRUE(control.ReadFieldRelayAccess(access, verifier));
   EXPECT_TRUE(access.config.token.empty());

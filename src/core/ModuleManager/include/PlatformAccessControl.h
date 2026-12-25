@@ -11,5 +11,7 @@ public:
   virtual ~PlatformAccessControl() = default;
   virtual grpc::Status Get(ModuleManagerProto::PlatformAccessStatus *status) const = 0;
   virtual grpc::Status Set(const ModuleManagerProto::SetPlatformAccessConfigRequest &request, ModuleManagerProto::PlatformAccessStatus *status) = 0;
+  // 仅读取已保存的脱敏备案，不检查或修改网络。
+  virtual grpc::Status GetIdentity(ModuleManagerProto::PlatformAccessStatus *status) const = 0;
 };
 }  // namespace ModuleManager

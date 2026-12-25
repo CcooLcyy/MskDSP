@@ -27,6 +27,7 @@ from .protocol import Busy
 
 
 MAX_AUTH = 1024 * 1024
+MAX_BOUND_AUTH = MAX_AUTH + 8192
 KEYS = ('TARGET_DEVICE', 'LOCAL_RTU_ADDRESS', 'LOCAL_SECURITY_ADDRESS', 'LOCAL_GATEWAY_ADDRESS',
         'REMOTE_RTU_ADDRESS', 'REMOTE_SECURITY_ADDRESS', 'REMOTE_GATEWAY_ADDRESS')
 
@@ -335,18 +336,30 @@ class Host:
             self.directory(self.auth_dir, private=True)
             if os.path.lexists(self.revoked):
                 return None
-            if os.path.lexists(self.blocked):
-                raise protocol.Unauthorized()
-            return self._bound_credentials()
+            return self._bound_credentials(recovering=os.path.lexists(self.blocked))
         except FileNotFoundError:
+            # 旧设备可能仅剩认证暂停文件，缺少授权不能掩盖原来的暂停诊断。
+            if os.path.lexists(self.blocked):
+                raise protocol.Unauthorized() from None
             return None
 
-    def _bound_credentials(self):
-        raw = self.read(self.authorization, MAX_AUTH + 128, private=True)
+    def _bound_document(self):
+        raw = self.read(self.authorization, MAX_BOUND_AUTH, private=True)
         document = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
-        if (not isinstance(document, dict) or set(document) != {'local', 'authorization'}
+        if (not isinstance(document, dict) or set(document) not in (
+                {'local', 'authorization'}, {'local', 'authorization', 'verified'})
+                or ('verified' not in document and len(raw) > MAX_AUTH + 128)
                 or not isinstance(document['local'], str) or not document['local'].isascii()
                 or not hmac.compare_digest(document['local'], self.machine_binding())):
+            raise protocol.Unauthorized()
+        return document
+
+    def _bound_credentials(self, *, recovering=False):
+        document = self._bound_document()
+        if 'verified' in document:
+            from . import verified
+            return verified.credentials(self, document, recovering)
+        if recovering:
             raise protocol.Unauthorized()
         return document['authorization']
 

@@ -22,7 +22,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vertical_backup import __main__ as command
-from vertical_backup import host, install, provision, protocol, service
+from vertical_backup import host, install, provision, protocol, service, verified
 from package_delta import collector_archive
 
 ADDRESSES = ['10.0.0.1', '10.0.0.2', '10.0.0.3', '10.1.0.1', '10.1.0.2', '10.1.0.3']
@@ -436,6 +436,7 @@ class HostTest(unittest.TestCase):
             self.assertNotIn(b'def run(self, operation)', helper)
             self.assertIn('vertical_backup/provision.py', archive.namelist())
             self.assertIn('vertical_backup/activity.py', archive.namelist())
+            self.assertIn('vertical_backup/verified.py', archive.namelist())
             self.assertTrue(all(name.endswith('.py') for name in archive.namelist()))
         # 仅导入构建产物，不能在 CI 主机安装服务或连接实际装置。
         path = self.root / 'collector.pyz'
@@ -551,18 +552,385 @@ class HostTest(unittest.TestCase):
             convert.assert_called_once()
             connect.assert_not_called()
 
-    def run_provision(self):
+    def run_provision(self, payload=b'{"version":2}', subcommand='provision'):
         # 与受信部署端相同的匿名管道，禁止测试进程改变自身资源限制或调用真实服务管理器。
         reader, writer = os.pipe()
         with os.fdopen(writer, 'wb') as output:
-            output.write(b'{"version":2}')
+            output.write(payload)
         with os.fdopen(reader, 'r') as source, mock.patch.object(sys, 'stdin', source), \
                 mock.patch.object(sys, 'stdout', io.StringIO()) as response, \
-                mock.patch.object(sys, 'argv', ['collector.pyz', 'provision']), \
+                mock.patch.object(sys, 'argv', ['collector.pyz', subcommand]), \
                 mock.patch.object(command.resource, 'setrlimit'), mock.patch.object(os, 'geteuid', return_value=0), \
                 mock.patch.object(host, 'Host', return_value=self.host):
             command.main()
             return response.getvalue()
+
+    def managed_fixture(self):
+        self.platform = self.conf / 'platform_access.json'
+        self.registration = {'schema_version': 1, 'revision': 1, 'device_id': 'fixture-dsp',
+                             'device_token': 'fixture-local-access', 'enabled': False,
+                             'ssh_enabled': False, 'ssh_port': 10022}
+        host.atomic_write(self.platform, service.encode(self.registration))
+        self.managed = {'version': 2, 'tls': {'server_name': 'fixture'},
+                        'administrator': {'username': 'fixture1', 'login_digest': 'A' * 64},
+                        'operator': {'username': 'fixture2', 'login_digest': 'B' * 64}}
+        with mock.patch.object(provision, 'convert', return_value=service.encode(self.managed)):
+            self.assertEqual(self.host.provision(b'{}'), 'prepared')
+        tls = mock.patch.object(protocol, 'tls_context', return_value=object())
+        tls.start()
+        self.addCleanup(tls.stop)
+        self.verified_at = time.time_ns() // 1_000_000 - 5000
+        self.ready = 'MSKDSP_VERIFIED_READY_V1\nfixture-dsp\n'
+
+    def role_state(self, generation=1, admin=1, operator=1):
+        def account(name, revision, code):
+            return {'revision': abs(revision), 'verified_at_ms': self.verified_at if revision > 0 else 0,
+                    'username': name if revision > 0 else '', 'login_digest': code * 64 if revision > 0 else ''}
+        return {'device_id': 'fixture-dsp', 'generation': generation,
+                'administrator': account('fixture1', admin, 'C'), 'operator': account('fixture2', operator, 'D')}
+
+    def sync_roles(self, state, expected, handshake=True):
+        raw = state if isinstance(state, bytes) else service.encode(state) + b'\n'
+        with mock.patch.object(install, 'request_collection') as schedule, \
+                mock.patch.object(protocol, 'connection') as connect:
+            response = self.run_provision(raw, 'sync-verified')
+        self.assertEqual(response, (self.ready if handshake else '') + expected + '\n')
+        schedule.assert_not_called()
+        connect.assert_not_called()
+
+    def test_verified_sync_binds_first_role_and_changes_neither_snapshot_nor_tls(self):
+        self.managed_fixture()
+        self.output.write_bytes(b'previous')
+        with self.assertLogs(level='DEBUG') as logs:
+            self.sync_roles(self.role_state(operator=0), 'pending')
+            first = self.host.credentials()
+            self.assertEqual(first['operator'], self.managed['operator'])
+            self.assertEqual(first['administrator']['login_digest'], 'C' * 64)
+            self.sync_roles(self.role_state(), 'applied')
+            saved = self.host.authorization.stat()
+            self.sync_roles(self.role_state(), 'applied')
+        self.assertTrue(os.path.samestat(saved, self.host.authorization.stat()))
+        self.assertEqual(stat.S_IMODE(saved.st_mode), 0o600)
+        current = self.host.credentials()
+        self.assertEqual(current['operator']['login_digest'], 'D' * 64)
+        self.assertEqual(current['tls'], self.managed['tls'])
+        self.assertEqual(self.output.read_bytes(), b'previous')
+        self.assertFalse(self.good.exists())
+        for value in ('fixture1', 'fixture2', 'C' * 64, 'D' * 64):
+            self.assertNotIn(value, ''.join(logs.output))
+
+    def test_verified_sync_rejects_role_mismatch_replays_malformed_input_and_cross_device(self):
+        self.managed_fixture()
+        current = self.role_state(admin=2, operator=2)
+        self.sync_roles(current, 'applied')
+        saved = self.host.authorization.read_bytes()
+        changed = self.role_state(admin=2, operator=2)
+        changed['operator']['login_digest'] = 'E' * 64
+        later = self.role_state(admin=3, operator=3)
+        raw = service.encode(later)
+        for packet in (self.role_state(admin=1, operator=3), self.role_state(admin=3, operator=0), changed,
+                       dict(later, administrator=later['operator']), dict(later, device_id='other'),
+                       dict(later, generation=True), dict(later, generation=0), dict(later, generation=2**64),
+                       dict(later, unexpected=True), raw, raw + b'\n{}\n', b'{"device_id":"dup",' + raw[1:] + b'\n'):
+            self.sync_roles(packet, 'stale')
+        for field, value in (('revision', True), ('revision', 2**64), ('revision', 0), ('verified_at_ms', 0),
+                             ('verified_at_ms', -1), ('login_digest', 'c' * 64), ('username', 'wrong')):
+            packet = self.role_state(admin=3, operator=3)
+            packet['administrator'][field] = value
+            self.sync_roles(packet, 'stale')
+        host.atomic_write(self.platform, service.encode(dict(self.registration, device_id='new-dsp')))
+        self.sync_roles(later, 'stale', False)
+        with self.assertRaises(protocol.Unauthorized):
+            self.host.credentials()
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+
+    def test_verified_handshake_precedes_read_and_rechecks_registration_under_lock(self):
+        self.managed_fixture()
+        saved = self.host.authorization.read_bytes()
+        stream = mock.Mock()
+        with mock.patch.object(sys, 'stdout', io.StringIO()) as response:
+            def change_target(_limit):
+                self.assertEqual(response.getvalue(), self.ready)
+                with self.host.lock():
+                    host.atomic_write(self.platform, service.encode(dict(self.registration, device_id='other')))
+                return service.encode(self.role_state()) + b'\n'
+            stream.read.side_effect = change_target
+            self.assertEqual(verified.receive(self.host, stream), 'stale')
+            stream.read.assert_called_once()
+            self.assertEqual(response.getvalue(), self.ready)
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+        self.platform.chmod(0o644)
+        self.sync_roles(self.role_state(), 'stale', False)
+
+    def test_verified_sync_waits_no_longer_than_lock_budget_and_rechecks_before_publish(self):
+        self.managed_fixture()
+        saved = self.host.authorization.read_bytes()
+        with self.host.lock(), mock.patch.object(host, 'monotonic', side_effect=[0, 3]):
+            self.sync_roles(self.role_state(), 'pending', False)
+        with mock.patch.object(sys, 'stdout', io.StringIO()):
+            stream = io.BytesIO(b' ' * verified.MAX_PACKET + service.encode(self.role_state()) + b'\n')
+            self.assertEqual(verified.receive(self.host, stream), 'stale')
+            self.assertEqual(stream.tell(), verified.MAX_PACKET + 1)
+
+        def late_pause(path, payload, **options):
+            host.atomic_write(self.host.auth_dir / 'paused', b'1\n')
+            host.atomic_write(path, payload, **options)
+        with mock.patch.object(verified, 'atomic_write', side_effect=late_pause):
+            self.sync_roles(self.role_state(), 'paused')
+        self.assertTrue((self.host.auth_dir / 'paused').exists())
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+        self.assertFalse(list(self.host.auth_dir.glob('.*tmp*')))
+
+    def test_verified_rechecks_same_id_revision_and_file_even_with_identical_contents(self):
+        self.managed_fixture()
+        saved = self.host.authorization.read_bytes()
+        for replace_contents in (False, True):
+            def update_registration(_limit):
+                with self.host.lock():
+                    if not replace_contents:
+                        self.registration['revision'] += 1
+                    host.atomic_write(self.platform, service.encode(self.registration))
+                return service.encode(self.role_state()) + b'\n'
+            with mock.patch.object(sys, 'stdout', io.StringIO()) as output:
+                stream = mock.Mock()
+                stream.read.side_effect = update_registration
+                self.assertEqual(verified.receive(self.host, stream), 'stale')
+                self.assertEqual(output.getvalue(), self.ready)
+            self.assertEqual(self.host.authorization.read_bytes(), saved)
+
+        def late_registration(path, payload, **options):
+            host.atomic_write(self.platform, service.encode(self.registration))
+            host.atomic_write(path, payload, **options)
+        with mock.patch.object(verified, 'atomic_write', side_effect=late_registration):
+            self.sync_roles(self.role_state(), 'stale')
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+
+    def test_verified_same_automatic_material_redeployed_during_handshake_is_a_new_target(self):
+        self.managed_fixture()
+        saved = self.host.authorization.read_bytes()
+        def reprovision(_limit):
+            self.host.revoke()
+            self.host.revoked.unlink()
+            with mock.patch.object(provision, 'convert', return_value=service.encode(self.managed)):
+                self.assertEqual(self.host.provision(b'{}'), 'prepared')
+            return service.encode(self.role_state()) + b'\n'
+        stream = mock.Mock()
+        stream.read.side_effect = reprovision
+        with mock.patch.object(sys, 'stdout', io.StringIO()) as output:
+            self.assertEqual(verified.receive(self.host, stream), 'stale')
+            self.assertEqual(output.getvalue(), self.ready)
+            stream.read.assert_called_once()
+        self.assertFalse(self.host.revoked.exists())
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+
+    def test_verified_disabled_access_still_requires_local_identity_and_current_token(self):
+        self.managed_fixture()
+        state = self.role_state()
+        self.sync_roles(state, 'applied')
+        self.assertNotIn(self.registration['device_token'].encode(), self.host.authorization.read_bytes())
+        for serial, token in enumerate(('', 'fixture-replaced-access'), start=2):
+            host.atomic_write(self.platform, service.encode(dict(self.registration, device_token=token, revision=serial)))
+            with mock.patch.object(protocol, 'collect') as collect:
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                collect.assert_not_called()
+            if not token:
+                self.sync_roles(state, 'pending', False)
+        self.sync_roles(state, 'applied')
+        self.assertEqual(self.host.credentials()['operator']['login_digest'], 'D' * 64)
+        self.sync_roles(self.role_state(operator=-2), 'pending')
+        host.atomic_write(self.platform, service.encode(self.registration))
+        self.sync_roles(state, 'stale')
+        with self.assertRaises(protocol.Unauthorized):
+            self.host.credentials()
+        for change in ({'revision': 0}, {'enabled': 1}, {'ssh_enabled': None}, {'ssh_port': 0},
+                       {'ssh_port': 65536}, {'device_token': 'bad token'}, {'network_config': {}}):
+            host.atomic_write(self.platform, service.encode(dict(self.registration, **change)))
+            self.sync_roles(state, 'stale', False)
+
+    def test_verified_slight_clock_skew_waits_until_both_times_then_observes_maintenance(self):
+        self.managed_fixture()
+        self.host.gate(True, 'credentials_rejected')
+        at = (self.verified_at - 1000) * 1_000_000
+        os.utime(self.host.blocked, ns=(at, at))
+        state = self.role_state()
+        state['operator']['verified_at_ms'] += 300_000
+        def read_only(_config, _context, gate, _check):
+            gate(True)
+            gate(False)
+            return TABLES, {}
+        with mock.patch.object(verified.time, 'time_ns', return_value=self.verified_at * 1_000_000) as clock, \
+                mock.patch.object(protocol, 'collect', side_effect=read_only) as collect:
+            self.sync_roles(state, 'pending')
+            saved = self.host.authorization.stat()
+            clock.return_value += 300_000 * 1_000_000 - 1
+            self.sync_roles(state, 'pending')
+            self.assertTrue(os.path.samestat(saved, self.host.authorization.stat()))
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            clock.return_value += 1
+            self.maintenance.return_value = True
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'busy')
+            self.assertTrue(self.host.blocked.exists())
+            collect.assert_not_called()
+            self.maintenance.return_value = False
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+            self.assertFalse(self.host.blocked.exists())
+            collect.assert_called_once()
+
+    def test_verified_clock_behind_cannot_reuse_a_role_from_before_rejection(self):
+        self.managed_fixture()
+        self.sync_roles(self.role_state(admin=5, operator=5), 'applied')
+        self.host.gate(True, 'credentials_rejected')
+        at = (self.verified_at - 1000) * 1_000_000
+        os.utime(self.host.blocked, ns=(at, at))
+        self.sync_roles(self.role_state(admin=5, operator=6), 'pending')
+        with mock.patch.object(protocol, 'collect') as collect:
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            collect.assert_not_called()
+        self.sync_roles(self.role_state(admin=6, operator=6), 'applied')
+        self.assertEqual(self.host.credentials()['operator']['login_digest'], 'D' * 64)
+        self.host.gate(True, 'authentication_failed')
+        os.utime(self.host.blocked, ns=(at, at))
+        self.sync_roles(self.role_state(admin=7, operator=6), 'pending')
+        self.sync_roles(self.role_state(generation=2), 'applied')
+        self.assertEqual(self.host.credentials()['administrator']['login_digest'], 'C' * 64)
+
+    def test_verified_far_future_does_not_poison_revision_or_keep_replaced_accounts_live(self):
+        self.managed_fixture()
+        with mock.patch.object(verified.time, 'time_ns', return_value=self.verified_at * 1_000_000):
+            self.sync_roles(self.role_state(), 'applied')
+            before = self.host.authorization.read_bytes()
+            bad = self.role_state(admin=100, operator=100)
+            bad['administrator'].update(verified_at_ms=self.verified_at + 300_001, login_digest='E' * 64)
+            self.sync_roles(bad, 'stale')
+            malformed_clear = self.role_state(admin=-(2**64 - 1))
+            malformed_clear['administrator']['verified_at_ms'] = -1
+            self.sync_roles(malformed_clear, 'stale')
+            self.assertEqual(self.host.authorization.read_bytes(), before)
+            slightly_ahead = self.role_state(admin=2, operator=2)
+            slightly_ahead['administrator']['verified_at_ms'] += 500
+            self.sync_roles(slightly_ahead, 'pending')
+            with self.assertRaises(protocol.Unauthorized):
+                self.host.credentials()
+            self.sync_roles(self.role_state(admin=2, operator=2), 'stale')
+            self.sync_roles(self.role_state(admin=3, operator=2), 'applied')
+            bad['generation'] = 2
+            self.sync_roles(bad, 'pending')
+            self.assertNotIn(b'E' * 64, self.host.authorization.read_bytes())
+            with self.assertRaises(protocol.Unauthorized):
+                self.host.credentials()
+            self.sync_roles(self.role_state(generation=2), 'applied')
+            revoked = self.role_state(generation=2, admin=-2, operator=100)
+            revoked['operator']['verified_at_ms'] = -1
+            self.sync_roles(revoked, 'pending')
+            self.sync_roles(self.role_state(generation=2), 'stale')
+            with self.assertRaises(protocol.Unauthorized):
+                self.host.credentials()
+            self.sync_roles(self.role_state(generation=2, admin=3, operator=2), 'applied')
+
+    def test_verified_resume_is_bound_to_one_exact_pause_file(self):
+        self.managed_fixture()
+        self.host.gate(True, 'credentials_rejected')
+        at = (self.verified_at - 1000) * 1_000_000
+        os.utime(self.host.blocked, ns=(at, at))
+        state = self.role_state()
+        self.sync_roles(state, 'applied')
+        self.host.gate(True, 'credentials_rejected')
+        os.utime(self.host.blocked, ns=(at, at))
+        self.sync_roles(state, 'pending')
+        with mock.patch.object(protocol, 'collect') as collect:
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            collect.assert_not_called()
+
+    def test_verified_invalidation_and_replacement_never_reuse_old_accounts(self):
+        self.managed_fixture()
+        self.sync_roles(self.role_state(), 'applied')
+        with mock.patch.object(protocol, 'collect') as collect:
+            self.sync_roles(self.role_state(admin=-2), 'pending')
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            self.sync_roles(self.role_state(generation=2, admin=0, operator=0), 'pending')
+            self.sync_roles(self.role_state(generation=2, operator=0), 'pending')
+            self.sync_roles(self.role_state(admin=10, operator=10), 'stale')
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            collect.assert_not_called()
+        self.sync_roles(self.role_state(generation=2), 'applied')
+        with mock.patch.object(protocol, 'collect', return_value=(TABLES, {})) as collect:
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+            collect.assert_called_once()
+            self.assertEqual(collect.call_args.args[0]['administrator']['login_digest'], 'C' * 64)
+
+    def test_verified_sync_preserves_manual_missing_revoke_machine_and_pause(self):
+        self.managed_fixture()
+        state = self.role_state()
+        saved = self.host.authorization.read_bytes()
+        pause = self.host.auth_dir / 'paused'
+        pause.touch()
+        self.sync_roles(state, 'paused', False)
+        self.assertTrue(pause.exists())
+        pause.unlink()
+        machine = self.root / 'etc/machine-id'
+        machine.write_text('b' * 32)
+        self.sync_roles(state, 'stale', False)
+        machine.write_text('a' * 32)
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+        self.authorize()
+        manual = self.host.authorization.read_bytes()
+        self.sync_roles(state, 'paused', False)
+        self.assertEqual(self.host.authorization.read_bytes(), manual)
+        self.host.revoke()
+        self.sync_roles(state, 'paused', False)
+        self.assertTrue(self.host.revoked.exists())
+        self.host.revoked.unlink()
+        self.sync_roles(state, 'pending', False)
+        self.assertFalse(self.host.authorization.exists())
+
+    def test_verified_sync_does_not_treat_unknown_unsafe_or_future_markers_as_legacy(self):
+        self.managed_fixture()
+        saved = self.host.authorization.read_bytes()
+        marker = self.host.blocked
+        for reason in set(host.BLOCK_REASONS) - {'credentials_rejected', 'authentication_failed'}:
+            self.host.gate(True, reason)
+            self.sync_roles(self.role_state(), 'paused', False)
+            self.assertEqual(self.host.block_reason(), reason)
+        for raw in (b'unknown\n', b'', b'authentication_failed\nextra\n'):
+            host.atomic_write(marker, raw)
+            self.sync_roles(self.role_state(), 'paused', False)
+            self.assertEqual(marker.read_bytes(), raw)
+        self.host.gate(True, 'authentication_failed')
+        marker.chmod(0o644)
+        self.sync_roles(self.role_state(), 'paused', False)
+        marker.chmod(0o600)
+        future = time.time_ns() + 86_400_000_000_000
+        os.utime(marker, ns=(future, future))
+        self.sync_roles(self.role_state(), 'paused', False)
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+
+    def test_verified_resume_needs_both_roles_after_exact_marker_and_foreground_exit(self):
+        self.managed_fixture()
+        for index, reason in enumerate(('credentials_rejected', 'authentication_failed')):
+            self.verified_at += 1000
+            self.host.gate(True, reason)
+            marker = self.host.blocked
+            paused_at = (self.verified_at - 1000) * 1_000_000
+            os.utime(marker, ns=(paused_at, paused_at))
+            before = marker.stat()
+            rev = 3 * index + 1
+            partial = self.role_state(admin=rev, operator=rev)
+            partial['operator']['verified_at_ms'] = paused_at // 1_000_000
+            self.sync_roles(partial, 'pending')
+            with mock.patch.object(protocol, 'collect', side_effect=protocol.CredentialsRejected()) as collect:
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                full = self.role_state(admin=rev, operator=rev + 1)
+                with self.maintenance_file('lock').open('rb') as foreground:
+                    fcntl.flock(foreground, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    self.sync_roles(full, 'applied')
+                    self.assertEqual(service.collect_once(self.host)['device_state'], 'busy')
+                    self.assertTrue(os.path.samestat(before, marker.stat()))
+                    collect.assert_not_called()
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                self.sync_roles(full, 'pending')
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                collect.assert_called_once()
+            self.assertEqual(self.host.block_reason(), 'credentials_rejected')
 
     def test_only_new_provision_requests_one_detached_collection_after_unlock(self):
         scheduled = []
