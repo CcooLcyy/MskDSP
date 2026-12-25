@@ -13,6 +13,7 @@
 #include "ModuleManager.h"
 #include "PlatformAccessSupervisor.h"
 #include "ThreadUtil.hpp"
+#include "VerticalMaintenance.h"
 
 namespace {
 std::atomic<int> stopSignal{0};
@@ -64,6 +65,7 @@ int main(int, char **argv) {
         restartRequested.store(true);
       });
   moduleManager.SetBackupRelay(backup);
+  moduleManager.SetVerticalMaintenance(mskdsp::platformagent::LocalVerticalMaintenance());
   auto backupThread = ModuleManager::StartModuleThread("PlatformAgent", [backup](std::stop_token stop) {
     backup->Run(stop);
   });

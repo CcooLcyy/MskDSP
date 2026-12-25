@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -49,7 +50,21 @@ void EnsureDirectory(const fs::path &path) {
   }
 }
 
-std::optional<std::string> ReadFile(const fs::path &path, size_t limit, bool restricted = false) {
+// 只在已经打开的采集文件上读固定枚举。旧程序或不支持扩展属性的文件系统继续返回通用状态。
+std::string VerticalReason(int fd) {
+  std::array<char, 64> data{};
+  const auto size = ::fgetxattr(fd, "user.mskdsp.vertical_reason", data.data(), data.size());
+  if (size <= 0) return {};
+  const std::string_view value(data.data(), static_cast<size_t>(size));
+  for (const char *reason : {"tls_certificate_failed", "tls_handshake_failed", "credentials_rejected",
+                             "account_locked", "authentication_uncertain", "license_required", "password_expired"}) {
+    if (value == reason) return reason;
+  }
+  return {};
+}
+
+std::optional<std::string> ReadFile(const fs::path &path, size_t limit, bool restricted = false,
+                                    std::string *verticalReason = nullptr) {
   if (!Exists(path, false, restricted)) return std::nullopt;
   Fd input(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   struct stat info {};
@@ -68,6 +83,7 @@ std::optional<std::string> ReadFile(const fs::path &path, size_t limit, bool res
     bytes.append(buffer.data(), static_cast<size_t>(count));
   }
   CheckIO(bytes.size() == static_cast<size_t>(info.st_size));
+  if (verticalReason) *verticalReason = VerticalReason(input.value);
   return bytes;
 }
 
@@ -244,8 +260,8 @@ pa::OrdinaryNetworkConfig Network(const wire::Access &access) {
 
 }  // namespace
 
-std::optional<std::string> ReadVerticalFile(const fs::path &dir) {
-  return ReadFile(dir / "vertical-backup.json", kMaximumVertical, true);
+std::optional<std::string> ReadVerticalFile(const fs::path &dir, std::string *reason) {
+  return ReadFile(dir / "vertical-backup.json", kMaximumVertical, true, reason);
 }
 
 std::string ReadIdentity(const fs::path &dir) {

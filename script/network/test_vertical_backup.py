@@ -1,6 +1,9 @@
 """纵密采集契约。只使用隔离目录、合成协议帧和模拟服务管理器。"""
 
 import base64
+from contextlib import contextmanager
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -18,6 +21,7 @@ from unittest import mock
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vertical_backup import __main__ as command
 from vertical_backup import host, install, provision, protocol, service
 from package_delta import collector_archive
 
@@ -199,9 +203,10 @@ class ProtocolTest(unittest.TestCase):
         channel = mock.MagicMock()
         channel.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = self.der
         with mock.patch.object(protocol.socket, 'socket') as create:
-            with self.assertRaises(protocol.Unauthorized):
+            with self.assertRaises(protocol.Unauthorized) as failure:
                 with protocol.connection(config, channel, time.monotonic() + 10):
                     self.fail('证书不匹配不能进入登录阶段')
+            self.assertEqual(failure.exception.reason, 'tls_certificate_failed')
             transport = create.return_value.__enter__.return_value
             transport.setsockopt.assert_called_once_with(protocol.socket.SOL_SOCKET, protocol.socket.SO_BINDTODEVICE,
                                                          b'eth0.108\0')
@@ -226,10 +231,24 @@ class ProtocolTest(unittest.TestCase):
             with self.assertRaises(ssl.SSLEOFError):
                 with protocol.connection(self.authorization['tls'], context, time.monotonic() + 10):
                     self.fail('握手断流不能发送认证资料')
-            context.wrap_socket.side_effect = ssl.SSLCertVerificationError()
-            with self.assertRaises(protocol.Unauthorized):
-                with protocol.connection(self.authorization['tls'], context, time.monotonic() + 10):
-                    self.fail('证书失败时不能进入登录')
+            for error, reason in ((ssl.SSLCertVerificationError(), 'tls_certificate_failed'),
+                                  (ssl.SSLError(), 'tls_handshake_failed')):
+                context.wrap_socket.side_effect = error
+                with self.subTest(reason=reason), self.assertRaises(protocol.Unauthorized) as failure:
+                    with protocol.connection(self.authorization['tls'], context, time.monotonic() + 10):
+                        self.fail('握手失败时不能进入登录')
+                self.assertEqual(failure.exception.reason, reason)
+
+    def test_maintenance_after_connect_preempts_the_tls_handshake(self):
+        context = mock.Mock()
+        check = mock.Mock(side_effect=host.Busy())
+        with mock.patch.object(protocol.socket, 'socket') as create, self.assertRaises(host.Busy):
+            with protocol.connection(self.authorization['tls'], context, time.monotonic() + 10, check):
+                self.fail('前台维护已经开始，不能握手')
+        transport = create.return_value.__enter__.return_value
+        transport.connect.assert_called_once_with(protocol.ENDPOINT)
+        check.assert_called_once_with(transport)
+        context.wrap_socket.assert_not_called()
 
     def test_maintenance_before_login_or_during_download_aborts_only_this_collection(self):
         for before in (True, False):
@@ -248,6 +267,18 @@ class ProtocolTest(unittest.TestCase):
                 else:
                     self.assertNotIn(b'route.txt', b''.join(first.sent))
                     self.assertEqual(gate.call_args_list, [mock.call(True), mock.call(False)])
+
+    def test_interrupt_while_login_reply_is_pending_keeps_the_authentication_guard(self):
+        channel = Channel(b'')
+        gate = mock.Mock()
+        with mock.patch.object(channel, 'recv', side_effect=host.Busy()), \
+                mock.patch.object(protocol, 'connection', return_value=channel) as connect, \
+                self.assertRaises(protocol.Unauthorized) as failure:
+            protocol.collect(self.authorization, object(), gate, mock.Mock())
+        self.assertEqual(failure.exception.reason, 'authentication_uncertain')
+        self.assertEqual(len(channel.sent), 1)
+        gate.assert_called_once_with(True)
+        connect.assert_called_once()
 
     def test_long_download_rechecks_activity_without_waiting_for_next_file(self):
         channel = Channel(transfer('ip.txt', b'x' * 180))
@@ -520,6 +551,59 @@ class HostTest(unittest.TestCase):
             convert.assert_called_once()
             connect.assert_not_called()
 
+    def run_provision(self):
+        # 与受信部署端相同的匿名管道，禁止测试进程改变自身资源限制或调用真实服务管理器。
+        reader, writer = os.pipe()
+        with os.fdopen(writer, 'wb') as output:
+            output.write(b'{"version":2}')
+        with os.fdopen(reader, 'r') as source, mock.patch.object(sys, 'stdin', source), \
+                mock.patch.object(sys, 'stdout', io.StringIO()) as response, \
+                mock.patch.object(sys, 'argv', ['collector.pyz', 'provision']), \
+                mock.patch.object(command.resource, 'setrlimit'), mock.patch.object(os, 'geteuid', return_value=0), \
+                mock.patch.object(host, 'Host', return_value=self.host):
+            command.main()
+            return response.getvalue()
+
+    def test_only_new_provision_requests_one_detached_collection_after_unlock(self):
+        scheduled = []
+
+        def schedule(*args, **kwargs):
+            with self.host.lock():
+                scheduled.append(self.host.provision_status())
+            return subprocess.CompletedProcess(args, 0)
+
+        with mock.patch.object(provision, 'convert', return_value=b'{"version":2}'), \
+                mock.patch.object(subprocess, 'run', side_effect=schedule) as run, \
+                mock.patch.object(protocol, 'connection') as connect:
+            self.assertEqual(self.run_provision(), 'MSKDSP_COLLECTOR_READY_V1\nprepared\n')
+            self.assertEqual(self.run_provision(), 'existing\n')
+            self.host.gate(True)
+            self.assertEqual(self.run_provision(), 'paused\n')
+            self.assertEqual(scheduled, ['existing'])
+            run.assert_called_once()
+            args, options = run.call_args
+            self.assertEqual(args[0], ['/usr/bin/systemctl', '--no-block', 'start', install.NAME + '.service'])
+            self.assertLessEqual(options['timeout'], 2)
+            self.assertTrue(options['check'])
+            self.assertTrue(options.get('close_fds', True))
+            for stream in ('stdin', 'stdout', 'stderr'):
+                self.assertEqual(options[stream], subprocess.DEVNULL)
+            connect.assert_not_called()
+
+    def test_scheduling_failure_never_changes_provision_reply_or_repeats(self):
+        for failure in (OSError('内部敏感测试文字'), RuntimeError('内部敏感测试文字'),
+                        subprocess.TimeoutExpired('内部敏感测试文字', 2),
+                        subprocess.CalledProcessError(1, '内部敏感测试文字')):
+            with self.subTest(error=type(failure)), \
+                    mock.patch.object(provision, 'convert', return_value=b'{"version":2}'), \
+                    mock.patch.object(subprocess, 'run', side_effect=failure) as run, \
+                    self.assertLogs(level='WARNING') as logs:
+                self.assertEqual(self.run_provision(), 'MSKDSP_COLLECTOR_READY_V1\nprepared\n')
+                self.assertEqual(self.run_provision(), 'existing\n')
+                run.assert_called_once()
+            self.assertNotIn('内部敏感测试文字', ''.join(logs.output))
+            self.host.authorization.unlink()
+
     def test_late_manual_profile_is_never_overwritten_at_publication(self):
         path = self.host.authorization
         def late_file(source, target):
@@ -552,6 +636,67 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.good.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.conf.glob('.*tmp*')))
 
+    def test_only_the_pending_snapshot_inode_receives_a_known_diagnostic_before_publication(self):
+        annotations = []
+
+        def annotate(descriptor, key, value):
+            annotations.append((os.fstat(descriptor), key, value, self.output.stat()))
+
+        reasons = ('tls_certificate_failed', 'tls_handshake_failed', 'credentials_rejected', 'account_locked',
+                   'authentication_uncertain', 'license_required', 'password_expired')
+        with mock.patch.object(os, 'setxattr', side_effect=annotate, create=True) as write, \
+                mock.patch.object(protocol, 'tls_context'), mock.patch.object(protocol, 'collect', return_value=(TABLES, {})):
+            self.authorize()
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+            good = self.good.read_bytes()
+            write.assert_not_called()
+            for reason in reasons:
+                with self.subTest(reason=reason):
+                    previous = self.output.stat()
+                    self.host.gate(True, reason)
+                    result = service.collect_once(self.host)
+                    self.assertEqual(result['device_state'], 'unauthorized')
+                    write.assert_called_once()
+                    written, name, value, visible = annotations.pop()
+                    self.assertTrue(os.path.samestat(previous, visible))
+                    self.assertFalse(os.path.samestat(previous, written))
+                    self.assertTrue(os.path.samestat(written, self.output.stat()))
+                    self.assertEqual((name, value), ('user.mskdsp.vertical_reason', reason.encode('ascii')))
+                    self.assertNotIn(value, self.output.read_bytes())
+                    self.assertEqual(json.loads(self.output.read_text()), result)
+                    self.assertEqual(self.good.read_bytes(), good)
+                    write.reset_mock()
+            self.host.gate(False)
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+            write.assert_not_called()
+
+    def test_unknown_unreadable_and_obsolete_diagnostics_are_never_published(self):
+        self.host.gate(True, 'authentication_failed')
+        with mock.patch.object(os, 'setxattr', create=True) as write:
+            for marker in (b'authentication_failed\n', b'unknown\n', b'account_locked\nextra', b'\xff',
+                           b' credentials_rejected\n', b'password_expired\n\n'):
+                with self.subTest(marker=marker):
+                    self.host.blocked.write_bytes(marker)
+                    self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            self.host.gate(True, 'account_locked')
+            with mock.patch.object(self.host, 'block_reason', side_effect=OSError('模拟本机读取失败')):
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            with mock.patch.object(self.host, 'addresses', side_effect=[('ready', ADDRESSES), ('error', [])]):
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'error')
+            write.assert_not_called()
+
+    def test_unsupported_diagnostic_attribute_does_not_prevent_snapshot_publication(self):
+        self.host.gate(True, 'license_required')
+        with mock.patch.object(os, 'setxattr', create=True, side_effect=OSError(errno.ENOTSUP, '不支持扩展属性')) as write:
+            result = service.collect_once(self.host)
+        write.assert_called_once()
+        self.assertEqual(result['device_state'], 'unauthorized')
+        self.assertEqual(result['addresses'], ADDRESSES)
+        self.assertEqual(json.loads(self.output.read_text()), result)
+        self.assertNotIn(b'license_required', self.output.read_bytes())
+        self.assertFalse(self.good.exists())
+        self.assertEqual(self.host.block_reason(), 'license_required')
+
     def test_rejected_credential_does_not_repeat_until_reauthorized(self):
         self.authorize()
         def rejected(config, context, gate, check):
@@ -570,7 +715,13 @@ class HostTest(unittest.TestCase):
 
     def test_license_and_expired_password_suspend_login_without_device_writes(self):
         for response, reason in ((frame(12, 1), 'license_required'), (auth(2, expired=True), 'password_expired'),
-                                 (frame(12, 0, b'\x00'), 'authentication_failed')):
+                                 (frame(12, 0, b'\x00'), 'credentials_rejected'),
+                                 (frame(12, 0, b'\x0260'), 'account_locked'),
+                                 (frame(12, 0, b'\x02xx'), 'account_locked'),
+                                 (frame(12, 0, b'\x80'), 'authentication_uncertain'),
+                                 (frame(12, 0, b'\x026'), 'authentication_uncertain'),
+                                 (frame(12, 17, b'\x00'), 'authentication_uncertain'),
+                                 (frame(12, 99), 'authentication_uncertain')):
             self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
             channel = Channel(response)
             with self.subTest(reason=reason), mock.patch.object(protocol, 'tls_context', return_value=object()), \
@@ -581,17 +732,27 @@ class HostTest(unittest.TestCase):
                     self.assertEqual(result['addresses'], ADDRESSES)
                     self.assertEqual((result['tables'], result['certificates']), ({}, []))
                 self.assertEqual(self.host.block_reason(), reason)
+                self.assertNotIn(reason, self.output.read_text())
+                with self.assertLogs(level='WARNING') as diagnostics, mock.patch.object(sys, 'stdout', io.StringIO()):
+                    command.show_status(self.host)
+                self.assertIn(host.BLOCK_REASONS[reason], ''.join(diagnostics.output))
                 connect.assert_called_once()
                 self.assertEqual([struct.unpack('>i', packet[:4])[0] for packet in channel.sent], [12])
 
     def test_failed_tls_verification_is_not_retried_on_next_scheduled_collection(self):
-        self.authorize()
-        with mock.patch.object(protocol, 'tls_context', return_value=object()), \
-                mock.patch.object(protocol, 'collect', side_effect=protocol.Unauthorized()) as collect:
-            for _ in range(2):
-                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
-            collect.assert_called_once()
-            self.assertEqual(self.host.block_reason(), 'authentication_failed')
+        for failure, reason in ((protocol.Unauthorized(), 'authentication_failed'),
+                                (ssl.SSLCertVerificationError('内部敏感测试文字'), 'tls_certificate_failed')):
+            self.authorize()
+            with self.subTest(reason=reason), mock.patch.object(protocol, 'tls_context', return_value=object()), \
+                    mock.patch.object(protocol, 'collect', side_effect=failure) as collect, \
+                    self.assertLogs(level='WARNING') as logs:
+                for _ in range(2):
+                    self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                collect.assert_called_once()
+                self.assertEqual(self.host.block_reason(), reason)
+            self.assertIn(host.BLOCK_REASONS[reason], ''.join(logs.output))
+            self.assertNotIn('内部敏感测试文字', ''.join(logs.output))
+            self.assertNotIn(reason, self.output.read_text())
 
     def test_confirming_initialization_only_releases_the_local_managed_pause(self):
         with mock.patch.object(provision, 'convert', return_value=b'{"version":2}'):
@@ -599,6 +760,11 @@ class HostTest(unittest.TestCase):
         saved = self.host.authorization.read_bytes()
         self.host.gate(True, 'license_required')
         with mock.patch.object(protocol, 'tls_context'), mock.patch.object(protocol, 'collect') as collect:
+            with self.maintenance_file('intent').open('rb') as intent:
+                fcntl.flock(intent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with self.assertRaises(host.Busy):
+                    self.host.resume_managed()
+                self.assertEqual(self.host.block_reason(), 'license_required')
             self.assertTrue(self.host.resume_managed())
             self.assertFalse(self.host.resume_managed())
             collect.assert_not_called()
@@ -691,8 +857,152 @@ class HostTest(unittest.TestCase):
                 self.assertEqual(result['addresses'], ADDRESSES)
             collect.assert_not_called()
 
+    def maintenance_file(self, kind):
+        path = self.conf / ('.vertical-maintenance.' + kind)
+        if not path.exists():
+            path.touch(mode=0o600)
+        return path
+
+    def test_all_foreground_holders_must_leave_before_the_next_collection(self):
+        self.authorize()
+        for kind in ('intent', 'lock'):
+            path = self.maintenance_file(kind)
+            before = path.stat()
+            with self.subTest(kind=kind), mock.patch.object(protocol, 'tls_context'), \
+                    mock.patch.object(protocol, 'collect', return_value=(TABLES, {})) as collect:
+                with path.open('rb') as first, path.open('rb') as second:
+                    fcntl.flock(first, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(second, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    for current in (first, second):
+                        result = service.collect_once(self.host)
+                        self.assertEqual(result['device_state'], 'busy')
+                        self.assertEqual(result['addresses'], ADDRESSES)
+                        self.assertEqual((result['tables'], result['certificates']), ({}, []))
+                        self.assertFalse(self.host.blocked.exists())
+                        collect.assert_not_called()
+                        fcntl.flock(current, fcntl.LOCK_UN)
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+                collect.assert_called_once()
+            self.assertTrue(os.path.samestat(before, path.stat()))
+            self.assertEqual(path.read_bytes(), b'')
+
+    def test_direct_deadline_protects_forwarding_even_after_the_container_releases_its_locks(self):
+        self.authorize()
+        boot_id = '7d32d62d-8a39-4760-9ed7-b682f42c0f38'
+        boot = self.root / 'proc/sys/kernel/random/boot_id'
+        boot.parent.mkdir(parents=True, exist_ok=True)
+        boot.write_text(boot_id + '\n')
+        marker = self.maintenance_file('direct')
+        marker.write_text(f'{boot_id} {100_000_000_000:020d}')
+        with mock.patch.object(protocol, 'tls_context'), \
+                mock.patch.object(protocol, 'collect', return_value=(TABLES, {})) as collect, \
+                mock.patch.object(host, 'boottime_ns', return_value=99_999_999_999) as clock:
+            result = service.collect_once(self.host)
+            self.assertEqual(result['device_state'], 'busy')
+            self.assertEqual(result['addresses'], ADDRESSES)
+            self.assertFalse(self.host.blocked.exists())
+            collect.assert_not_called()
+            clock.return_value = 100_000_000_000
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+            clock.return_value = 99_999_999_999
+            boot.write_text('590230ba-f4d9-4b20-81bc-26cc8ac78b6a\n')
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+            marker.write_text('broken')
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'busy')
+            self.assertEqual(collect.call_count, 2)
+            self.assertEqual(marker.read_text(), 'broken')
+
+    def test_unsafe_maintenance_files_yield_without_repair_writes_or_device_access(self):
+        self.authorize()
+        other = self.root / 'other-lock'
+        other.touch(mode=0o600)
+        with mock.patch.object(protocol, 'collect') as collect, mock.patch.object(protocol, 'tls_context'):
+            for kind in ('intent', 'lock'):
+                for fault in ('symlink', 'hardlink', 'fifo', 'mode', 'nonempty'):
+                    path = self.conf / ('.vertical-maintenance.' + kind)
+                    path.unlink(missing_ok=True)
+                    with self.subTest(kind=kind, fault=fault):
+                        if fault == 'symlink':
+                            path.symlink_to(other)
+                        elif fault == 'hardlink':
+                            os.link(other, path)
+                        elif fault == 'fifo':
+                            os.mkfifo(path, 0o600)
+                        elif fault == 'mode':
+                            path.touch()
+                            path.chmod(0o640)
+                        else:
+                            path.write_bytes(b'keep')
+                            path.chmod(0o600)
+                        before = path.lstat()
+                        result = service.collect_once(self.host)
+                        self.assertEqual(result['device_state'], 'busy')
+                        self.assertEqual(result['addresses'], ADDRESSES)
+                        self.assertFalse(self.host.blocked.exists())
+                        self.assertTrue(os.path.samestat(before, path.lstat()))
+                        if fault == 'nonempty':
+                            self.assertEqual(path.read_bytes(), b'keep')
+                        path.unlink()
+            collect.assert_not_called()
+
+    def test_exclusive_lock_covers_both_connections_and_releases_after_close(self):
+        self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
+        tables = b''.join(transfer(name, b'') for name in SOURCES.values())
+        sessions = iter([Channel(auth(2) + tables * 2), Channel(auth(1) + transfer('certlist.txt', b'') * 2)])
+        lock = self.conf / '.vertical-maintenance.lock'
+        intent = self.conf / '.vertical-maintenance.intent'
+        observed = []
+
+        def confirm_ownership():
+            with lock.open('rb') as handle, self.assertRaises(BlockingIOError):
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with intent.open('rb') as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            observed.append(lock.stat().st_ino)
+
+        @contextmanager
+        def connection(*args):
+            confirm_ownership()
+            yield next(sessions)
+            confirm_ownership()
+
+        with mock.patch.object(protocol, 'tls_context'), mock.patch.object(protocol, 'connection', connection):
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+        self.assertEqual(observed, [lock.stat().st_ino] * 4)
+        for path in (lock, intent):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(path.stat().st_nlink, 1)
+            self.assertEqual(path.stat().st_size, 0)
+            with path.open('rb') as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    def test_intent_during_login_never_turns_an_unknown_or_rejected_result_into_busy(self):
+        for response, expected in ((auth(2), None), (frame(12, 0, b'\x00'), 'credentials_rejected'),
+                                   (frame(12, 17, b'\x00'), 'authentication_uncertain')):
+            self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
+            channel = Channel(response)
+            with self.subTest(reason=expected), self.maintenance_file('intent').open('rb') as intent, \
+                    mock.patch.object(protocol, 'tls_context'), \
+                    mock.patch.object(protocol, 'connection', return_value=channel) as connect:
+                def login_sent(packet):
+                    channel.sent.append(packet)
+                    fcntl.flock(intent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                channel.sendall = login_sent
+                result = service.collect_once(self.host)
+                self.assertEqual(result['device_state'], 'unauthorized' if expected else 'busy')
+                self.assertEqual(result['addresses'], ADDRESSES)
+                self.assertEqual((result['tables'], result['certificates']), ({}, []))
+                self.assertEqual(len(channel.sent), 1)
+                if expected:
+                    self.assertEqual(self.host.block_reason(), expected)
+                    self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                else:
+                    self.assertFalse(self.host.blocked.exists())
+                connect.assert_called_once()
+                with self.maintenance_file('lock').open('rb') as handle:
+                    fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
     def test_update_lock_blocks_only_the_equipment_login(self):
-        import fcntl
         self.authorize()
         lock = self.root / 'var/lib/mskdsp-update/execution.lock'
         lock.parent.mkdir()
@@ -702,6 +1012,14 @@ class HostTest(unittest.TestCase):
             result = service.collect_once(self.host)
             self.assertEqual(result['device_state'], 'busy')
             self.assertEqual(result['addresses'], ADDRESSES)
+            collect.assert_not_called()
+        lock.unlink()
+        lock.symlink_to(self.unit)
+        with mock.patch.object(protocol, 'collect') as collect:
+            result = service.collect_once(self.host)
+            self.assertEqual(result['device_state'], 'busy')
+            self.assertEqual(result['addresses'], ADDRESSES)
+            self.assertFalse(self.host.blocked.exists())
             collect.assert_not_called()
 
     def test_aggregate_bound_and_digest_changes(self):

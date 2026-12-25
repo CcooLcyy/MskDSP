@@ -117,6 +117,10 @@ grpc::Status BackupRelay::GetBackupStatus(grpc::ServerContext *context, const rp
   result->set_schema_version(current.schema_version);
   result->set_address_state(current.address_state);
   result->set_device_state(current.device_state);
+  if (!request->prepare_restore() && !current.device_reason.empty()) {
+    context->AddInitialMetadata("x-mskdsp-vertical-reason", current.device_reason);
+    LOG_DEBUG("本机纵密采集认证暂停，已附加脱敏状态说明");
+  }
   result->set_section_count(current.section_count);
   result->set_sha256(current.sha256);
   result->set_byte_count(current.payload.size());

@@ -52,6 +52,19 @@ def systemctl(*args):
                    timeout=105 if args[0] == 'start' else 30)
 
 
+def request_collection():
+    # 只投递一次启动请求，不等待采集完成。部署管道和已验证的安装文件不能传给子进程。
+    try:
+        subprocess.run(['/usr/bin/systemctl', '--no-block', 'start', NAME + '.service'],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, close_fds=True, timeout=2, check=True)
+    except Exception:
+        # 即使调度接口异常也不能将已经保存的资料误报为投递失败或引发二次投递。
+        logging.warning('采集资料已保存，首次采集调度尚未确认，保留后续定时采集')
+    else:
+        logging.info('已请求首次纵密只读采集，实际结果请查看采集状态')
+
+
 def preflight(host):
     if (sys.version_info < (3, 9) or not (host.root / 'run/systemd/system').is_dir()
             or not all(os.access(host.root / 'usr/bin' / name, os.X_OK) for name in ('systemctl', 'python3'))):

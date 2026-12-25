@@ -8,10 +8,12 @@
 #include <cerrno>
 #include <chrono>
 #include <thread>
+#include <utility>
 
 #include "Logger.h"
 #include "PlatformAgentInternal.h"
 #include "ThreadUtil.hpp"
+#include "VerticalMaintenance.h"
 
 namespace mskdsp::platformagent {
 using namespace std::chrono_literals;
@@ -129,8 +131,11 @@ void RunTunnel(const Config &config, remote::DeviceAccessService::Stub *stub, re
     const Config &config;
     const remote::TunnelRequest &request;
     const int64_t started{SteadyMilliseconds()};
+    VerticalMaintenanceService::Hold maintenance{};
     ~SocketCleanup() {
       state->CloseSocket();
+      // 先关闭固定管理连接，再为探测收尾和连续的角色切换保留短暂保护。
+      if (maintenance) LocalVerticalMaintenance()->KeepFor(std::move(maintenance), 5s);
       const auto now = SteadyMilliseconds();
       const auto local = state->lastLocalWrite.load();
       const auto platform = state->lastPlatformWrite.load();
@@ -146,6 +151,18 @@ void RunTunnel(const Config &config, remote::DeviceAccessService::Stub *stub, re
     state->SetCloseReason("服务未开放或模块当前未运行");
     ReportFailure(control, request, "服务未开放或模块当前未运行");
     return;
+  }
+  if (request.service() == kVerticalSecurityService) {
+    cleanup.maintenance = LocalVerticalMaintenance()->Acquire([&] {
+      return state->cancelled.load() || !control->active.load();
+    });
+    if (!cleanup.maintenance) {
+      const char *reason = "未确认纵密后台采集已让行，未连接装置";
+      state->SetCloseReason(reason);
+      if (control->active.load() && !state->cancelled.load()) ReportFailure(control, request, reason);
+      return;
+    }
+    LOG_INFO("纵密远程维护已取得保护，隧道={}", request.tunnel_id());
   }
   LOG_INFO("平台隧道开始连接受控目标，设备={}，隧道={}，服务={}，目标={}:{}", config.deviceId, request.tunnel_id(), request.service(), target->host, target->port);
   if (!ConnectEndpoint(*target, state)) {

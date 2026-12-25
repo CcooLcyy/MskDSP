@@ -111,7 +111,8 @@ Vertical Incomplete(const char *state) {
 
 Vertical ReadLatest(const fs::path &dir) {
   try {
-    const auto bytes = ReadVerticalFile(dir);
+    std::string reason;
+    const auto bytes = ReadVerticalFile(dir, &reason);
     if (!bytes) return Incomplete("unconfigured");
     const auto parsed = json::parse(*bytes);
     const auto &object = parsed.as_object();
@@ -119,7 +120,9 @@ Vertical ReadLatest(const fs::path &dir) {
     const auto at = object.at("captured_at").as_int64();
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch()).count();
-    return EncodeVertical(object, at < now - 900 || at > now + 60);
+    auto result = EncodeVertical(object, at < now - 900 || at > now + 60);
+    if (result.device == "unauthorized") result.reason = std::move(reason);
+    return result;
   } catch (const grpc::Status &) {
     LOG_WARNING("纵密采集文件权限或内容校验失败，仅备份其余业务配置");
   } catch (const std::exception &) {
@@ -146,6 +149,7 @@ Image CaptureImage(const fs::path &dir, const Image &raw, Snapshot *metadata) {
     metadata->schema_version = result.version();
     metadata->address_state = extra.addresses;
     metadata->device_state = extra.device;
+    metadata->device_reason = std::move(extra.reason);
     metadata->section_count = extra.sections;
   }
   result.set_vertical_json(std::move(extra.encoded));

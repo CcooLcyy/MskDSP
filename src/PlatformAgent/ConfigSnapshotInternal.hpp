@@ -116,10 +116,11 @@ struct Vertical {
   std::string encoded;
   std::string addresses;
   std::string device;
+  std::string reason;
   uint32_t sections{};
 };
 constexpr size_t kMaximumVertical = 32u * 1024u * 1024u;
-std::optional<std::string> ReadVerticalFile(const fs::path &dir);
+std::optional<std::string> ReadVerticalFile(const fs::path &dir, std::string *reason);
 Vertical DecodeVertical(std::string_view bytes);
 Image CaptureImage(const fs::path &dir, const Image &raw, Snapshot *metadata = nullptr);
 Image Project(const Image &raw, bool legacy = false);

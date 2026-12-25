@@ -2,10 +2,12 @@
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <sys/xattr.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -25,6 +27,7 @@
 #include "ModbusRTU.pb.h"
 #include "PlatformAccessStore.h"
 #include "PlatformAccessSupervisor.h"
+#include "VerticalMaintenance.h"
 #include "mskdsp/ConfigDatabase.h"
 
 namespace {
@@ -278,13 +281,19 @@ protected:
     ASSERT_TRUE(output.good());
     std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
   }
-  grpc::Status Probe(rpc::BackupStatus *response, bool prepare = false, bool *busy = nullptr) {
+  grpc::Status Probe(rpc::BackupStatus *response, bool prepare = false, bool *busy = nullptr,
+                     std::string *reason = nullptr) {
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + 5s);
     rpc::BackupProbe request;
     request.set_prepare_restore(prepare);
     auto status = client->GetBackupStatus(&ctx, request, response);
     if (busy) *busy = ReportsBusy(ctx);
+    if (reason && status.ok()) {
+      const auto &metadata = ctx.GetServerInitialMetadata();
+      const auto entry = metadata.find("x-mskdsp-vertical-reason");
+      *reason = entry == metadata.end() ? "" : std::string(entry->second.data(), entry->second.size());
+    }
     return status;
   }
   grpc::Status Transfer(const rpc::BackupExport &request, const rpc::BackupStatus &observed,
@@ -513,6 +522,10 @@ TEST_F(BackupRelayTest, BothChannelsKeepDispatchAndOmitPreviousDeviceDataWhenCol
   const auto completeSections = previous.section_count();
   for (const auto *state : {"busy", "unconfigured", "unauthorized", "unavailable", "error"}) {
     SCOPED_TRACE(state);
+    // 维护持锁时保持两路导出可用，锁文件本身不能进入任一备份。
+    pa::VerticalMaintenanceService maintenance(dir);
+    auto hold = std::string_view(state) == "busy" ? maintenance.Acquire([] { return false; }) : nullptr;
+    ASSERT_EQ(static_cast<bool>(hold), std::string_view(state) == "busy");
     online = false;
     PublishVertical(now, state);
     rpc::BackupExport request;
@@ -543,6 +556,58 @@ TEST_F(BackupRelayTest, BothChannelsKeepDispatchAndOmitPreviousDeviceDataWhenCol
     EXPECT_NE(directBytes.find(R"("tables":{},"certificates":[])"), std::string::npos);
     EXPECT_EQ(directBytes.find("gateway.cer"), std::string::npos);
     previous = current;
+  }
+}
+
+// 附加原因仅给当前状态查询使用，不能进入两路内容、生成新版本或污染下一次查询。
+TEST_F(BackupRelayTest, ReportsOnlyFreshKnownAuthenticationReasonsOutsideTheBackup) {
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  PublishVertical(now, "unauthorized");
+  const auto path = dir / "vertical-backup.json";
+  std::string reason;
+  rpc::BackupStatus original;
+  ASSERT_TRUE(Probe(&original, false, nullptr, &reason).ok());
+  ASSERT_TRUE(reason.empty());
+  const auto attach = [&](std::string_view value) {
+    return ::setxattr(path.c_str(), "user.mskdsp.vertical_reason", value.data(), value.size(), 0);
+  };
+  const bool supported = attach("license_required") == 0;
+  if (!supported) {
+    const int error = errno;
+    ASSERT_TRUE(error == EOPNOTSUPP || error == EPERM || error == EACCES) << error;
+  }
+  rpc::BackupStatus current;
+  ASSERT_TRUE(Probe(&current, false, nullptr, &reason).ok());
+  EXPECT_EQ(reason, supported ? "license_required" : "");
+  EXPECT_EQ(current.sha256(), original.sha256());
+  ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+  rpc::BackupHeader header;
+  std::string plain;
+  ASSERT_NO_FATAL_FAILURE(OpenUpload(platform.received, &header, &plain));
+  EXPECT_EQ(plain.find("license_required"), std::string::npos);
+  EXPECT_EQ(header.device_state(), "unauthorized");
+  if (supported) {
+    for (const auto *code : {"credentials_rejected", "tls_certificate_failed", "tls_handshake_failed",
+                             "account_locked", "authentication_uncertain", "password_expired"}) {
+      ASSERT_EQ(attach(code), 0);
+      ASSERT_TRUE(Probe(&current, false, nullptr, &reason).ok());
+      EXPECT_EQ(reason, code);
+      EXPECT_EQ(current.sha256(), original.sha256());
+    }
+    ASSERT_TRUE(relay->SyncOnce(*remote, {}).ok());
+    EXPECT_EQ(platform.uploads.load(), 1u);
+    for (const auto &value : {std::string("untrusted"), std::string(160, 'X')}) {
+      ASSERT_EQ(attach(value), 0);
+      ASSERT_TRUE(Probe(&current, false, nullptr, &reason).ok());
+      EXPECT_TRUE(reason.empty());
+      EXPECT_EQ(current.sha256(), original.sha256());
+    }
+  }
+  for (const auto *state : {"ready", "busy", "unauthorized"}) {
+    PublishVertical(std::string_view(state) == "unauthorized" ? now - 3600 : now, state);
+    if (supported) ASSERT_EQ(attach("license_required"), 0);
+    ASSERT_TRUE(Probe(&current, false, nullptr, &reason).ok());
+    EXPECT_TRUE(reason.empty());
   }
 }
 

@@ -32,12 +32,14 @@ def read_device(host):
     except (protocol.Unauthorized, OSError, ValueError, RecursionError):
         return 'unauthorized', {}, {}
     try:
-        tables, certificates = protocol.collect(credentials, context, host.gate, host.check_available)
+        # 两次握手、角色切换和最后一次断开都在同一把装置锁内，发布快照时已释放。
+        with host.device_session():
+            tables, certificates = protocol.collect(credentials, context, host.gate, host.check_available)
         return 'ready', tables, certificates
     except Busy:
         return 'busy', {}, {}
     except (protocol.Unauthorized, ssl.SSLCertVerificationError) as error:
-        reason = error.reason if isinstance(error, protocol.Unauthorized) else 'authentication_failed'
+        reason = error.reason if isinstance(error, protocol.Unauthorized) else 'tls_certificate_failed'
         host.gate(True, reason)
         LOG.warning('%s', BLOCK_REASONS[reason])
         return 'unauthorized', {}, {}
@@ -77,7 +79,8 @@ def collect_once(host):
             LOG.error('纵密采集结果超出共享文件上限，保留上次成功资料')
         if result['device_state'] == 'ready':
             atomic_write(host.state / 'last-good.json', payload)
-        atomic_write(host.conf / 'vertical-backup.json', payload)
+        annotate = host.annotate_vertical_reason if result['device_state'] == 'unauthorized' else None
+        atomic_write(host.conf / 'vertical-backup.json', payload, before_publish=annotate)
         LOG.info('纵密备份状态已发布，地址=%s，装置=%s，字节数=%d',
                  result['address_state'], result['device_state'], len(payload))
         return result

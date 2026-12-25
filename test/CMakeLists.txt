@@ -59,7 +59,7 @@ target_link_options(configSnapshot_test PRIVATE "LINKER:--wrap=fsync")
 mskdsp_add_isolated_test(configSnapshot_test)
 set_tests_properties(configSnapshot_test PROPERTIES TIMEOUT 60)
 
-add_executable(backupRelay_test backup_relay_test.cc)
+add_executable(backupRelay_test backup_relay_test.cc vertical_maintenance_test.cc)
 target_link_libraries(backupRelay_test PRIVATE platformAgent GTest::gtest_main)
 mskdsp_add_isolated_test(backupRelay_test)
 set_tests_properties(backupRelay_test PROPERTIES TIMEOUT 60)

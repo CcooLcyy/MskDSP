@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package mskdsp.maintenance.v1;
+
+// DSP 与直连上位机共用的维护口契约，不经平台转发，不承载任何账号、地址或装置报文。
+service VerticalMaintenance {
+  // 首次调用等待后台释放纵密，后续调用只延长本机保护期。重复请求不会提前释放其他会话。
+  // 非维护网段返回 PERMISSION_DENIED，等待超时或并发已满返回 RESOURCE_EXHAUSTED，其他保护失败返回 UNAVAILABLE，取消返回 CANCELLED。
+  rpc Protect(ProtectRequest) returns (ProtectReply);
+}
+
+// 目标和时长由 DSP 固定，客户端不能指定。
+message ProtectRequest {}
+
+message ProtectReply {
+  // 已确认的保护期，单位秒。停止续期后由 DSP 自动释放。
+  uint32 hold_seconds = 1;
+}

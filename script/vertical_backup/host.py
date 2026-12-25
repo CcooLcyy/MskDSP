@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import fcntl
 from getpass import getpass, GetPassWarning
 import hashlib
@@ -16,7 +16,7 @@ import re
 import stat
 import subprocess
 import tempfile
-from time import monotonic, sleep
+from time import CLOCK_BOOTTIME, clock_gettime_ns, monotonic, sleep
 import warnings
 
 from update.lower_update_task import TrustCheckError, require_no_acl, verify_root_group
@@ -32,10 +32,26 @@ KEYS = ('TARGET_DEVICE', 'LOCAL_RTU_ADDRESS', 'LOCAL_SECURITY_ADDRESS', 'LOCAL_G
 
 
 BLOCK_REASONS = {
+    # 保留旧版暂停标记的含义，升级后不能据此推断具体失败原因。
     'authentication_failed': '纵密认证未通过或结果不确定，已暂停自动认证',
+    'tls_certificate_failed': '纵密 TLS 证书校验失败，已暂停自动认证，请核对证书和设备时间',
+    'tls_handshake_failed': '纵密 TLS 握手失败，已暂停自动认证，请核对装置信任配置',
+    'credentials_rejected': '纵密装置拒绝登录，已暂停自动认证，请核对采集身份',
+    'account_locked': '纵密装置报告账号锁定，已暂停自动认证，请联系管理员处理',
+    'authentication_uncertain': '纵密登录应答或身份确认结果不确定，已暂停自动认证，请核对装置状态',
     'license_required': '纵密要求激活，请在纵密工作台处理厂商 License，采集器不会申请或导入',
     'password_expired': '纵密密码已到期，请在纵密工作台处理，采集器不会修改密码',
 }
+
+# 仅向当前目标的上位机报告明确的暂停原因。旧标记和新增本机提示都不能自动对外公开。
+DIAGNOSTIC_REASONS = frozenset({
+    'tls_certificate_failed', 'tls_handshake_failed', 'credentials_rejected', 'account_locked',
+    'authentication_uncertain', 'license_required', 'password_expired',
+})
+
+
+def boottime_ns():
+    return clock_gettime_ns(CLOCK_BOOTTIME)
 
 
 def unique_object(pairs):
@@ -84,13 +100,15 @@ def sync_directory(path):
         os.close(fd)
 
 
-def atomic_write(path, payload, mode=0o600, *, replace=True):
+def atomic_write(path, payload, mode=0o600, *, replace=True, before_publish=None):
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.tmp.')
     try:
         with os.fdopen(descriptor, 'wb') as stream:
             os.fchmod(stream.fileno(), mode)
             stream.write(payload)
             stream.flush()
+            if before_publish is not None:
+                before_publish(stream.fileno())
             os.fsync(stream.fileno())
         if replace:
             os.replace(temporary, path)
@@ -205,7 +223,7 @@ class Host:
                     sleep(min(remaining, 0.05))
             yield
 
-    def gate(self, pending, reason='authentication_failed'):
+    def gate(self, pending, reason='authentication_uncertain'):
         if pending:
             if reason not in BLOCK_REASONS:
                 raise ValueError('认证暂停原因无效')
@@ -216,10 +234,19 @@ class Host:
 
     def block_reason(self):
         try:
-            value = self.read(self.blocked, 64, private=True).decode('ascii').strip()
+            value = self.read(self.blocked, 64, private=True).decode('ascii').removesuffix('\n')
         except (OSError, ValueError):
             return 'authentication_failed'
         return value if value in BLOCK_REASONS else 'authentication_failed'
+
+    def annotate_vertical_reason(self, descriptor):
+        # 仅在原子替换前操作临时文件的描述符，诊断不会进入 JSON，也不修改上一轮结果。
+        try:
+            reason = self.block_reason()
+            if reason in DIAGNOSTIC_REASONS:
+                os.setxattr(descriptor, 'user.mskdsp.vertical_reason', reason.encode('ascii'))
+        except Exception:
+            logging.debug('本轮纵密暂停原因不可用，仍发布原采集状态')
 
     def machine_binding(self):
         identity = self.read(self.root / 'etc/machine-id', 64).strip()
@@ -281,7 +308,7 @@ class Host:
                 self._save(prepared, replace=False)
             except FileExistsError:
                 return self.provision_status()
-            logging.info('已自动准备本机纵密只读采集资料，留待定时任务执行')
+            logging.info('已自动准备本机纵密只读采集资料')
             return 'prepared'
 
     def authorize(self, raw):
@@ -342,17 +369,102 @@ class Host:
     def maintenance_active(self, own_socket=None):
         return activity.maintenance_active(self.root, own_socket)
 
+    def _validate_maintenance_file(self, info):
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1 or info.st_size != 0):
+            raise PermissionError('纵密维护锁文件不安全')
+
+    @contextmanager
+    def _maintenance_lock(self, name):
+        # 与容器内的维护会话共用同一 inode。只有首次缺失才创建，绝不改写或替换已有对象。
+        path = self.conf / name
+        with ExitStack() as files:
+            try:
+                self.directory(self.conf)
+                flags = os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+                try:
+                    before = path.lstat()
+                except FileNotFoundError:
+                    before = None
+                    flags |= os.O_CREAT | os.O_EXCL
+                else:
+                    self._validate_maintenance_file(before)
+                descriptor = os.open(path, flags, 0o600)
+                files.callback(os.close, descriptor)
+                info = os.fstat(descriptor)
+                self._validate_maintenance_file(info)
+                if before is not None and not os.path.samestat(before, info):
+                    raise PermissionError('纵密维护锁文件已变化')
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                require_no_acl(path)
+                current = path.lstat()
+                self._validate_maintenance_file(current)
+                if not os.path.samestat(info, current):
+                    raise PermissionError('纵密维护锁文件已变化')
+            except BlockingIOError:
+                logging.info('前台已请求或正在进行纵密维护，已避让本轮装置读取')
+                raise Busy() from None
+            except (OSError, ValueError):
+                logging.warning('无法安全检查纵密维护锁，已避让本轮装置读取')
+                raise Busy() from None
+            # 仅锁检查失败属于避让，不能将登录或读取时的异常改判为可重试。
+            yield
+
+    def _check_maintenance_intent(self):
+        # 前台先持有意向再等待装置锁。后台只试一次并立即释放，不能持有意向访问装置。
+        with self._maintenance_lock('.vertical-maintenance.intent'):
+            pass
+
+    def _check_direct_deadline(self):
+        # 应用重启不会断开宿主机转发的 TCP。获得独占锁后仍核对最后一次直连确认。
+        path = self.conf / '.vertical-maintenance.direct'
+        try:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.owner or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != 57):
+                raise PermissionError()
+            require_no_acl(path)
+            marker = self.read(path, 57, private=True)
+            if not os.path.samestat(info, path.lstat()) or not re.fullmatch(rb'[0-9a-f-]{36} [0-9]{20}', marker):
+                raise ValueError()
+            boot = (self.root / 'proc/sys/kernel/random/boot_id').read_bytes().strip()
+            if not re.fullmatch(rb'[0-9a-f-]{36}', boot):
+                raise ValueError()
+            if boot == marker[:36] and boottime_ns() < int(marker[37:]):
+                logging.info('直连纵密的最后一次维护保护仍有效，本轮让行')
+                raise Busy()
+        except (OSError, ValueError):
+            logging.warning('无法安全检查直连维护保护期限，已避让本轮装置读取')
+            raise Busy() from None
+
+    @contextmanager
+    def device_session(self):
+        with self._maintenance_lock('.vertical-maintenance.lock'):
+            self._check_direct_deadline()
+            self._check_maintenance_intent()
+            yield
+
     def check_available(self, own_socket=None):
+        self._check_maintenance_intent()
         if os.path.lexists(self.auth_dir / 'paused') or self.maintenance_active(own_socket):
             raise Busy()
         # 只探测既有升级锁，立即释放，绝不持锁访问装置或要求升级等待采集。
         try:
-            descriptor = os.open(self.root / 'var/lib/mskdsp-update/execution.lock',
-                                 os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            return
-        with os.fdopen(descriptor, 'rb') as stream:
-            try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError as failure:
-                raise Busy() from failure
+            with ExitStack() as files:
+                try:
+                    descriptor = os.open(self.root / 'var/lib/mskdsp-update/execution.lock',
+                                         os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    return
+                files.callback(os.close, descriptor)
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise PermissionError('升级锁文件类型不安全')
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy() from None
+        except OSError:
+            logging.warning('无法安全检查升级锁，已避让本轮装置读取')
+            raise Busy() from None

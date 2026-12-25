@@ -849,6 +849,10 @@ void ModuleManager::start(std::stop_token stopToken) {
     services.push_back(backupRelay_);
     LOG_INFO("管理端口已注册设备配置备份与恢复服务");
   }
+  if (verticalMaintenance_) {
+    services.push_back(verticalMaintenance_);
+    LOG_INFO("管理端口已注册纵密现场维护保护服务");
+  }
   grpcServerBuilder(services);
   LOG_INFO("完成构建 gRPC 服务，耗时: {} ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - grpcBuildBegin).count());
   logElapsed("gRPC 服务构建完成");
@@ -1485,4 +1489,8 @@ void ModuleManager::ModuleManager::SetPlatformAccessControl(std::shared_ptr<Plat
 
 void ModuleManager::ModuleManager::SetBackupRelay(std::shared_ptr<grpc::Service> service) {
   backupRelay_ = std::move(service);
+}
+
+void ModuleManager::ModuleManager::SetVerticalMaintenance(std::shared_ptr<grpc::Service> service) {
+  verticalMaintenance_ = std::move(service);
 }

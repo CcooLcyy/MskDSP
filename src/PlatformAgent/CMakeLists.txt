@@ -13,16 +13,23 @@ set(PLATFORM_PROTO_OUTPUTS
   "${PLATFORM_PROTO_GENERATED}/platform/v1/backup.pb.cc"
   "${PLATFORM_PROTO_GENERATED}/platform/v1/backup.pb.h"
   "${PLATFORM_PROTO_GENERATED}/platform/v1/backup.grpc.pb.cc"
-  "${PLATFORM_PROTO_GENERATED}/platform/v1/backup.grpc.pb.h")
+  "${PLATFORM_PROTO_GENERATED}/platform/v1/backup.grpc.pb.h"
+  "${PLATFORM_PROTO_GENERATED}/VerticalMaintenance.pb.cc"
+  "${PLATFORM_PROTO_GENERATED}/VerticalMaintenance.pb.h"
+  "${PLATFORM_PROTO_GENERATED}/VerticalMaintenance.grpc.pb.cc"
+  "${PLATFORM_PROTO_GENERATED}/VerticalMaintenance.grpc.pb.h")
 add_custom_command(OUTPUT ${PLATFORM_PROTO_OUTPUTS}
   COMMAND protobuf::protoc
     "--proto_path=${PLATFORM_PROTO_ROOT}"
+    "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}"
     "--cpp_out=${PLATFORM_PROTO_GENERATED}"
     "--grpc_out=${PLATFORM_PROTO_GENERATED}"
     "--plugin=protoc-gen-grpc=${PLATFORM_GRPC_PLUGIN}"
     "${PLATFORM_PROTO_ROOT}/platform/v1/remote.proto"
     "${PLATFORM_PROTO_ROOT}/platform/v1/backup.proto"
+    "${CMAKE_CURRENT_SOURCE_DIR}/VerticalMaintenance.proto"
   DEPENDS "${PLATFORM_PROTO_ROOT}/platform/v1/remote.proto"
+    "${CMAKE_CURRENT_SOURCE_DIR}/VerticalMaintenance.proto"
     "${PLATFORM_PROTO_ROOT}/platform/v1/backup.proto" protobuf::protoc
   VERBATIM)
 add_library(platformRemoteProto STATIC ${PLATFORM_PROTO_OUTPUTS})
@@ -40,7 +47,7 @@ add_custom_command(OUTPUT "${PLATFORM_PROTO_GENERATED}/ConfigSnapshot.pb.cc"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ConfigSnapshot.proto" protobuf::protoc
   VERBATIM)
 add_library(platformAgent STATIC
-  PlatformAgent.cc PlatformAgentConfig.cc PlatformTunnel.cc PlatformAccessStore.cc
+  PlatformAgent.cc PlatformAgentConfig.cc PlatformTunnel.cc PlatformAccessStore.cc VerticalMaintenance.cc
   PlatformAccessSupervisor.cc OrdinaryNetworkRuntime.cc
   BackupCipher.cc BackupRelay.cc BackupRestore.cc BackupSync.cc
   ConfigSnapshotStore.cc ConfigSnapshotData.cc ConfigSnapshotFiles.cc ConfigSnapshotStartup.cc

@@ -33,6 +33,26 @@ class Unauthorized(Exception):
     reason = 'authentication_failed'
 
 
+class CertificateFailed(Unauthorized):
+    reason = 'tls_certificate_failed'
+
+
+class HandshakeFailed(Unauthorized):
+    reason = 'tls_handshake_failed'
+
+
+class CredentialsRejected(Unauthorized):
+    reason = 'credentials_rejected'
+
+
+class AccountLocked(Unauthorized):
+    reason = 'account_locked'
+
+
+class AuthenticationUncertain(Unauthorized):
+    reason = 'authentication_uncertain'
+
+
 class LicenseRequired(Unauthorized):
     reason = 'license_required'
 
@@ -111,25 +131,30 @@ def remaining(deadline):
 
 
 @contextlib.contextmanager
-def connection(tls, context, deadline):
+def connection(tls, context, deadline, check=None):
     # 维护通路由现场独立部署，采集器既不修改网络也不借用调度专网或默认出口。
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as transport:
         transport.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'eth0.108\0')
         transport.bind(MAINTENANCE_SOURCE)
         transport.settimeout(remaining(deadline))
         transport.connect(ENDPOINT)
+        # TCP 连接可能已经等待数秒，握手前再次让行，排除刚建立的本机连接。
+        if check is not None:
+            check(transport)
         transport.settimeout(remaining(deadline))
         try:
             stream = context.wrap_socket(transport, server_hostname=tls['server_name'])
         except ssl.SSLEOFError:
             # 只在建立 TLS 前识别对端断流。此时还没有发送装置登录报文。
             raise
+        except ssl.SSLCertVerificationError as failure:
+            raise CertificateFailed() from failure
         except ssl.SSLError as failure:
-            raise Unauthorized() from failure
+            raise HandshakeFailed() from failure
         with stream as session:
             pin = tls.get('server_certificate_sha256')
             if pin and not hmac.compare_digest(hashlib.sha256(session.getpeercert(binary_form=True)).hexdigest(), pin.lower()):
-                raise Unauthorized()
+                raise CertificateFailed()
             yield session
 
 
@@ -358,11 +383,20 @@ class Reader:
         # 在登录结果确定前，断电或应答中断不能被当作一次可重试的让行。
         self.next_check = None
         # 发包前落盘。认证拒绝、断电或应答不明确都保留标记，不能定时盲重试。
+        accepted = False
         gate(True)
         try:
             self.send(12, len(name), data)
             command, reply = self.pair()
             require(command == 12)
+            if reply == 0:
+                # 与上位机按相同边界识别拒绝和锁定。不记录原文，也不按装置秒数重试。
+                length = self.read(1)[0]
+                if length == 0:
+                    raise CredentialsRejected()
+                require(length <= 127)
+                self.read(length)
+                raise AccountLocked()
             if reply == 1:
                 raise LicenseRequired()
             require(reply == 17)
@@ -373,17 +407,20 @@ class Reader:
             datetime.datetime.strptime(value, '%Y%m%d%H%M%S')
             if update == 2:
                 raise PasswordExpired()
+            accepted = True
             validate_accounts(self.download('account.txt'), account['username'], role)
             version, newline, _ = self.download('version.txt').decode('utf-8').partition('\n')
             version = version.rstrip('\r')
             require(newline and 0 < len(version) <= 128 and re.fullmatch(r'[ -~]+', version))
             require(version.replace('wireless', '').strip())
-        except Busy:
-            # 仅在装置已明确接受登录、读取初始化文件时才可能让行。
+        except Busy as failure:
+            # 只有已明确接受登录后的维护避让可以解除本次认证保护。
+            if not accepted:
+                raise AuthenticationUncertain() from failure
             gate(False)
             raise
         except (OSError, ValueError) as failure:
-            raise Unauthorized() from failure
+            raise AuthenticationUncertain() from failure
         self.allowed = set(TABLE_FILES.values()) if role == 2 else {'certlist.txt'}
         gate(False)
 
@@ -416,7 +453,7 @@ class Reader:
 def collect(config, context, gate, check):
     deadline = time.monotonic() + 75
     check()
-    with connection(config['tls'], context, deadline) as channel:
+    with connection(config['tls'], context, deadline, check) as channel:
         operator = Reader(channel, deadline, check)
         operator.login(config['operator'], 2, gate)
         tables = {kind: operator.download(filename) for kind, filename in TABLE_FILES.items()}
@@ -424,7 +461,7 @@ def collect(config, context, gate, check):
         for key, filename in TABLE_FILES.items():
             require(tables[key] == operator.download(filename))
     check()
-    with connection(config['tls'], context, deadline) as channel:
+    with connection(config['tls'], context, deadline, check) as channel:
         administrator = Reader(channel, deadline, check)
         administrator.login(config['administrator'], 1, gate)
         directory = administrator.download('certlist.txt')

@@ -65,7 +65,11 @@ def main():
             return
         # 只有 sudo 成功，且目标确认缺少资料后，才请求部署端传入正文。
         print('MSKDSP_COLLECTOR_READY_V1', flush=True)
-        print(system.provision(sys.stdin.buffer.read(host.MAX_AUTH + 1)))
+        result = system.provision(sys.stdin.buffer.read(host.MAX_AUTH + 1))
+        # 资料已落盘且采集锁已释放。仅首次补缺时通知，重复部署和暂停都不能触发认证。
+        if result == 'prepared':
+            install.request_collection()
+        print(result)
     elif command == 'authorize':
         source = os.fstat(sys.stdin.fileno())
         if sys.stdin.isatty():

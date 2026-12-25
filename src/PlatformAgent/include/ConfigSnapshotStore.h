@@ -16,6 +16,8 @@ struct Snapshot {
   uint32_t schema_version{1};
   std::string address_state;
   std::string device_state;
+  // 仅供当前设备状态响应使用，不参与编码、上传、摘要或恢复。
+  std::string device_reason;
 };
 
 struct RestorePlan {
