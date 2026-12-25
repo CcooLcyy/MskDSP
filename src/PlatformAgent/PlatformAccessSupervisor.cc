@@ -90,6 +90,32 @@ backup::BackupIdentity PlatformAccessSupervisor::ReadBackupIdentity() const {
   return {saved_.config.deviceId, saved_.config.token, saved_.config.enabled && online_};
 }
 
+bool PlatformAccessSupervisor::CanRelayLocked() const {
+  return persisted_ && !paused_ && !restorePending_ && saved_.config.enabled &&
+      !saved_.config.deviceId.empty() && !saved_.config.token.empty();
+}
+
+bool PlatformAccessSupervisor::ReadFieldRelayAccess(StoredPlatformAccess &access, std::string &verifier) const {
+  std::lock_guard lock(mutex_);
+  // 直连网络维护可能正在等待不存在的网关。此处不获取网络锁，也不探测出口。
+  if (!CanRelayLocked() || !backup::BackupDigest(saved_.config.token, &verifier).ok())
+    return false;
+  access = {};
+  access.revision = saved_.revision;
+  access.config.enabled = true;
+  access.config.deviceId = saved_.config.deviceId;
+  access.config.managerPort = saved_.config.managerPort;
+  access.config.sshEnabled = saved_.config.sshEnabled;
+  access.config.sshPort = saved_.config.sshPort;
+  access.config.allowedModules = saved_.config.allowedModules;
+  return true;
+}
+
+bool PlatformAccessSupervisor::FieldRelayCurrent(uint64_t revision) const {
+  std::lock_guard lock(mutex_);
+  return CanRelayLocked() && saved_.revision == revision;
+}
+
 void PlatformAccessSupervisor::FillStatus(ModuleManagerProto::PlatformAccessStatus *status) const {
   status->Clear();
   status->set_enabled(saved_.config.enabled);
@@ -186,7 +212,15 @@ grpc::Status PlatformAccessSupervisor::Set(const ModuleManagerProto::SetPlatform
     next.config.token = request.device_token();
   if (auto error = ValidatePlatformAccess(next.config); !error.empty())
     return {grpc::StatusCode::INVALID_ARGUMENT, error};
-  if (previous.config.networkConfig == next.config.networkConfig) {
+  if (!request.has_network_config()) {
+    // 无远程模块时只保存身份，不把保留原出口误作要求立即修复出口。
+    LOG_INFO("仅保存平台接入参数，保留普通外网设置，当前修订={}", previous.revision);
+    if (persisted && !paused && SameConfiguration(previous.config, next.config)) {
+      std::lock_guard lock(mutex_);
+      FillStatus(status);
+      return grpc::Status::OK;
+    }
+  } else if (previous.config.networkConfig == next.config.networkConfig) {
     auto checked = CheckNetwork(next.config.networkConfig);
     networkReady = checked.applied && checked.error.empty();
     if (persisted && !paused && SameConfiguration(previous.config, next.config)) {
@@ -209,7 +243,8 @@ grpc::Status PlatformAccessSupervisor::Set(const ModuleManagerProto::SetPlatform
   if (previous.revision == std::numeric_limits<uint64_t>::max())
     return {grpc::StatusCode::FAILED_PRECONDITION, "平台接入配置修订已耗尽"};
   next.revision = previous.revision + 1;
-  const bool applyNetwork = !networkReady || !(previous.config.networkConfig == next.config.networkConfig);
+  const bool applyNetwork = request.has_network_config() &&
+      (!networkReady || !(previous.config.networkConfig == next.config.networkConfig));
   OrdinaryNetworkResult networkResult;
   // 运行适配器负责原子应用；失败时再次恢复旧配置，持久修订保持不变。
   auto restoreNetwork = [&](const std::string &reason) {

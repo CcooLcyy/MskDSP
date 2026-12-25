@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "BackupRelay.h"
+#include "FieldRelay.h"
 #include "Logger.h"
 #include "ModuleManager.h"
 #include "PlatformAccessSupervisor.h"
@@ -56,6 +57,9 @@ int main(int, char **argv) {
   // 控制器仅加载持久配置；损坏配置关闭接入，不影响现场业务模块。
   auto platformAccess = std::make_shared<mskdsp::platformagent::PlatformAccessSupervisor>("./conf/platform_access.json");
   moduleManager.SetPlatformAccessControl(platformAccess);
+  moduleManager.SetFieldRelay(std::make_shared<mskdsp::platformagent::FieldRelayService>(
+      [platformAccess](auto &access, auto &verifier) { return platformAccess->ReadFieldRelayAccess(access, verifier); },
+      [platformAccess](uint64_t revision) { return platformAccess->FieldRelayCurrent(revision); }));
   auto backup = std::make_shared<mskdsp::backup::BackupRelay>(
       snapshots, [platformAccess] { return platformAccess->ReadBackupIdentity(); },
       [platformAccess] { return platformAccess->TryLockForBackup(); },

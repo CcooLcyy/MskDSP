@@ -92,6 +92,8 @@ public:
   ModuleOpResult unloadModule(ModuleManagerProto::ModuleInfo moduleInfo);
   const ModuleManagerProto::ModuleInfos &getModuleInfos();
   ModuleManagerProto::ModuleRunningInfos getModuleRunningInfos();
+  // 现场中继仅在管理服务建立前注入，使用同一管理端口。
+  void SetFieldRelay(std::shared_ptr<grpc::Service> service);
   void SetPlatformAccessControl(std::shared_ptr<PlatformAccessControl> control);
   // 仅在管理器启动前注入，复用管理服务端口及其已有的远程隧道。
   void SetBackupRelay(std::shared_ptr<grpc::Service> service);
@@ -121,6 +123,7 @@ private:
   ModuleManagerProto::ModuleInfos moduleInfos_;
   std::vector<std::shared_ptr<LibInfo>> libInfoVec_;
   std::shared_ptr<ModuleManagerServiceImpl> moduleManagerService_;
+  std::shared_ptr<grpc::Service> fieldRelay_;
   std::shared_ptr<grpc::Service> alarmService_;
   std::shared_ptr<grpc::Service> backupRelay_;
   std::shared_ptr<grpc::Service> verticalMaintenance_;

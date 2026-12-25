@@ -65,3 +65,4 @@ target_include_directories(platformAgent PRIVATE
   ../IEC104/include ../DLT645/include ../ModbusRTU/include)
 target_link_libraries(platformAgent PUBLIC platformRemoteProto moduleManager dspProto
   mskdspConfigStore Boost::json OpenSSL::Crypto)
+target_sources(platformAgent PRIVATE FieldRelay.cc FieldRelayCipher.cc)

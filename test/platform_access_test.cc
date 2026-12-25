@@ -446,6 +446,66 @@ TEST_F(PlatformAccessTest, NetworkConfigurationIsIndependentAndBackwardCompatibl
   background.join();
 }
 
+// 无远程模块时只保存平台身份，旧外网配置保留，既不检查也不修复该出口。
+TEST_F(PlatformAccessTest, SavesOnlyIdentityWhenPreviousNetworkIsUnavailable) {
+  pa::StoredPlatformAccess previous;
+  previous.revision = 7;
+  previous.config.networkConfig = {"eth0.102", "192.168.2.1", {"192.168.2.1"}};
+  ASSERT_EQ(pa::PlatformAccessStore(path).Save(previous), pa::PlatformAccessSave::Durable);
+  int checks = 0, changes = 0;
+  pa::PlatformAccessSupervisor control(path, {}, [&](const pa::OrdinaryNetworkConfig &) {
+    ++changes;
+    return pa::OrdinaryNetworkResult{false, "普通出口不可用", ""};
+  }, [&](const pa::OrdinaryNetworkConfig &) {
+    ++checks;
+    return pa::OrdinaryNetworkResult{false, "普通出口不可用", ""};
+  });
+  ModuleManagerProto::PlatformAccessStatus status;
+  ASSERT_TRUE(control.Set(Request(7), &status).ok());
+  EXPECT_EQ(status.revision(), 8);
+  EXPECT_FALSE(status.online());
+  EXPECT_TRUE(status.token_configured());
+  ASSERT_TRUE(control.Set(Request(8), &status).ok());
+  EXPECT_EQ(status.revision(), 8);
+  EXPECT_EQ(changes, 0);
+  EXPECT_EQ(checks, 0);
+  const auto persisted = pa::PlatformAccessStore(path).Load();
+  ASSERT_TRUE(persisted.error.empty());
+  EXPECT_EQ(persisted.saved.config.networkConfig, previous.config.networkConfig);
+  EXPECT_EQ(persisted.saved.config.deviceId, "test-device.1");
+  EXPECT_FALSE(Read(control).network_applied());
+  EXPECT_EQ(checks, 1);
+}
+
+// 只有已持久保存且启用的身份能用于中继，直连在线状态独立，切换与恢复会撤销旧会话。
+TEST_F(PlatformAccessTest, FieldRelayRequiresEnabledDurableIdentityAndTracksRevision) {
+  pa::PlatformAccessSupervisor control(path);
+  pa::StoredPlatformAccess access;
+  std::string verifier;
+  EXPECT_FALSE(control.ReadFieldRelayAccess(access, verifier));
+  ModuleManagerProto::PlatformAccessStatus status;
+  auto request = Request();
+  request.set_enabled(false);
+  ASSERT_TRUE(control.Set(request, &status).ok());
+  EXPECT_FALSE(control.ReadFieldRelayAccess(access, verifier));
+  ASSERT_TRUE(control.Set(Request(1), &status).ok());
+  ASSERT_TRUE(control.ReadFieldRelayAccess(access, verifier));
+  EXPECT_TRUE(access.config.token.empty());
+  EXPECT_EQ(verifier.size(), 64);
+  EXPECT_EQ(access.config.deviceId, "test-device.1");
+  EXPECT_EQ(access.revision, 2);
+  EXPECT_TRUE(control.FieldRelayCurrent(2));
+  EXPECT_FALSE(Read(control).online());
+  request = Request(2);
+  request.set_device_token("rotated-token");
+  ASSERT_TRUE(control.Set(request, &status).ok());
+  EXPECT_FALSE(control.FieldRelayCurrent(2));
+  EXPECT_TRUE(control.FieldRelayCurrent(3));
+  control.MarkRestorePending();
+  EXPECT_FALSE(control.FieldRelayCurrent(3));
+  EXPECT_FALSE(control.ReadFieldRelayAccess(access, verifier));
+}
+
 // 网络应用失败必须回滚且不增加持久修订，后续用相同修订可以重试。
 TEST_F(PlatformAccessTest, NetworkFailureRollsBackAndCanRetry) {
   int attempts = 0;

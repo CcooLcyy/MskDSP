@@ -25,6 +25,9 @@ public:
   void Run(std::stop_token stop);
   // 凭据只供本进程备份组件使用，不能放入状态 RPC。
   backup::BackupIdentity ReadBackupIdentity() const;
+  // 仅供本进程现场中继使用。返回受控目标及派生所需摘要，不返回令牌。
+  bool ReadFieldRelayAccess(StoredPlatformAccess &access, std::string &verifier) const;
+  bool FieldRelayCurrent(uint64_t revision) const;
   // 快照只在本地读取期间持锁，网络上传不占用保存通道。标记恢复时必须仍持此锁。
   std::unique_lock<std::timed_mutex> TryLockForBackup() const {
     return std::unique_lock(saveMutex_, std::try_to_lock);
@@ -32,6 +35,7 @@ public:
   void MarkRestorePending() { restorePending_ = true; }
 
 private:
+  bool CanRelayLocked() const;
   void FillStatus(ModuleManagerProto::PlatformAccessStatus *status) const;
   PlatformAccessStore store_;
   PlatformAccessRunner runner_;

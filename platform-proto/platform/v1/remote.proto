@@ -5,8 +5,8 @@ package mskdsp.platform.remote.v1;
 // 下位机主动连接平台。设备凭据与用户账号分离，所有 RPC 要求唯一的
 // authorization: Bearer <设备令牌>；不允许在消息、日志中回显凭据。
 service DeviceAccessService {
-  // 设备双向控制流，首帧必须是 Hello；30 秒心跳、90 秒无心跳断开。
-  // 首帧 10 秒超时；认证失败 UNAUTHENTICATED、重复设备在线 ALREADY_EXISTS。
+  // 设备双向控制流，首帧必须是 Hello；5 秒心跳、20 秒无心跳断开。
+  // 首帧 10 秒超时；认证失败 UNAUTHENTICATED、重复原连接 ALREADY_EXISTS。原连接优先于中继。
   // 连接结束关闭所属全部隧道，不排队、不补执行离线请求。
   rpc ConnectDevice(stream DeviceMessage) returns (stream PlatformMessage);
   // 应平台通知建立独立数据流。首帧必须是 attach，携带一次性票据和隧道 ID。
@@ -28,7 +28,7 @@ service RemoteAccessService {
   // 建立后首个响应为 ready；仅允许 data(1..65536 字节)、half_close、close。
   // half_close 仅结束发送方向，仍可接收另一方向；每方向最多一次，之后禁止 data。
   // 任一异常或取消关闭整个隧道；close 为正常终止通知，不执行重连/字节重放。
-  // 流有界背压，单次阻塞发送最多 30 秒；每设备最多 16 条隧道。
+  // 流有界背压，单次阻塞发送最多 30 秒；每设备最多 64 条隧道。
   // 授权失效或控制流断开时终止隧道；业务字节及 SSH 内容不落日志。
   rpc OpenTunnel(stream TunnelFrame) returns (stream TunnelFrame);
 }
@@ -45,6 +45,30 @@ message Device {
   string agent_version = 7;
   // 铭牌设备编号，保留前导零。未补录或旧平台返回空值，连接和授权仍使用 device_id。
   string device_sn = 8;
+  // 仅在线且生效连接由现场电脑中继时为真。旧客户端可沿用原设备 ID 和 OpenTunnel。
+  bool via_relay = 9;
+}
+
+// 现场上位机分别作为客户端连接 DSP 管理端口和登录平台。仅平台侧使用现场用户 Bearer。
+// 设备身份认证和帧保护规则见《现场中继协议》，任何通信错误均不可重放历史帧。
+service FieldRelayService {
+  // 建立一次双向控制流，非幂等。DSP 发随机数，平台回复随机数及受保护的 Welcome，
+  // 验证 DSP Hello 后才登记，首个 HeartbeatAck 确认。控制流结束撤销所属隧道。
+  // 认证或授权失败 UNAUTHENTICATED/PERMISSION_DENIED，通路已占用 ALREADY_EXISTS。
+  rpc ConnectRelay(stream RelayPacket) returns (stream RelayPacket);
+  // 每条隧道独立双向流，首帧绑定双方已验证的会话和单次票据；不得传任意地址。
+  // 设备先拨号再附着，不可重试。过期/重复/身份不符拒绝，失联取消，不落盘。
+  rpc AttachRelay(stream RelayPacket) returns (stream RelayPacket);
+}
+
+message RelayPacket {
+  string device_id = 1;
+  // 控制握手使用双方各自的 32 字节随机数，数据流首帧回带平台随机数。
+  bytes nonce = 2;
+  // 仅有此字段的包是 DSP 通知现场上位机开启独立数据流的本地提示。
+  string tunnel_id = 3;
+  // 经认证加密的 DeviceMessage、PlatformMessage 或 TunnelFrame，现场电脑只转发。
+  bytes sealed = 4;
 }
 
 message DeviceMessage {

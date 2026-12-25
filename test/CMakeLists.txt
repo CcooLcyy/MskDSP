@@ -78,6 +78,11 @@ add_executable(platformAgentConfig_smoke_test platform_agent_config_smoke.cc
 target_include_directories(platformAgentConfig_smoke_test PRIVATE ../src/PlatformAgent/include)
 mskdsp_add_isolated_test(platformAgentConfig_smoke_test)
 
+add_executable(fieldRelay_test field_relay_test.cc)
+target_link_libraries(fieldRelay_test PRIVATE platformAgent GTest::gtest_main)
+mskdsp_add_isolated_test(fieldRelay_test)
+set_tests_properties(fieldRelay_test PROPERTIES TIMEOUT 45)
+
 set(MSKDSP_MODULE_MANAGER_TEST_ENV_DIR "${CMAKE_BINARY_DIR}/test_env/moduleManager")
 set(MSKDSP_MODULE_MANAGER_TEST_LIB_DIR "${MSKDSP_MODULE_MANAGER_TEST_ENV_DIR}/module")
 file(MAKE_DIRECTORY "${MSKDSP_MODULE_MANAGER_TEST_LIB_DIR}")

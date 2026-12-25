@@ -4,8 +4,10 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "PlatformAgent.h"
 #include "platform/v1/remote.grpc.pb.h"
@@ -25,12 +27,22 @@ struct ControlConnection {
   std::atomic<int64_t> lastReceived{0};
   std::atomic<bool> welcomed{false};
   std::atomic<unsigned int> heartbeatSeconds{5};
+  // 中继的失败通知排入独立控制流，隧道线程不阻塞心跳。
+  std::function<void(const remote::DeviceMessage &)> relayFailure;
   bool Send(const remote::DeviceMessage &message);
   void Cancel();
 };
 
+// 现场请求从管理服务进入，读写在设备内完成认证。原通路沿用客户端双向流。
+struct RelayTransport {
+  grpc::ServerContext *context;
+  std::function<bool(const remote::TunnelFrame &)> write;
+  std::function<bool(remote::TunnelFrame *)> read;
+};
+
 struct TunnelConnection {
   grpc::ClientContext context;
+  std::optional<RelayTransport> relay;
   std::atomic<bool> cancelled{false};
   std::atomic<bool> completed{false};
   std::atomic<int64_t> rpcDeadline{0};

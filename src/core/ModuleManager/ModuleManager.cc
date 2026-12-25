@@ -815,6 +815,9 @@ ModuleManager::ModuleManager() :
 ModuleManager::~ModuleManager() {
   stopAllModules();
 }
+void ModuleManager::SetFieldRelay(std::shared_ptr<grpc::Service> service) {
+  fieldRelay_ = std::move(service);
+}
 void ModuleManager::start(std::stop_token stopToken) {
   // 同步停机标志，在后台启动或 RPC 返回前拒绝新的模块启动。
   std::stop_callback markStopping(stopToken, [this] { stopping_.store(true); });
@@ -845,6 +848,10 @@ void ModuleManager::start(std::stop_token stopToken) {
   auto grpcBuildBegin = std::chrono::steady_clock::now();
   LOG_INFO("开始构建 gRPC 服务");
   std::vector<std::shared_ptr<grpc::Service>> services{moduleManagerService_, alarmService_};
+  if (fieldRelay_) {
+    services.push_back(fieldRelay_);
+    LOG_INFO("管理端口已注册现场中继服务");
+  }
   if (backupRelay_) {
     services.push_back(backupRelay_);
     LOG_INFO("管理端口已注册设备配置备份与恢复服务");

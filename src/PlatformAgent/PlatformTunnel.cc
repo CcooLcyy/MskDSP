@@ -32,7 +32,10 @@ std::string TunnelConnection::CloseReason() {
 void TunnelConnection::Cancel(const char *reason) {
   SetCloseReason(reason);
   cancelled = true;
-  context.TryCancel();
+  if (relay)
+    relay->context->TryCancel();
+  else
+    context.TryCancel();
   Shutdown(SHUT_RDWR);
   event.notify_all();
 }
@@ -121,7 +124,10 @@ void ReportFailure(const std::shared_ptr<ControlConnection> &control, const remo
   message.mutable_tunnel_failure()->set_tunnel_id(request.tunnel_id());
   message.mutable_tunnel_failure()->set_message(reason);
   LOG_WARNING("平台接入发送隧道失败通知，隧道={}，服务={}，原因={}", request.tunnel_id(), request.service(), reason);
-  control->Send(message);
+  if (control->relayFailure)
+    control->relayFailure(message);
+  else
+    control->Send(message);
 }
 }  // namespace
 
@@ -174,24 +180,29 @@ void RunTunnel(const Config &config, remote::DeviceAccessService::Stub *stub, re
   LOG_INFO("平台隧道受控目标已连接，设备={}，隧道={}，服务={}，目标={}:{}", config.deviceId, request.tunnel_id(), request.service(), target->host, target->port);
   if (!control->active.load() || state->cancelled.load())
     return;
-  state->context.AddMetadata("authorization", "Bearer " + config.token);
+  if (!state->relay) state->context.AddMetadata("authorization", "Bearer " + config.token);
   state->rpcDeadline = SteadyMilliseconds() + 10000;
   auto watchdog = ModuleManager::StartModuleThread("PlatformAgent", [&](std::stop_token stop) {
     while (!stop.stop_requested()) {
       const auto deadline = state->rpcDeadline.load();
       if (!control->active.load())
         state->Cancel("平台控制连接已关闭");
+      else if (state->relay && state->relay->context->IsCancelled())
+        state->Cancel("现场中继已断开");
       else if (deadline != 0 && SteadyMilliseconds() >= deadline)
         state->Cancel("平台隧道 RPC 握手或发送超时");
       std::this_thread::sleep_for(100ms);
     }
   });
-  auto stream = stub->AttachTunnel(&state->context);
+  auto stream = state->relay ? nullptr : stub->AttachTunnel(&state->context);
+  auto read = [&](remote::TunnelFrame *frame) {
+    return state->relay ? state->relay->read(frame) : stream->Read(frame);
+  };
   auto send = [&](const remote::TunnelFrame &frame) {
     if (state->cancelled.load())
       return false;
     state->rpcDeadline = SteadyMilliseconds() + 30000;
-    const bool success = stream->Write(frame);
+    const bool success = state->relay ? state->relay->write(frame) : stream->Write(frame);
     state->rpcDeadline = 0;
     if (!success)
       state->Cancel("平台隧道 RPC 发送失败");
@@ -207,7 +218,7 @@ void RunTunnel(const Config &config, remote::DeviceAccessService::Stub *stub, re
   if (!send(frame))
     return;
   state->rpcDeadline = SteadyMilliseconds() + 10000;
-  const bool ready = stream->Read(&frame) && frame.has_ready();
+  const bool ready = read(&frame) && frame.has_ready();
   state->rpcDeadline = 0;
   if (!ready) {
     state->Cancel("平台隧道配对失败或超时");
@@ -217,7 +228,7 @@ void RunTunnel(const Config &config, remote::DeviceAccessService::Stub *stub, re
   LOG_INFO("平台隧道已建立，隧道={}，服务={}", request.tunnel_id(), request.service());
   auto receiver = ModuleManager::StartModuleThread("PlatformAgent", [&] {
     remote::TunnelFrame incoming;
-    while (!state->cancelled.load() && stream->Read(&incoming)) {
+    while (!state->cancelled.load() && read(&incoming)) {
       if (incoming.has_data()) {
         if (state->remoteHalfClosed.load() || incoming.data().empty() || incoming.data().size() > 65536) {
           state->Cancel("平台隧道接收数据无效");
@@ -305,12 +316,13 @@ void RunTunnel(const Config &config, remote::DeviceAccessService::Stub *stub, re
     send(frame);
   }
   state->rpcDeadline = SteadyMilliseconds() + 30000;
-  stream->WritesDone();
+  if (stream) stream->WritesDone();
   receiver.join();
-  const auto status = stream->Finish();
+  const auto status = stream ? stream->Finish().error_code() :
+      (state->cancelled.load() ? grpc::StatusCode::CANCELLED : grpc::StatusCode::OK);
   state->rpcDeadline = 0;
   watchdog.request_stop();
   watchdog.join();
-  LOG_INFO("平台隧道已关闭，隧道={}，状态码={}", request.tunnel_id(), static_cast<int>(status.error_code()));
+  LOG_INFO("平台隧道已关闭，隧道={}，状态码={}", request.tunnel_id(), static_cast<int>(status));
 }
 }  // namespace mskdsp::platformagent
