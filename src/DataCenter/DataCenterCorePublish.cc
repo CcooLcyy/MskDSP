@@ -112,6 +112,8 @@ void DataCenterCore::cacheRoutedUpdate(DataCenterProto::PointUpdate &update) {
             previous->second.src_conn_id() == update.src_conn_id() &&
             previous->second.agc_dispatch().measurement_tag() == dispatch->measurement_tag()) {
           latestByDst_.erase(previous);
+          pages_.updates.clear();
+          ++pages_.monitorRevision;
         }
       }
       binding.command = dst;
@@ -125,10 +127,20 @@ void DataCenterCore::cacheRoutedUpdate(DataCenterProto::PointUpdate &update) {
   } else if (update.has_agc_feedback()) {
     PrepareAgcDelivery(update);
   }
-  auto &cached = latestByDst_[std::move(dst)];
+  auto &cached = monitorSlot(std::move(dst), update);
   cached = update;
   // 断流期间的新设点仍需随快照补发，量测快照则不能再次完成一次写后反馈。
   if (cached.has_agc_feedback()) cached.clear_agc_feedback();
+}
+
+DataCenterProto::PointUpdate &DataCenterCore::monitorSlot(EndpointKey dst, const DataCenterProto::PointUpdate &update) {
+  auto [it, inserted] = latestByDst_.try_emplace(std::move(dst));
+  // 普通遥测不重建索引。来源变化可能改变筛选结果，但不会改变目的点排序。
+  if (inserted) pages_.updates.clear();
+  if (inserted || it->second.src_conn_id() != update.src_conn_id() || it->second.src_tag() != update.src_tag()) {
+    ++pages_.monitorRevision;
+  }
+  return it->second;
 }
 
 int64_t DataCenterCore::nowMs() {
@@ -531,7 +543,7 @@ grpc::Status DataCenterCore::StoreAcceptedCommand(
   update.mutable_value()->CopyFrom(request.value());
   update.set_ts_ms(tsMs);
   detail::CopyQuality(request, quality, &update);
-  latestByDst_[EndpointKey{dst.conn_id(), dst.tag()}] = std::move(update);
+  monitorSlot({dst.conn_id(), dst.tag()}, update) = std::move(update);
   return grpc::Status::OK;
 }
 

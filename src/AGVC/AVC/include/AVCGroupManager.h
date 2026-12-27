@@ -39,10 +39,10 @@ public:
   grpc::Status LoadPersistedConfig();
   grpc::Status UpsertGroup(const AVCProto::UpsertGroupRequest& request, AVCProto::GroupInfo* out);
   grpc::Status RenameGroup(const std::string& oldGroupName, const std::string& newGroupName, AVCProto::GroupInfo* out);
-  grpc::Status GetGroup(const std::string& groupName, AVCProto::GroupInfo* out) const;
+  grpc::Status GetGroup(const std::string& groupName, AVCProto::GroupInfo* out, bool summaryOnly = false) const;
   grpc::Status GetLocalVoltagePolicy(const std::string& groupName, AVCProto::LocalVoltagePolicyInfo* out) const;
   grpc::Status ApplyLocalVoltagePolicy(const AVCProto::ApplyLocalVoltagePolicyRequest& request, AVCProto::LocalVoltagePolicyInfo* out);
-  grpc::Status ListGroups(AVCProto::ListGroupsResponse* out) const;
+  grpc::Status ListGroups(AVCProto::ListGroupsResponse* out, bool summaryOnly = false) const;
   grpc::Status StartGroup(const std::string& groupName);
   grpc::Status StopGroup(const std::string& groupName);
   grpc::Status DeleteGroup(const std::string& groupName);
@@ -130,7 +130,7 @@ private:
 
   grpc::Status validateGroupName(const std::string& groupName) const;
   grpc::Status validateGroupConfig(const AVCProto::GroupConfig& config) const;
-  grpc::Status fillGroupInfoLocked(const GroupRuntime& group, AVCProto::GroupInfo* out) const;
+  grpc::Status fillGroupInfoLocked(const GroupRuntime& group, AVCProto::GroupInfo* out, bool summaryOnly = false) const;
   grpc::Status checkStartPreconditionsLocked(const GroupRuntime& group) const;
   grpc::Status tryAutoStartGroup(const std::string& groupName, std::string_view trigger);
   AVCProto::GroupsConfig dumpGroupsConfigLocked() const;

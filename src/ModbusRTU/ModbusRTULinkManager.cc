@@ -2411,13 +2411,17 @@ grpc::Status LinkManager::GetLink(const std::string& connName, ModbusRTUProto::L
   return fillLinkInfoLocked(it->second, out);
 }
 
-grpc::Status LinkManager::ListLinks(ModbusRTUProto::ListLinksResponse* out) const {
+grpc::Status LinkManager::ListLinks(ModbusRTUProto::ListLinksResponse* out, bool countOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   std::lock_guard<std::mutex> lock(mu_);
   out->Clear();
   if (restoreProgress_) *out->mutable_restore_progress() = *restoreProgress_;
+  if (countOnly) {
+    out->set_total_links(linksByName_.size());
+    return grpc::Status::OK;
+  }
   for (const auto& [_, link] : linksByName_) {
     auto* elem = out->add_links();
     fillLinkInfoLocked(link, elem);
@@ -2785,7 +2789,7 @@ grpc::Status LinkManager::DeleteLink(const std::string& connName) {
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::UpsertPointTable(const ModbusRTUProto::UpsertPointTableRequest& request) {
+grpc::Status LinkManager::UpsertPointTable(const ModbusRTUProto::UpsertPointTableRequest& request, std::string* savedRevision) {
   std::lock_guard mutationLock(pointTableMutationMu_);
   if (stoppingByName_.contains(request.conn_name())) return makeStopping(request.conn_name());
   auto status = validateConnName(request.conn_name());
@@ -2868,13 +2872,15 @@ grpc::Status LinkManager::UpsertPointTable(const ModbusRTUProto::UpsertPointTabl
   link.pointTable = std::move(next);
   link.pointTableConfigured = !link.pointTable.Points().empty();
   link.pointTableRevision = nextRevision;
+  if (savedRevision) *savedRevision = std::to_string(nextRevision);
   link.templateBindingsJson = nextBindings;
   updateAgcWriteTableLocked(link);
   LOG_INFO("ModbusRTU 点表及来源保存成功，链路内功能保持停止: conn_name={}, 版本={}, 来源字节数={}", request.conn_name(), nextRevision, nextBindings.size());
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::GetPointTable(const std::string& connName, ModbusRTUProto::PointTable* out) const {
+grpc::Status LinkManager::GetPointTable(const std::string& connName, ModbusRTUProto::PointTable* out,
+                                       const ModbusRTUProto::PointPageQuery* page) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
@@ -2888,10 +2894,12 @@ grpc::Status LinkManager::GetPointTable(const std::string& connName, ModbusRTUPr
   if (it == linksByName_.end()) {
     return makeNotFound(connName);
   }
-  it->second.pointTable.ToProto(connName, out);
+  out->Clear();
+  out->set_conn_name(connName);
   out->set_revision(it->second.pointTableRevision);
-  out->set_template_bindings_json(it->second.templateBindingsJson);
-  return grpc::Status::OK;
+  out->mutable_page()->set_revision(std::to_string(it->second.pointTableRevision));
+  if (!page) out->set_template_bindings_json(it->second.templateBindingsJson);
+  return it->second.pointTable.ReadRows(page, out->mutable_points(), out->mutable_page());
 }
 
 DataCenterProto::PublishRequest LinkManager::makeSampleUpdate(

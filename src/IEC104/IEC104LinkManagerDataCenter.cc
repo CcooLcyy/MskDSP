@@ -13,6 +13,7 @@
 #include <string>
 #include <time.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1239,21 +1240,19 @@ grpc::Status LinkManager::fillSimulationSnapshotLocked(
   }
   out->Clear();
   out->set_conn_name(link.config.conn_name());
-  auto tags = link.pointTable.Tags();
-  std::stable_sort(tags.begin(), tags.end(), [&link](const std::string& lhs, const std::string& rhs) {
-    const auto left = link.pointTable.FindByTag(lhs);
-    const auto right = link.pointTable.FindByTag(rhs);
-    if (!left || !right) {
-      return lhs < rhs;
-    }
-    return left->ioa < right->ioa;
-  });
-  for (const auto& tag : tags) {
-    auto it = link.simulationValues.find(tag);
-    if (it != link.simulationValues.end()) {
-      *out->add_points() = it->second;
-    }
+  // 整体读取仍按 IOA 升序。只对已模拟的点各查一次地址，不为每次比较复制工程量配置。
+  std::vector<std::pair<uint32_t, const IEC104Proto::SimulationPoint*>> values;
+  values.reserve(link.simulationValues.size());
+  for (const auto& [tag, value] : link.simulationValues) {
+    const auto point = link.pointTable.FindByTag(tag);
+    if (point) values.emplace_back(point->ioa, &value);
   }
+  std::sort(values.begin(), values.end(), [](const auto& left, const auto& right) {
+    if (left.first == right.first) return left.second->tag() < right.second->tag();
+    return left.first < right.first;
+  });
+  for (const auto& entry : values) *out->add_points() = *entry.second;
+  out->set_total(out->points_size());
   return grpc::Status::OK;
 }
 
@@ -1536,7 +1535,13 @@ grpc::Status LinkManager::SetSimulationValues(
 }
 
 grpc::Status LinkManager::GetSimulationSnapshot(
-    const std::string& connName, IEC104Proto::SimulationSnapshot* out) const {
+    const std::string& connName, IEC104Proto::SimulationSnapshot* out,
+    const IEC104Proto::SimulationSelection* selection) const {
+  if (!out) return {grpc::StatusCode::INVALID_ARGUMENT, "模拟值响应为空"};
+  if (selection && (selection->tags_size() > 1000 ||
+      std::any_of(selection->tags().begin(), selection->tags().end(), [](const auto& tag) { return tag.empty(); }))) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "模拟值查询最多允许 1000 个非空标签"};
+  }
   auto status = validateConnName(connName);
   if (!status.ok()) {
     return status;
@@ -1549,7 +1554,20 @@ grpc::Status LinkManager::GetSimulationSnapshot(
   if (!isSlaveStation(it->second.config)) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模拟值仅支持 IEC104 从站链路");
   }
-  return fillSimulationSnapshotLocked(it->second, out);
+  if (!selection) return fillSimulationSnapshotLocked(it->second, out);
+  out->Clear();
+  out->set_conn_name(connName);
+  const auto& values = it->second.simulationValues;
+  out->set_total(values.size());
+  std::unordered_set<std::string_view> seen;
+  for (const auto& tag : selection->tags()) {
+    if (!seen.insert(tag).second) continue;
+    const auto value = values.find(tag);
+    if (value != values.end()) *out->add_points() = value->second;
+  }
+  LOG_DEBUG("IEC104 按标签查询模拟值: conn_name={}, 请求数={}, 返回数={}, 总数={}",
+            connName, selection->tags_size(), out->points_size(), out->total());
+  return grpc::Status::OK;
 }
 
 grpc::Status LinkManager::ApplySimulationValues(const std::string& connName) {

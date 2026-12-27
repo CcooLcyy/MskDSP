@@ -808,16 +808,30 @@ grpc::Status GroupManager::validateGroupConfig(const CalcProto::CalcGroupConfig 
   return ValidateGroupConfig(config);
 }
 
-grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime &group, CalcProto::CalcGroupInfo *out) const {
+grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime &group, CalcProto::CalcGroupInfo *out,
+                                               const CalcProto::QueryGroupsRequest *window) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   out->Clear();
-  *out->mutable_config() = group.config;
+  int start = 0;
+  int end = group.config.items_size();
+  if (window == nullptr) {
+    *out->mutable_config() = group.config;
+  } else {
+    auto *config = out->mutable_config();
+    config->set_group_name(group.config.group_name());
+    config->set_trigger_mode(group.config.trigger_mode());
+    config->set_period_ms(group.config.period_ms());
+    start = static_cast<int>(std::min(window->offset(), static_cast<uint32_t>(end)));
+    end = start + std::min(end - start, static_cast<int>(window->limit()));
+  }
   out->set_conn_id(group.connId);
   out->set_state(group.state);
   out->set_last_error(group.lastError);
-  for (const auto &item : group.config.items()) {
+  for (int i = start; i < end; ++i) {
+    const auto &item = group.config.items(i);
+    if (window != nullptr) *out->mutable_config()->add_items() = item;
     auto *itemInfo = out->add_items();
     *itemInfo->mutable_config() = item;
     const auto tags = makeItemTags(item);
@@ -914,7 +928,13 @@ CalcProto::GroupsConfig GroupManager::dumpGroupsConfigLocked() const {
   return config;
 }
 
+void GroupManager::invalidatePagesLocked() {
+  pageNames_.clear();
+  ++pageRevision_;
+}
+
 grpc::Status GroupManager::saveGroupsLocked() {
+  invalidatePagesLocked();
   auto config = dumpGroupsConfigLocked();
   auto status = groupStore_.Save(config);
   if (!status.ok()) {
@@ -959,6 +979,7 @@ grpc::Status GroupManager::restoreGroupFromConfig(const CalcProto::PersistedGrou
       runtime.lastError = connTagsStatus.error_message();
       LOG_ERROR("Calc 恢复分组时同步 DataCenter 连接标签注册表失败: group_name={}, conn_id={}, 标签数={}, 原因={}", runtime.config.group_name(), runtime.connId, tagList.size(), connTagsStatus.error_message());
       std::lock_guard<std::mutex> lock(mu_);
+      invalidatePagesLocked();
       groupsByName_[runtime.config.group_name()] = std::move(runtime);
       return connTagsStatus;
     }
@@ -966,6 +987,7 @@ grpc::Status GroupManager::restoreGroupFromConfig(const CalcProto::PersistedGrou
   }
 
   std::lock_guard<std::mutex> lock(mu_);
+  invalidatePagesLocked();
   groupsByName_[runtime.config.group_name()] = std::move(runtime);
   return grpc::Status::OK;
 }
@@ -1221,6 +1243,45 @@ grpc::Status GroupManager::ListGroups(CalcProto::ListGroupsResponse *out) const 
     auto status = fillGroupInfoLocked(group, item);
     if (!status.ok()) {
       return status;
+    }
+  }
+  return grpc::Status::OK;
+}
+
+grpc::Status GroupManager::QueryGroups(const CalcProto::QueryGroupsRequest &query, CalcProto::QueryGroupsResponse *out) const {
+  if (out == nullptr || query.limit() > 512) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "计算分组分页响应为空或长度超过 512");
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  out->Clear();
+  out->set_revision(pageRevision_);
+  if (!query.group_name().empty()) {
+    const auto it = groupsByName_.find(query.group_name());
+    if (it == groupsByName_.end()) return makeNotFound(query.group_name());
+    out->set_total(static_cast<uint32_t>(it->second.config.items_size()));
+    return fillGroupInfoLocked(it->second, out->mutable_group(), &query);
+  }
+  if (pageNames_.empty()) {
+    for (const auto &[name, _] : groupsByName_) pageNames_.push_back(name);
+    std::sort(pageNames_.begin(), pageNames_.end());
+  }
+  const auto &search = query.search();
+  const auto append = [&](const std::string &name) {
+    auto *row = out->add_summaries();
+    row->set_group_name(name);
+    row->set_item_count(static_cast<uint32_t>(groupsByName_.at(name).config.items_size()));
+  };
+  if (search.empty()) {
+    out->set_total(static_cast<uint32_t>(pageNames_.size()));
+    const auto start = std::min(query.offset(), out->total());
+    const auto count = std::min(query.limit(), out->total() - start);
+    for (uint32_t i = 0; i < count; ++i) append(pageNames_[start + i]);
+  } else {
+    for (const auto &name : pageNames_) {
+      if (name.find(search) == std::string::npos) continue;
+      const auto index = out->total();
+      out->set_total(index + 1);
+      if (index >= query.offset() && index - query.offset() < query.limit()) append(name);
     }
   }
   return grpc::Status::OK;

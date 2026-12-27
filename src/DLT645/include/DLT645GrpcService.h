@@ -53,7 +53,7 @@ public:
                              DLT645Proto::PointTable* response) override;
 
 private:
-  grpc::Status readLinks(DLT645Proto::ListLinksResponse* response);
+  grpc::Status readLinks(DLT645Proto::ListLinksResponse* response, bool countOnly = false);
   mskdsp::display::LinkSnapshots<DLT645Proto::LinkInfo> linkSnapshots_;
   DLT645* module_{nullptr};
 };

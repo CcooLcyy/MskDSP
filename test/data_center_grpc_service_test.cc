@@ -404,6 +404,55 @@ protected:
 }  // 命名空间结束
 
 namespace {
+// 验证监视窗口以目的点去重，按两端任一连接匹配，来源切换时废弃旧筛选版本。
+TEST_F(DataCenterGrpcServiceTest, MonitorPageIncludesEitherEndpointAndTracksLastSource) {
+  const auto a = GetOrCreateConnection("RTU", "甲").conn_id();
+  const auto b = GetOrCreateConnection("RTU", "乙").conn_id();
+  const auto dst = GetOrCreateConnection("IEC104", "调度").conn_id();
+  UpsertRoutes({{a, "A", dst, "有功1"}, {a, "A", dst, "有功2"}, {b, "B", dst, "有功1"}});
+  PublishVisible(a, "A", 42, 100, 0u);
+  DataCenterProto::QueryPageRequest query;
+  query.set_kind(DataCenterProto::QueryPageRequest::MONITOR);
+  query.set_limit(1);
+  query.set_either_conn_id(a);
+  auto read = [&] {
+    grpc::ClientContext context;
+    DataCenterProto::QueryPageResponse page;
+    EXPECT_TRUE(stub_->QueryPage(&context, query, &page).ok());
+    return page;
+  };
+  const auto initial = read();
+  EXPECT_EQ(initial.total(), 2u);
+  ASSERT_EQ(initial.updates_size(), 1);
+  EXPECT_EQ(initial.updates(0).dst_tag(), "有功1");
+  EXPECT_TRUE(initial.updates(0).has_quality_flags());
+  EXPECT_EQ(initial.connections_size(), 2);
+  PublishVisible(a, "A", 43, 110);
+  const auto refreshed = read();
+  EXPECT_EQ(refreshed.revision(), initial.revision());
+  ASSERT_EQ(refreshed.updates_size(), 1);
+  EXPECT_EQ(refreshed.updates(0).value().int_value(), 43);
+  query.set_offset(1);
+  const auto second = read();
+  ASSERT_EQ(second.updates_size(), 1);
+  EXPECT_EQ(second.updates(0).dst_tag(), "有功2");
+  EXPECT_EQ(second.updates(0).value().int_value(), 43);
+  query.set_offset(0);
+  PublishVisible(b, "B", 44, 120);
+  const auto changed = read();
+  EXPECT_NE(changed.revision(), initial.revision());
+  ASSERT_EQ(changed.total(), 1u);
+  ASSERT_EQ(changed.updates_size(), 1);
+  EXPECT_EQ(changed.updates(0).dst_tag(), "有功2");
+  query.set_either_conn_id(dst);
+  EXPECT_EQ(read().total(), 2u);
+  query.set_search("b");
+  const auto match = read();
+  ASSERT_EQ(match.total(), 1u);
+  ASSERT_EQ(match.updates_size(), 1);
+  EXPECT_EQ(match.updates(0).src_conn_id(), b);
+}
+
 class QualityRecordingCommandExecutor : public DataCenterProto::CommandExecutor::Service {
 public:
   grpc::Status ExecuteCommand(grpc::ServerContext *,

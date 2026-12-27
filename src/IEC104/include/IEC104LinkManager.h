@@ -47,7 +47,7 @@ public:
   grpc::Status GetLink(const std::string &connName, IEC104Proto::LinkInfo *out) const;
   grpc::Status GetFrameCapture(const std::string &connName, std::shared_ptr<FrameCapture>& out) const;
   std::shared_ptr<FrameCapture> AllFrameCapture() const { return allFrameCapture_; }
-  grpc::Status ListLinks(IEC104Proto::ListLinksResponse *out) const;
+  grpc::Status ListLinks(IEC104Proto::ListLinksResponse *out, bool countOnly = false) const;
   grpc::Status StartLink(const std::string &connName);
   grpc::Status StopLink(const std::string &connName);
   grpc::Status DeleteLink(const std::string &connName);
@@ -56,15 +56,17 @@ public:
   void RetryPendingServerBinds(std::stop_token stopToken = {});
   void CancelPendingServerBinds();
 
-  grpc::Status UpsertPointTable(const IEC104Proto::UpsertPointTableRequest &request);
-  grpc::Status GetPointTable(const std::string &connName, IEC104Proto::PointTable *out) const;
+  grpc::Status UpsertPointTable(const IEC104Proto::UpsertPointTableRequest &request, std::string *savedRevision = nullptr);
+  grpc::Status GetPointTable(const std::string &connName, IEC104Proto::PointTable *out,
+                             const IEC104Proto::PointPageQuery *page = nullptr) const;
   grpc::Status QuerySoe(const IEC104Proto::QuerySoeRequest &request,
                         IEC104Proto::QuerySoeResponse *out) const;
   grpc::Status GenerateSimulationValues(const IEC104Proto::SimulationRequest &request,
                                         IEC104Proto::SimulationSnapshot *out);
   grpc::Status SetSimulationValues(const IEC104Proto::SetSimulationValuesRequest &request,
                                    IEC104Proto::SimulationSnapshot *out);
-  grpc::Status GetSimulationSnapshot(const std::string &connName, IEC104Proto::SimulationSnapshot *out) const;
+  grpc::Status GetSimulationSnapshot(const std::string &connName, IEC104Proto::SimulationSnapshot *out,
+                                     const IEC104Proto::SimulationSelection *selection = nullptr) const;
   grpc::Status ApplySimulationValues(const std::string &connName);
   grpc::Status ClearSimulationValues(const std::string &connName);
   grpc::Status SetSimulationPeriodicReport(const IEC104Proto::SimulationPeriodicReportRequest &request,
@@ -113,6 +115,7 @@ private:
     std::optional<std::chrono::steady_clock::time_point> serverBindRetrySince;
     bool serverBindRetryCancelled = false;
     PointTable pointTable;
+    std::string pointTableRevision = mskdsp::display::NewTableRevision();
     bool pointTableConfigured = false;
     std::unordered_map<std::string, mskdsp::numeric::Decimal20> lastReportedByTag;
     // 每次启动链路功能更换上报上下文，旧任务不得向新链路提交事件。
@@ -225,6 +228,8 @@ private:
 
   static std::string normalizeTimeSyncTag(const IEC104Proto::LinkConfig &config);
 
+  // 跨锁外 DataCenter 同步串行提交，避免两个写请求同时通过旧版本检查。
+  std::mutex pointTableWriteMutex_;
   mutable std::mutex mu_;
   // 工作线程不持有连接指针；停机先摘出线程，释放 mu_ 后再等待退出。
   std::mutex simulationLifecycleMu_;

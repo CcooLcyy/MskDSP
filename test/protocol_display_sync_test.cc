@@ -2,6 +2,8 @@
 
 #include <type_traits>
 #include <string>
+#include <functional>
+#include <vector>
 
 #include "DLT645.pb.h"
 #include "DisplayTransport.hpp"
@@ -9,12 +11,56 @@
 #include "LinkChanges.hpp"
 #include "ModbusRTU.pb.h"
 #include "ModbusTCP.pb.h"
+#include "PointTablePage.hpp"
 
 namespace {
 using mskdsp::display::LinkSnapshots;
 using ModbusRTUProto::LinkInfo;
 using ModbusRTUProto::ListLinkChangesResponse;
 using ModbusRTUProto::ListLinksResponse;
+
+// 验证从中段跳到末页时复用当前条件的行索引，只将命中的页转换为响应。
+TEST(ProtocolDisplaySync, ReusesPointIndexAndBoundsProjection) {
+  mskdsp::display::PointPageIndex<int> index;
+  std::vector<int> rows;
+  for (int n = 0; n < 50000; ++n) rows.push_back(n);
+  ModbusRTUProto::PointPageQuery page;
+  ModbusRTUProto::PointPageInfo info;
+  int scanned = 0;
+  std::vector<int> emitted;
+  auto read = [&] {
+    emitted.clear();
+    return index.Read(page, rows, std::identity{},
+        [&](int n) { ++scanned; return n % 2 == 0; },
+        std::less<>{}, [&](int n) { emitted.push_back(n); }, &info);
+  };
+  page.set_offset(17000);
+  EXPECT_EQ(read().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  page.set_limit(1001);
+  EXPECT_EQ(read().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(scanned, 0);
+  page.set_limit(2);
+  ASSERT_TRUE(read().ok());
+  EXPECT_EQ(info.unfiltered_total(), 50000u);
+  EXPECT_EQ(info.total(), 25000u);
+  EXPECT_EQ(info.offset(), 17000u);
+  EXPECT_EQ(emitted, (std::vector<int>{34000, 34002}));
+  page.set_offset(24999);
+  page.set_limit(1000);
+  ASSERT_TRUE(read().ok());
+  EXPECT_EQ(emitted, (std::vector<int>{49998}));
+  page.set_offset(0xffffffffu);
+  ASSERT_TRUE(read().ok());
+  EXPECT_TRUE(emitted.empty());
+  EXPECT_EQ(info.total(), 25000u);
+  EXPECT_EQ(scanned, 50000);
+  page.set_search("新条件");
+  ASSERT_TRUE(read().ok());
+  EXPECT_EQ(scanned, 100000);
+  page.set_sort("非法");
+  EXPECT_EQ(read().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(scanned, 100000);
+}
 
 template <typename List, typename Changes>
 void CheckListChanges() {

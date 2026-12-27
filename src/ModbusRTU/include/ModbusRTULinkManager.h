@@ -62,14 +62,15 @@ public:
   grpc::Status UpsertLink(const ModbusRTUProto::UpsertLinkRequest& request, ModbusRTUProto::LinkInfo* out);
   grpc::Status RenameLink(const std::string& oldConnName, const std::string& newConnName, ModbusRTUProto::LinkInfo* out);
   grpc::Status GetLink(const std::string& connName, ModbusRTUProto::LinkInfo* out) const;
-  grpc::Status ListLinks(ModbusRTUProto::ListLinksResponse* out) const;
+  grpc::Status ListLinks(ModbusRTUProto::ListLinksResponse* out, bool countOnly = false) const;
   grpc::Status StartLink(const std::string& connName);
   grpc::Status StopLink(const std::string& connName);
   grpc::Status DeleteLink(const std::string& connName);
   void TryAutoStartReadyLinks(std::string_view trigger);
 
-  grpc::Status UpsertPointTable(const ModbusRTUProto::UpsertPointTableRequest& request);
-  grpc::Status GetPointTable(const std::string& connName, ModbusRTUProto::PointTable* out) const;
+  grpc::Status UpsertPointTable(const ModbusRTUProto::UpsertPointTableRequest& request, std::string* savedRevision = nullptr);
+  grpc::Status GetPointTable(const std::string& connName, ModbusRTUProto::PointTable* out,
+                             const ModbusRTUProto::PointPageQuery* page = nullptr) const;
   grpc::Status ExecuteCommand(const DataCenterProto::ExecuteCommandRequest& request,
                               DataCenterProto::ExecuteCommandResponse* response);
 

@@ -19,7 +19,8 @@ service DeviceAccessService {
 // 授权按设备及服务类别检查，不因设备 ID 可猜测而泄露未授权设备信息。
 service RemoteAccessService {
   // 只读返回当前账号获授权的设备，包括离线设备，不暴露设备凭据或内网地址。
-  // 失效会话 UNAUTHENTICATED，存储故障 UNAVAILABLE。
+  // 空请求沿用完整目录，分页先按授权及搜索条件过滤，越界返回空页及匹配总数。
+  // 失效会话 UNAUTHENTICATED，参数越界或条件冲突 INVALID_ARGUMENT，存储故障 UNAVAILABLE。
   rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
   // 上位机创建双向字节隧道，首帧必须是 open，10 秒内发送。
   // 服务名称为 ModuleManager、已公布的模块名或 ssh；禁止任意地址/端口。
@@ -33,8 +34,23 @@ service RemoteAccessService {
   rpc OpenTunnel(stream TunnelFrame) returns (stream TunnelFrame);
 }
 
-message ListDevicesRequest {}
-message ListDevicesResponse { repeated Device devices = 1; }
+message ListDevicesRequest {
+  // 从零开始。管理员按创建时间降序、操作员按名称升序，同值按设备 ID 升序。
+  uint32 offset = 1;
+  // 分页请求为 1～256。仅原空请求允许零值并返回全量。
+  uint32 limit = 2;
+  // 去除两端空白后不超过 256 字节，按名称、铭牌、ID 忽略大小写做字面子串匹配。
+  string search = 3;
+  // 非空时按设备 ID 精确匹配，不能与搜索词组合。未授权、停用和不存在均为空。
+  string device_id = 4;
+}
+message ListDevicesResponse {
+  repeated Device devices = 1;
+  // 缺省表示旧平台未处理分页，调用方须在返回的完整目录中按原条件筛选。
+  optional uint32 total = 2;
+  // 目录或授权变化后不同，不包含在线状态。客户端仅用于判断分页缓存是否过期。
+  string revision = 3;
+}
 message Device {
   string device_id = 1;
   string display_name = 2;

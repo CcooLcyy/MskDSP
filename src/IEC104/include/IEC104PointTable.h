@@ -9,6 +9,7 @@
 #include <grpcpp/support/status.h>
 
 #include "IEC104.pb.h"
+#include "PointTablePage.hpp"
 #include "mskdsp/Decimal20.hpp"
 
 namespace IEC104 {
@@ -37,6 +38,7 @@ public:
 
   std::optional<Point> FindByTag(const std::string& tag) const;
   std::optional<Point> FindByIoa(uint32_t ioa) const;
+  std::string TagByIoa(uint32_t ioa) const;
 
   static IEC104Proto::PointBusinessType InferBusinessType(uint32_t ioa,
                                                            IEC104Proto::PointType type);
@@ -44,6 +46,7 @@ public:
 
   std::vector<std::string> Tags() const;
   void ToProto(const std::string& connName, IEC104Proto::PointTable* out) const;
+  grpc::Status ReadPage(const IEC104Proto::PointPageQuery& query, IEC104Proto::PointTable* out) const;
 
 private:
   grpc::Status validatePoint(const IEC104Proto::Point& point) const;
@@ -51,6 +54,7 @@ private:
 
   std::unordered_map<std::string, Point> byTag_;
   std::unordered_map<uint32_t, std::string> tagByIoa_;
+  mutable mskdsp::display::PointPageIndex<Point> pageIndex_;
 };
 
 }  // namespace IEC104

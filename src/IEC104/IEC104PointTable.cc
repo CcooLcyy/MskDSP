@@ -90,6 +90,7 @@ bool PointTable::IsSimulationBusinessType(IEC104Proto::PointBusinessType busines
 }
 
 grpc::Status PointTable::Upsert(const google::protobuf::RepeatedPtrField<IEC104Proto::Point>& points, bool replace) {
+  pageIndex_.Reset();
   if (replace) {
     byTag_.clear();
     tagByIoa_.clear();
@@ -267,6 +268,11 @@ std::optional<PointTable::Point> PointTable::FindByIoa(uint32_t ioa) const {
   return FindByTag(it->second);
 }
 
+std::string PointTable::TagByIoa(uint32_t ioa) const {
+  const auto it = tagByIoa_.find(ioa);
+  return it == tagByIoa_.end() ? std::string{} : it->second;
+}
+
 std::vector<std::string> PointTable::Tags() const {
   std::vector<std::string> tags;
   tags.reserve(byTag_.size());
@@ -277,35 +283,55 @@ std::vector<std::string> PointTable::Tags() const {
   return tags;
 }
 
-void PointTable::ToProto(const std::string& connName, IEC104Proto::PointTable* out) const {
-  if (out == nullptr) {
-    return;
+namespace {
+void writePoint(const PointTable::Point& p, IEC104Proto::Point* dst) {
+  dst->set_tag(p.tag);
+  dst->set_ioa(p.ioa);
+  dst->set_type(p.type);
+  dst->set_business_type(p.businessType);
+  dst->set_scale(*p.scale.ToDouble());
+  dst->set_offset(*p.offset.ToDouble());
+  dst->set_deadband(*p.deadband.ToDouble());
+  dst->set_scale_decimal(p.scale.ToFixedString());
+  dst->set_offset_decimal(p.offset.ToFixedString());
+  dst->set_deadband_decimal(p.deadband.ToFixedString());
+  dst->set_fixed_value_enabled(p.fixedValueEnabled);
+  dst->set_fixed_value(p.fixedValue);
+  dst->set_remote_control_type(p.remoteControlType);
+  dst->set_command_execution_mode(p.commandExecutionMode);
+  if (p.type == IEC104Proto::POINT_TYPE_SINGLE &&
+      p.businessType == IEC104Proto::POINT_BUSINESS_TYPE_TELEINDICATION) {
+    dst->set_soe_enabled(p.soeEnabled);
   }
+}
+}  // namespace
+
+void PointTable::ToProto(const std::string& connName, IEC104Proto::PointTable* out) const {
+  if (!out) return;
   out->Clear();
   out->set_conn_name(connName);
-  auto tags = Tags();
-  for (const auto& tag : tags) {
-    const auto& p = byTag_.at(tag);
-    auto* dst = out->add_points();
-    dst->set_tag(p.tag);
-    dst->set_ioa(p.ioa);
-    dst->set_type(p.type);
-    dst->set_business_type(p.businessType);
-    dst->set_scale(*p.scale.ToDouble());
-    dst->set_offset(*p.offset.ToDouble());
-    dst->set_deadband(*p.deadband.ToDouble());
-    dst->set_scale_decimal(p.scale.ToFixedString());
-    dst->set_offset_decimal(p.offset.ToFixedString());
-    dst->set_deadband_decimal(p.deadband.ToFixedString());
-    dst->set_fixed_value_enabled(p.fixedValueEnabled);
-    dst->set_fixed_value(p.fixedValue);
-    dst->set_remote_control_type(p.remoteControlType);
-    dst->set_command_execution_mode(p.commandExecutionMode);
-    if (p.type == IEC104Proto::POINT_TYPE_SINGLE &&
-        p.businessType == IEC104Proto::POINT_BUSINESS_TYPE_TELEINDICATION) {
-      dst->set_soe_enabled(p.soeEnabled);
-    }
+  for (const auto& tag : Tags()) writePoint(byTag_.at(tag), out->add_points());
+}
+
+grpc::Status PointTable::ReadPage(const IEC104Proto::PointPageQuery& query, IEC104Proto::PointTable* out) const {
+  if ((query.has_point_type() && !IEC104Proto::PointType_IsValid(query.point_type())) ||
+      (query.has_ioa_category() && !IEC104Proto::PointBusinessType_IsValid(query.ioa_category()))) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "IEC104 点表筛选类型无效"};
   }
+  const auto search = mskdsp::display::PointSearchText(query.search());
+  auto matches = [&](const Point& point) {
+    if (query.has_point_type() && point.type != query.point_type()) return false;
+    if (query.has_ioa_category() && InferBusinessType(point.ioa, point.type) != query.ioa_category()) return false;
+    return mskdsp::display::PointTextContains(point.tag, search) ||
+           std::to_string(point.ioa).contains(search) || std::format("0x{:06x}", point.ioa).contains(search);
+  };
+  auto before = [&](const Point& left, const Point& right) {
+    if (query.sort().empty() || left.ioa == right.ioa) return left.tag < right.tag;
+    return query.sort() == "ascend" ? left.ioa < right.ioa : left.ioa > right.ioa;
+  };
+  out->mutable_page()->set_point_count(byTag_.size());
+  return pageIndex_.ReadPoints(query, byTag_, matches, before,
+      [&](const Point& point) { writePoint(point, out->add_points()); }, out->mutable_page());
 }
 
 }  // namespace IEC104

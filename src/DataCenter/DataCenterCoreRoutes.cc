@@ -34,6 +34,7 @@ bool DataCenterCore::matchesAgcDispatch(const DataCenterProto::PointUpdate &comm
 }
 
 void DataCenterCore::rebuildAgcPowerRoutes() {
+  pages_.invalidateTopology();
   // 只在拓扑变化时重建双向索引。无关路由变更时，原有端点保留各自的版本。
   ++agcRouteRevision_;
   decltype(agcCommandRoutes_) commands;

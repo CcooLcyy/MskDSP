@@ -7,6 +7,7 @@
 #include <mutex>
 
 #include "IEC104GrpcService.h"
+#include "DisplayTransport.hpp"
 #include "IEC104LibInfo.h"
 #include "Logger.h"
 #include "ModuleManager.pb.h"
@@ -46,7 +47,7 @@ IEC104::~IEC104() {
 void IEC104::start(std::stop_token stopToken) {
   LOG_INFO("IEC104 模块启动");
   iec104Service_->getIEC104(this);
-  grpcServerBuilder(iec104Service_);
+  grpcServerBuilder(iec104Service_, mskdsp::display::kPointTableLimit);
   linkManager_.LoadPersistedConfig();
 
   std::mutex mu;

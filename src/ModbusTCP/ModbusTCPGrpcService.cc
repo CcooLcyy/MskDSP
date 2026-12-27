@@ -7,7 +7,7 @@ grpc::Status GrpcService::RenameLink(grpc::ServerContext*, const ModbusTCPProto:
 grpc::Status GrpcService::GetLink(grpc::ServerContext*, const ModbusTCPProto::GetLinkRequest* r, ModbusTCPProto::LinkInfo* o){ if(!module_||!r||!o)return {grpc::StatusCode::INVALID_ARGUMENT,"请求/模块为空"}; return module_->linkManager().GetLink(r->conn_name(),o); }
 grpc::Status GrpcService::ListLinks(
     grpc::ServerContext* context, const ModbusTCPProto::Empty*, ModbusTCPProto::ListLinksResponse* response) {
-  auto status = readLinks(response);
+  auto status = readLinks(response, mskdsp::display::HasDisplayFlag(context, "x-msk-link-count-only"));
   if (status.ok() && context) mskdsp::display::PrepareResponse(context, *response, "ModbusTCP.ListLinks");
   return status;
 }
@@ -26,21 +26,27 @@ grpc::Status GrpcService::ListLinkChanges(
   return grpc::Status::OK;
 }
 
-grpc::Status GrpcService::readLinks(ModbusTCPProto::ListLinksResponse* response) {
+grpc::Status GrpcService::readLinks(ModbusTCPProto::ListLinksResponse* response, bool countOnly) {
   if (!module_ || !response) return {grpc::StatusCode::INVALID_ARGUMENT, "模块/响应为空"};
-  return module_->linkManager().ListLinks(response);
+  return module_->linkManager().ListLinks(response, countOnly);
 }
 grpc::Status GrpcService::DeleteLink(grpc::ServerContext*, const ModbusTCPProto::DeleteLinkRequest* r, ModbusTCPProto::Empty*){ if(!module_||!r)return {grpc::StatusCode::INVALID_ARGUMENT,"请求为空"}; return module_->linkManager().DeleteLink(r->conn_name()); }
 grpc::Status GrpcService::StartLink(grpc::ServerContext*, const ModbusTCPProto::StartLinkRequest* r, ModbusTCPProto::Empty*){ if(!module_||!r)return {grpc::StatusCode::INVALID_ARGUMENT,"请求为空"}; return module_->linkManager().StartLink(r->conn_name()); }
 grpc::Status GrpcService::StopLink(grpc::ServerContext*, const ModbusTCPProto::StopLinkRequest* r, ModbusTCPProto::Empty*){ if(!module_||!r)return {grpc::StatusCode::INVALID_ARGUMENT,"请求为空"}; return module_->linkManager().StopLink(r->conn_name()); }
-grpc::Status GrpcService::UpsertPointTable(grpc::ServerContext*, const ModbusTCPProto::UpsertPointTableRequest* r, ModbusTCPProto::Empty*){ if(!module_||!r)return {grpc::StatusCode::INVALID_ARGUMENT,"请求为空"}; return module_->linkManager().UpsertPointTable(*r); }
+grpc::Status GrpcService::UpsertPointTable(grpc::ServerContext* context, const ModbusTCPProto::UpsertPointTableRequest* request,
+                                           ModbusTCPProto::Empty*) {
+  if (!module_ || !request) return {grpc::StatusCode::INVALID_ARGUMENT, "请求为空"};
+  std::string revision;
+  auto status = module_->linkManager().UpsertPointTable(*request, &revision);
+  if (status.ok() && context) context->AddInitialMetadata("x-msk-point-table-revision", revision);
+  return status;
+}
 grpc::Status GrpcService::GetPointTable(grpc::ServerContext* context, const ModbusTCPProto::GetPointTableRequest* request,
                                         ModbusTCPProto::PointTable* response) {
   if (!module_ || !request || !response) return {grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空"};
-  auto status = module_->linkManager().GetPointTable(request->conn_name(), response);
+  auto status = module_->linkManager().GetPointTable(request->conn_name(), response, request->has_page() ? &request->page() : nullptr);
   if (status.ok() && context) {
-    mskdsp::display::PrepareResponse(context, *response, "ModbusTCP.GetPointTable",
-                                    mskdsp::display::kModbusTableLimit);
+    mskdsp::display::PreparePointTableResponse(context, *response, "ModbusTCP.GetPointTable");
   }
   return status;
 }

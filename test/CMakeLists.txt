@@ -348,6 +348,7 @@ add_executable(dataCenterCore_test
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCore.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCoreConnection.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCoreConnTags.cc
+  ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCorePages.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCoreRoutes.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCorePublish.cc
 )
@@ -392,6 +393,7 @@ add_executable(dataCenterGrpcService_test
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCore.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCoreConnection.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCoreConnTags.cc
+  ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCorePages.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCoreRoutes.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterCorePublish.cc
   ${CMAKE_SOURCE_DIR}/src/DataCenter/DataCenterStateStore.cc

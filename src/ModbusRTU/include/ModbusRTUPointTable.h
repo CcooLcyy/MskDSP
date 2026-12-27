@@ -9,6 +9,7 @@
 #include <grpcpp/support/status.h>
 
 #include "ModbusRTU.pb.h"
+#include "PointTablePage.hpp"
 #include "mskdsp/Decimal20.hpp"
 
 namespace ModbusRTU {
@@ -44,6 +45,10 @@ public:
   std::vector<Point> Points() const;
   std::vector<std::string> Tags() const;
   void ToProto(const std::string& connName, ModbusRTUProto::PointTable* out) const;
+  // TCP 和 RTU 共用同一点定义，直接填入目标响应，避免中间表。
+  grpc::Status ReadRows(const ModbusRTUProto::PointPageQuery* query,
+                        google::protobuf::RepeatedPtrField<ModbusRTUProto::Point>* points,
+                        ModbusRTUProto::PointPageInfo* info) const;
 
 private:
   struct PointKey {
@@ -90,6 +95,7 @@ private:
   std::unordered_map<std::string, Point> byTag_;
   std::unordered_map<PointKey, AddressEntry, PointKeyHash> tagByKey_;
   std::unordered_map<BitPointKey, std::string, BitPointKeyHash> tagByBitKey_;
+  mutable mskdsp::display::PointPageIndex<Point> pageIndex_;
 };
 
 }  // namespace ModbusRTU

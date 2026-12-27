@@ -33,7 +33,7 @@ public:
   grpc::Status GetPointTable(grpc::ServerContext* context, const ModbusRTUProto::GetPointTableRequest* request, ModbusRTUProto::PointTable* response) override;
 
 private:
-  grpc::Status readLinks(ModbusRTUProto::ListLinksResponse* response);
+  grpc::Status readLinks(ModbusRTUProto::ListLinksResponse* response, bool countOnly = false);
   mskdsp::display::LinkSnapshots<ModbusRTUProto::LinkInfo> linkSnapshots_;
   ModbusRTU* module_{nullptr};
 };

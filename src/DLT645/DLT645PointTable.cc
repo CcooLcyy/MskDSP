@@ -124,6 +124,8 @@ namespace DLT645 {
 grpc::Status PointTable::Upsert(const google::protobuf::RepeatedPtrField<DLT645Proto::Point>& points,
                                 const google::protobuf::RepeatedPtrField<DLT645Proto::Block>& blocks,
                                 bool replace) {
+  pointIndex_.Reset();
+  blockIndex_.Reset();
   if (replace) {
     byTag_.clear();
     tagsByDi_.clear();
@@ -158,6 +160,8 @@ grpc::Status PointTable::Upsert(const google::protobuf::RepeatedPtrField<DLT645P
       return status;
     }
   }
+  std::size_t order = 0;
+  for (auto& [_, point] : byTag_) point.tableOrder = order++;
   return grpc::Status::OK;
 }
 
@@ -283,81 +287,112 @@ const std::unordered_set<std::string>& PointTable::BlockTags() const {
   return blockTags_;
 }
 
-void PointTable::ToProto(const std::string& connName, DLT645Proto::PointTable* out) const {
-  if (out == nullptr) {
-    return;
+namespace {
+template <typename Output>
+void writePointFields(const PointTable::Point& point, Output* outPoint) {
+  outPoint->set_tag(point.tag);
+  outPoint->set_data_len(point.dataLen);
+  outPoint->set_type(point.type);
+  outPoint->set_access(point.access);
+  const auto legacyScale = point.scale.ToDouble();
+  const auto legacyOffset = point.offset.ToDouble();
+  const auto legacyDeadband = point.deadband.ToDouble();
+  if (legacyScale.has_value()) {
+    outPoint->set_scale(*legacyScale);
   }
+  if (legacyOffset.has_value()) {
+    outPoint->set_offset(*legacyOffset);
+  }
+  if (legacyDeadband.has_value()) {
+    outPoint->set_deadband(*legacyDeadband);
+  }
+  outPoint->set_scale_decimal(point.scale.ToFixedString());
+  outPoint->set_offset_decimal(point.offset.ToFixedString());
+  outPoint->set_deadband_decimal(point.deadband.ToFixedString());
+  if (point.byteIndex.has_value()) {
+    outPoint->set_byte_index(point.byteIndex.value());
+  }
+  if (point.bitIndex.has_value()) {
+    outPoint->set_bit_index(point.bitIndex.value());
+  }
+}
+
+void writePoint(const PointTable::Point& point, DLT645Proto::Point* outPoint) {
+  writePointFields(point, outPoint);
+  outPoint->set_di(point.diText);
+  if (point.enumMask.has_value()) {
+    outPoint->set_enum_mask(point.enumMask.value());
+    outPoint->set_enum_value(point.enumValue.value());
+  }
+}
+
+void writeBlock(const PointTable::Block& block, DLT645Proto::Block* outBlock) {
+  outBlock->set_block_di(block.diText);
+  outBlock->set_block_data_len(block.dataLen);
+  for (const auto& item : block.items) {
+    auto* outItem = outBlock->add_items();
+    writePointFields(item.point, outItem);
+    outItem->set_trim_right_space(item.trimRightSpace);
+  }
+}
+}  // namespace
+
+void PointTable::ToProto(const std::string& connName, DLT645Proto::PointTable* out) const {
+  if (!out) return;
   out->Clear();
   out->set_conn_name(connName);
-  for (const auto& item : byTag_) {
-    const auto& point = item.second;
-    auto* outPoint = out->add_points();
-    outPoint->set_tag(point.tag);
-    outPoint->set_di(point.diText);
-    outPoint->set_data_len(point.dataLen);
-    outPoint->set_type(point.type);
-    outPoint->set_access(point.access);
-    const auto legacyScale = point.scale.ToDouble();
-    const auto legacyOffset = point.offset.ToDouble();
-    const auto legacyDeadband = point.deadband.ToDouble();
-    if (legacyScale.has_value()) {
-      outPoint->set_scale(*legacyScale);
-    }
-    if (legacyOffset.has_value()) {
-      outPoint->set_offset(*legacyOffset);
-    }
-    if (legacyDeadband.has_value()) {
-      outPoint->set_deadband(*legacyDeadband);
-    }
-    outPoint->set_scale_decimal(point.scale.ToFixedString());
-    outPoint->set_offset_decimal(point.offset.ToFixedString());
-    outPoint->set_deadband_decimal(point.deadband.ToFixedString());
-    if (point.byteIndex.has_value()) {
-      outPoint->set_byte_index(point.byteIndex.value());
-    }
-    if (point.bitIndex.has_value()) {
-      outPoint->set_bit_index(point.bitIndex.value());
-    }
-    if (point.enumMask.has_value()) {
-      outPoint->set_enum_mask(point.enumMask.value());
-      outPoint->set_enum_value(point.enumValue.value());
-    }
+  for (const auto& item : byTag_) writePoint(item.second, out->add_points());
+  for (const auto& block : blocks_) writeBlock(block, out->add_blocks());
+}
+
+grpc::Status PointTable::ReadPage(const DLT645Proto::PointPageQuery& query, DLT645Proto::PointTable* out) const {
+  if ((query.has_data_type() && !DLT645Proto::DataType_IsValid(query.data_type())) ||
+      (query.has_access() && !DLT645Proto::AccessMode_IsValid(query.access()))) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "DLT645 点表筛选类型无效"};
   }
-  for (const auto& block : blocks_) {
-    auto* outBlock = out->add_blocks();
-    outBlock->set_block_di(block.diText);
-    outBlock->set_block_data_len(block.dataLen);
-    for (const auto& item : block.items) {
-      const auto& point = item.point;
-      auto* outItem = outBlock->add_items();
-      outItem->set_tag(point.tag);
-      outItem->set_data_len(point.dataLen);
-      outItem->set_type(point.type);
-      outItem->set_access(point.access);
-      const auto legacyScale = point.scale.ToDouble();
-      const auto legacyOffset = point.offset.ToDouble();
-      const auto legacyDeadband = point.deadband.ToDouble();
-      if (legacyScale.has_value()) {
-        outItem->set_scale(*legacyScale);
-      }
-      if (legacyOffset.has_value()) {
-        outItem->set_offset(*legacyOffset);
-      }
-      if (legacyDeadband.has_value()) {
-        outItem->set_deadband(*legacyDeadband);
-      }
-      outItem->set_scale_decimal(point.scale.ToFixedString());
-      outItem->set_offset_decimal(point.offset.ToFixedString());
-      outItem->set_deadband_decimal(point.deadband.ToFixedString());
-      outItem->set_trim_right_space(item.trimRightSpace);
-      if (point.byteIndex.has_value()) {
-        outItem->set_byte_index(point.byteIndex.value());
-      }
-      if (point.bitIndex.has_value()) {
-        outItem->set_bit_index(point.bitIndex.value());
-      }
+  const auto search = mskdsp::display::PointSearchText(query.search());
+  const auto di = mskdsp::display::PointSearchText(query.di());
+  auto matches = [&](const Point& point) {
+    return (!query.has_data_type() || point.type == query.data_type()) &&
+           (!query.has_access() || point.access == query.access()) &&
+           mskdsp::display::PointTextContains(point.tag, search);
+  };
+  auto* info = out->mutable_page();
+  info->set_point_count(byTag_.size());
+  info->set_block_count(blocks_.size());
+  const bool ascending = query.sort() == "ascend";
+  if (query.blocks()) {
+    auto blockMatches = [&](const Block& block) {
+      if (!mskdsp::display::PointTextContains(block.diText, di)) return false;
+      if (search.empty() && !query.has_data_type() && !query.has_access()) return true;
+      return std::any_of(block.items.begin(), block.items.end(),
+          [&](const BlockItem& item) { return matches(item.point); });
+    };
+    auto before = [&](const Block& a, const Block& b) {
+      if (query.sort().empty()) return &a < &b;  // 同一 blocks_ 数组内沿用配置次序。
+      return ascending ? a.diText < b.diText : a.diText > b.diText;
+    };
+    auto emit = [&](const Block& block) { writeBlock(block, out->add_blocks()); };
+    if (query.has_selection()) {
+      auto lookup = [&](const std::string& tag) -> const Block* {
+        const auto it = blockItemByTag_.find(tag);
+        if (it == blockItemByTag_.end()) return nullptr;
+        const auto& block = blocks_[it->second.block];
+        if (!mskdsp::display::PointTextContains(block.diText, di)) return nullptr;
+        return matches(block.items[it->second.item].point) ? &block : nullptr;
+      };
+      return blockIndex_.ReadSelection(query, blocks_.size(), lookup, before, emit, info);
     }
+    return blockIndex_.Read(query, blocks_, std::identity{}, blockMatches, before, emit, info, query.sort().empty());
   }
+  auto before = [&](const Point& a, const Point& b) {
+    if (query.sort().empty()) return a.tableOrder < b.tableOrder;
+    if (a.diText == b.diText) return a.tag < b.tag;
+    return ascending ? a.diText < b.diText : a.diText > b.diText;
+  };
+  return pointIndex_.ReadPoints(query, byTag_,
+      [&](const Point& point) { return mskdsp::display::PointTextContains(point.diText, di) && matches(point); },
+      before, [&](const Point& point) { writePoint(point, out->add_points()); }, info, query.sort().empty());
 }
 
 bool PointTable::isSameDefinition(const Point& lhs, const Point& rhs) {
@@ -628,7 +663,8 @@ grpc::Status PointTable::insertOrUpdatePoint(const DLT645Proto::Point& point) {
 
   auto blockIt = blockItemByTag_.find(p.tag);
   if (blockIt != blockItemByTag_.end()) {
-    if (!isSameDefinition(blockIt->second.point, p)) {
+    const auto& position = blockIt->second;
+    if (!isSameDefinition(blocks_[position.block].items[position.item].point, p)) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "数据块与单点定义不一致");
     }
     LOG_WARNING("DLT645 点表存在读块写点冲突: tag={}, 读使用数据块, 写使用单点", p.tag);
@@ -729,8 +765,9 @@ grpc::Status PointTable::insertOrUpdateBlock(const DLT645Proto::Block& block) {
 
   blocks_.push_back(blockDef);
   blockDiSet_.insert(blockDef.diText);
-  for (const auto& item : blockDef.items) {
-    blockItemByTag_[item.point.tag] = item;
+  for (std::size_t i = 0; i < blockDef.items.size(); ++i) {
+    const auto& item = blockDef.items[i];
+    blockItemByTag_[item.point.tag] = {blocks_.size() - 1, i};
     blockTags_.insert(item.point.tag);
     auto pointIt = byTag_.find(item.point.tag);
     if (pointIt != byTag_.end()) {

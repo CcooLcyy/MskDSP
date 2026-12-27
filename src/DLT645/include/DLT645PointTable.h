@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,6 +13,7 @@
 #include <grpcpp/support/status.h>
 
 #include "DLT645.pb.h"
+#include "PointTablePage.hpp"
 #include "mskdsp/Decimal20.hpp"
 
 namespace DLT645 {
@@ -33,6 +35,8 @@ public:
     std::optional<uint32_t> bitIndex;
     std::optional<uint32_t> enumMask;
     std::optional<uint32_t> enumValue;
+    // 按标签直查时仍沿用完整单点表的迭代顺序。只读展示字段，不参与协议定义和落盘。
+    std::size_t tableOrder = 0;
   };
 
   struct BlockItem {
@@ -60,6 +64,7 @@ public:
   std::vector<std::string> Tags() const;
   const std::unordered_set<std::string>& BlockTags() const;
   void ToProto(const std::string& connName, DLT645Proto::PointTable* out) const;
+  grpc::Status ReadPage(const DLT645Proto::PointPageQuery& query, DLT645Proto::PointTable* out) const;
 
 private:
   static bool isSameDefinition(const Point& lhs, const Point& rhs);
@@ -75,8 +80,14 @@ private:
   std::unordered_map<std::string, std::vector<std::string>> tagsByDi_;
   std::vector<Block> blocks_;
   std::unordered_set<std::string> blockDiSet_;
-  std::unordered_map<std::string, BlockItem> blockItemByTag_;
+  struct BlockPosition {
+    std::size_t block;
+    std::size_t item;
+  };
+  std::unordered_map<std::string, BlockPosition> blockItemByTag_;
   std::unordered_set<std::string> blockTags_;
+  mutable mskdsp::display::PointPageIndex<Point> pointIndex_;
+  mutable mskdsp::display::PointPageIndex<Block> blockIndex_;
 };
 
 }  // namespace DLT645

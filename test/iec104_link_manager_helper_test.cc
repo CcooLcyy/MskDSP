@@ -292,6 +292,69 @@ TEST_F(IEC104ManualSimulationTest, KeepsMixedValuesAndAssignsServerMetadata) {
   EXPECT_EQ(loaded.SerializeAsString(), response.SerializeAsString());
 }
 
+// 验证历史事件按页返回当前点表标签，已删除地址显式返回空串，历史事件保持原值。
+TEST_F(IEC104ManualSimulationTest, SoeQueriesResolveOnlyCurrentPageTags) {
+  ScopedSimulationTempDir dir;
+  mgr.soeStore_ = std::make_unique<IEC104::IEC104SoeStore>(dir.path() / "events.db");
+  ASSERT_TRUE(mgr.soeStore_->Append("manual", 999, false, 1704067200000, 0).ok());
+  ASSERT_TRUE(mgr.soeStore_->Append("manual", 200, true, 1704067200001, 0).ok());
+  IEC104Proto::QuerySoeRequest query;
+  query.set_conn_name("manual");
+  query.set_page_size(1);
+  IEC104Proto::QuerySoeResponse page;
+  ASSERT_TRUE(mgr.QuerySoe(query, &page).ok());
+  ASSERT_EQ(page.events_size(), 1);
+  EXPECT_EQ(page.events(0).point_tag(), "single-tag");
+  const auto sequence = page.events(0).event_sequence();
+  ASSERT_TRUE(page.has_next_event_sequence());
+  query.set_before_event_sequence(page.next_event_sequence());
+  ASSERT_TRUE(mgr.QuerySoe(query, &page).ok());
+  ASSERT_EQ(page.events_size(), 1);
+  EXPECT_TRUE(page.events(0).has_point_tag());
+  EXPECT_TRUE(page.events(0).point_tag().empty());
+  query.clear_before_event_sequence();
+  mgr.linksByName_.at("manual").pointTable = PointTable{};
+  ASSERT_TRUE(mgr.QuerySoe(query, &page).ok());
+  ASSERT_EQ(page.events_size(), 1);
+  EXPECT_EQ(page.events(0).event_sequence(), sequence);
+  EXPECT_TRUE(page.events(0).state());
+  EXPECT_TRUE(page.events(0).has_point_tag());
+  EXPECT_TRUE(page.events(0).point_tag().empty());
+}
+
+// 验证空选择只读总数，按标签查询去重保留显式零和假值，不会影响既有模拟快照。
+TEST_F(IEC104ManualSimulationTest, ReadsSelectedTagsWithoutReplacingSnapshot) {
+  AddFloat(0);
+  AddSingle(false);
+  ASSERT_TRUE(mgr.SetSimulationValues(request, &response).ok());
+  IEC104Proto::SimulationSelection selection;
+  IEC104Proto::SimulationSnapshot loaded;
+  ASSERT_TRUE(mgr.GetSimulationSnapshot("manual", &loaded, &selection).ok());
+  ASSERT_TRUE(loaded.has_total());
+  EXPECT_EQ(loaded.total(), 2u);
+  EXPECT_TRUE(loaded.points().empty());
+  selection.add_tags("single-tag");
+  selection.add_tags("不存在");
+  selection.add_tags("single-tag");
+  ASSERT_TRUE(mgr.GetSimulationSnapshot("manual", &loaded, &selection).ok());
+  EXPECT_EQ(loaded.total(), 2u);
+  ASSERT_EQ(loaded.points_size(), 1);
+  EXPECT_TRUE(loaded.points(0).has_bool_value());
+  EXPECT_FALSE(loaded.points(0).bool_value());
+  selection.add_tags("float-tag");
+  ASSERT_TRUE(mgr.GetSimulationSnapshot("manual", &loaded, &selection).ok());
+  ASSERT_EQ(loaded.points_size(), 2);
+  EXPECT_TRUE(loaded.points(1).has_double_value());
+  EXPECT_DOUBLE_EQ(loaded.points(1).double_value(), 0);
+  selection.add_tags("");
+  EXPECT_EQ(mgr.GetSimulationSnapshot("manual", &loaded, &selection).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  selection.clear_tags();
+  for (int n = 0; n < 1001; ++n) selection.add_tags("single-tag");
+  EXPECT_EQ(mgr.GetSimulationSnapshot("manual", &loaded, &selection).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(mgr.GetSimulationSnapshot("manual", &loaded).ok());
+  EXPECT_EQ(loaded.SerializeAsString(), response.SerializeAsString());
+}
+
 // 验证：保存完整替换旧快照，取消选中的点恢复真实总召与订阅路径，清除仍可移除手动模拟。
 TEST_F(IEC104ManualSimulationTest, ReplacesSnapshotAndRestoresUnselectedPoint) {
   auto stub = MakeStub(&state);

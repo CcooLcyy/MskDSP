@@ -26,12 +26,13 @@ public:
   grpc::Status UpsertLink(const ModbusTCPProto::UpsertLinkRequest& request, ModbusTCPProto::LinkInfo* out);
   grpc::Status RenameLink(const ModbusTCPProto::RenameLinkRequest& request, ModbusTCPProto::LinkInfo* out);
   grpc::Status GetLink(const std::string& name, ModbusTCPProto::LinkInfo* out) const;
-  grpc::Status ListLinks(ModbusTCPProto::ListLinksResponse* out) const;
+  grpc::Status ListLinks(ModbusTCPProto::ListLinksResponse* out, bool countOnly = false) const;
   grpc::Status DeleteLink(const std::string& name);
   grpc::Status StartLink(const std::string& name);
   grpc::Status StopLink(const std::string& name);
-  grpc::Status UpsertPointTable(const ModbusTCPProto::UpsertPointTableRequest& request);
-  grpc::Status GetPointTable(const std::string& name, ModbusTCPProto::PointTable* out) const;
+  grpc::Status UpsertPointTable(const ModbusTCPProto::UpsertPointTableRequest& request, std::string* savedRevision = nullptr);
+  grpc::Status GetPointTable(const std::string& name, ModbusTCPProto::PointTable* out,
+                             const ModbusRTUProto::PointPageQuery* page = nullptr) const;
   grpc::Status ExecuteCommand(const DataCenterProto::ExecuteCommandRequest& request, DataCenterProto::ExecuteCommandResponse* response);
 
 private:

@@ -1843,6 +1843,166 @@ TEST(DataCenterCoreTest, ListRoutesFiltersByFields) {
   EXPECT_EQ(resp.routes(0).dst().tag(), "B");
 }
 
+// 连接和点名按编号、标签稳定分页，跨连接保留同名点的身份，标签替换后旧索引失效。
+TEST(DataCenterCoreTest, QueryPageKeepsTagOwnersAndInvalidatesReplacedTags) {
+  DataCenterCore core;
+  InstallRouteConnections(core, {8, 2, 19});
+  DataCenterProto::UpsertConnTagsRequest tags;
+  tags.set_replace(true);
+  tags.add_tags("电压B");
+  tags.add_tags("电压A");
+  tags.add_tags("电压A");
+  for (auto id : {8, 2}) {
+    tags.set_conn_id(id);
+    ASSERT_TRUE(core.UpsertConnTags(tags).ok());
+  }
+  using Request = DataCenterProto::QueryPageRequest;
+  Request query;
+  DataCenterProto::QueryPageResponse page;
+  query.set_kind(Request::CONNECTIONS);
+  query.set_limit(1);
+  query.set_offset(1);
+  query.set_search("testmodule");
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  ASSERT_EQ(page.total(), 3u);
+  ASSERT_EQ(page.connections_size(), 1);
+  EXPECT_EQ(page.connections(0).conn_id(), 8u);
+  EXPECT_EQ(page.connections(0).tag_count(), 2u);
+  query.set_kind(Request::MODULES);
+  query.set_offset(0);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  ASSERT_EQ(page.total(), 1u);
+  ASSERT_EQ(page.connections_size(), 1);
+  EXPECT_EQ(page.connections(0).conn_id(), 2u);
+  query.set_kind(Request::CONNECTIONS);
+  query.add_conn_names("conn-8");
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  ASSERT_EQ(page.total(), 1u);
+  ASSERT_EQ(page.connections_size(), 1);
+  EXPECT_EQ(page.connections(0).conn_id(), 8u);
+  query.clear_conn_names();
+  query.set_offset(1);
+  query.set_kind(Request::TAGS);
+  query.set_search("压a");
+  query.add_conn_ids(8);
+  query.add_conn_ids(2);
+  query.add_conn_ids(8);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_EQ(page.total(), 2u);
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).conn_id(), 8u);
+  EXPECT_EQ(page.points(0).conn_name(), "conn-8");
+  EXPECT_EQ(page.points(0).tag(), "电压A");
+  const auto revision = page.revision();
+  tags.clear_tags();
+  ASSERT_TRUE(core.UpsertConnTags(tags).ok());
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_NE(page.revision(), revision);
+  EXPECT_EQ(page.total(), 1u);
+  EXPECT_EQ(page.points_size(), 0);
+  query.set_offset(0);
+  query.set_search("conn-8");
+  query.set_search_owner(true);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_EQ(page.total(), 2u);
+  query.set_limit(513);
+  EXPECT_EQ(core.QueryPage(query, &page).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+// 验证：数字段按数值稳定排序，前导零不会引入相等键，超过整数位宽也不溢出。
+TEST(DataCenterCoreTest, NaturalTagOrderAcrossPageBoundary) {
+  DataCenterCore core;
+  InstallRouteConnections(core, {7});
+  DataCenterProto::UpsertConnTagsRequest tags;
+  tags.set_conn_id(7);
+  for (const auto *tag : {"电压10", "电压02", "电压2", "电压999999999999999999999999", "电压11", "电压00", "电压0"}) {
+    tags.add_tags(tag);
+  }
+  ASSERT_TRUE(core.UpsertConnTags(tags).ok());
+  DataCenterProto::QueryPageRequest query;
+  query.set_kind(DataCenterProto::QueryPageRequest::TAGS);
+  query.set_offset(1);
+  query.set_limit(5);
+  DataCenterProto::QueryPageResponse page;
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  ASSERT_EQ(page.points_size(), 5);
+  EXPECT_EQ(page.points(0).tag(), "电压00");
+  EXPECT_EQ(page.points(1).tag(), "电压2");
+  EXPECT_EQ(page.points(2).tag(), "电压02");
+  EXPECT_EQ(page.points(3).tag(), "电压10");
+  EXPECT_EQ(page.points(4).tag(), "电压11");
+  query.add_endpoint_tags("　电压2\t");
+  query.add_endpoint_tags("电压10");
+  query.set_offset(0);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  ASSERT_EQ(page.points_size(), 2);
+  EXPECT_EQ(page.points(0).tag(), "电压2");
+  EXPECT_EQ(page.points(1).tag(), "电压10");
+}
+
+// 路由按完整稳定主键排序，先筛选再分页，内部路由只在总览计数中可见。
+TEST(DataCenterCoreTest, QueryPageFiltersRoutesBeforePagingAndCounting) {
+  DataCenterCore core;
+  DataCenterProto::ConnectionsConfig config;
+  *config.add_conns() = MakeConnInfo(1, "RTU", "电站");
+  *config.add_conns() = MakeConnInfo(2, "IEC104", "上送");
+  *config.add_conns() = MakeConnInfo(3, "ControlOrchestrator", "control-orchestrator");
+  ASSERT_TRUE(core.ReplaceConnectionsConfig(config).ok());
+  DataCenterProto::UpsertRoutesRequest routes;
+  *routes.add_routes() = MakeRoute(1, "B", 2, "功率");
+  *routes.add_routes() = MakeRoute(1, "A", 2, "功率");
+  *routes.add_routes() = MakeRoute(3, "A", 2, "功率");
+  *routes.add_routes() = MakeRoute(1, "A", 3, "内部");
+  ASSERT_TRUE(core.UpsertRoutes(routes).ok());
+  DataCenterProto::QueryPageRequest query;
+  query.set_kind(DataCenterProto::QueryPageRequest::ROUTES);
+  DataCenterProto::QueryPageResponse page;
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_EQ(page.total(), 4u);
+  EXPECT_EQ(page.routes_size(), 0);
+  query.add_conn_ids(3);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_EQ(page.total(), 2u);
+  // 另一端也有 A，不能与编号 3 跨端组合命中。
+  query.add_endpoint_tags("A");
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_EQ(page.total(), 1u);
+  query.add_endpoint_tags("内部");
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_EQ(page.total(), 2u);
+  query.clear_endpoint_tags();
+  query.clear_conn_ids();
+  query.set_hide_internal(true);
+  query.set_search("iec104");
+  query.set_dst_tag("功率");
+  query.set_limit(1);
+  query.set_offset(1);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  ASSERT_EQ(page.total(), 2u);
+  ASSERT_EQ(page.routes_size(), 1);
+  EXPECT_EQ(page.routes(0).src().tag(), "B");
+  query.set_offset(0);
+  query.set_limit(3);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  ASSERT_EQ(page.routes_size(), 2);
+  EXPECT_EQ(page.routes(0).src().tag(), "A");
+  EXPECT_EQ(page.routes(1).src().tag(), "B");
+  EXPECT_EQ(page.available(), 2u);
+  query.set_src_tag("A");
+  query.set_offset(0);
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_EQ(page.total(), 1u);
+  EXPECT_EQ(page.available(), 2u);
+  const auto revision = page.revision();
+  DataCenterProto::DeleteRoutesRequest remove;
+  *remove.add_routes() = routes.routes(1);
+  ASSERT_TRUE(core.DeleteRoutes(remove).ok());
+  ASSERT_TRUE(core.QueryPage(query, &page).ok());
+  EXPECT_NE(page.revision(), revision);
+  EXPECT_EQ(page.total(), 0u);
+  EXPECT_EQ(page.routes_size(), 0);
+}
+
 // 验证：DeleteRoutes 会删除指定路由，并使后续 Publish 不再产生更新。
 TEST(DataCenterCoreTest, DeleteRoutesRemovesRouteAndStopsPublish) {
   DataCenterCore core;

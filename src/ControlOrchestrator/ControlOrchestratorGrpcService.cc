@@ -49,6 +49,14 @@ grpc::Status GrpcServiceImpl::ListSequences(
   return manager_->ListSequences(response);
 }
 
+grpc::Status GrpcServiceImpl::QuerySequences(
+    grpc::ServerContext *, const ControlOrchestratorProto::QuerySequencesRequest *request,
+    ControlOrchestratorProto::QuerySequencesResponse *response) {
+  if (manager_ == nullptr) return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
+  if (request == nullptr) return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求为空");
+  return manager_->QuerySequences(*request, response);
+}
+
 grpc::Status GrpcServiceImpl::DeleteSequence(
     grpc::ServerContext *, const ControlOrchestratorProto::DeleteSequenceRequest *request,
     DataCenterProto::Empty *) {

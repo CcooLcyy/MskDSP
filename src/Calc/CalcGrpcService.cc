@@ -87,6 +87,13 @@ grpc::Status CalcGrpcServiceImpl::ListGroups(
   return status;
 }
 
+grpc::Status CalcGrpcServiceImpl::QueryGroups(
+    grpc::ServerContext *, const CalcProto::QueryGroupsRequest *request, CalcProto::QueryGroupsResponse *response) {
+  if (module_ == nullptr) return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
+  if (request == nullptr) return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求为空");
+  return module_->groupManager().QueryGroups(*request, response);
+}
+
 grpc::Status CalcGrpcServiceImpl::DeleteGroup(
     grpc::ServerContext *, const CalcProto::DeleteGroupRequest *request, CalcProto::Empty *) {
   if (module_ == nullptr) {

@@ -188,6 +188,11 @@ TEST(IEC104LinkManagerTest, ValidatesAndPreservesCommunicationModePerLink) {
   ASSERT_TRUE(mgr.ListLinks(&links).ok());
   EXPECT_TRUE(links.supports_communication_mode());
   EXPECT_EQ(links.links_size(), 0);
+  EXPECT_FALSE(links.has_total_links());
+  ASSERT_TRUE(mgr.ListLinks(&links, true).ok());
+  EXPECT_TRUE(links.supports_communication_mode());
+  ASSERT_TRUE(links.has_total_links());
+  EXPECT_EQ(links.total_links(), 0u);
 
   auto request = MakeClientLinkReq("mode-a");
   IEC104Proto::LinkInfo info;
@@ -1020,6 +1025,80 @@ TEST(IEC104LinkManagerTest, UpsertPointTableMergesAndSendsTagsWhenStopped) {
   EXPECT_EQ(out.points(0).tag(), "A");
   EXPECT_EQ(out.points(1).tag(), "B");
   EXPECT_EQ(out.points(2).tag(), "C");
+}
+
+// 验证按类型和地址分类过滤、十六进制搜索、翻页、版本失效及旧版本保存保护。
+TEST(IEC104LinkManagerTest, PagesAcrossTheWholeTableAndRejectsStaleEdits) {
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  LinkManager mgr("IEC104");
+  mgr.setDataCenterStub(stub);
+  IEC104Proto::LinkInfo link;
+  ASSERT_TRUE(mgr.UpsertLink(MakeServerLinkReq("paged", "0.0.0.0", AllocateFreeTcpPort()), &link).ok());
+  IEC104Proto::UpsertPointTableRequest points;
+  points.set_conn_name("paged");
+  points.set_replace(true);
+  *points.add_points() = MakePoint("Power-A", 0x4002);
+  *points.add_points() = MakePoint("Power-B", 0x4001);
+  *points.add_points() = MakeBoolPoint("状态", 1);
+  *points.add_points() = MakePoint("自定义", 0x5001);
+  ASSERT_TRUE(mgr.UpsertPointTable(points).ok());
+
+  IEC104Proto::PointTable full;
+  ASSERT_TRUE(mgr.GetPointTable("paged", &full).ok());
+  ASSERT_EQ(full.points_size(), 4);
+  ASSERT_FALSE(full.page().revision().empty());
+  IEC104Proto::PointPageQuery query;
+  query.set_limit(1);
+  query.set_point_type(IEC104Proto::POINT_TYPE_FLOAT);
+  query.set_ioa_category(IEC104Proto::POINT_BUSINESS_TYPE_TELEMETRY);
+  query.set_search("  power  ");
+  query.set_sort("ascend");
+  IEC104Proto::PointTable page;
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  EXPECT_EQ(page.page().revision(), full.page().revision());
+  EXPECT_EQ(page.page().total(), 2u);
+  EXPECT_EQ(page.page().point_count(), 4u);
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).tag(), "Power-B");
+  query.set_offset(1);
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).SerializeAsString(), full.points(0).SerializeAsString());
+  query.set_offset(0);
+  query.set_search("0x004001");
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).ioa(), 0x4001u);
+  query.set_ioa_category(IEC104Proto::POINT_BUSINESS_TYPE_UNSPECIFIED);
+  query.set_search("20481");
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).tag(), "自定义");
+  query.Clear();
+  query.set_limit(10);
+  query.mutable_selection();
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  EXPECT_EQ(page.page().unfiltered_total(), 4u);
+  EXPECT_EQ(page.page().total(), 0u);
+  for (const auto *tag : {"POWER-A", "状态", "状态", "不存在"}) query.mutable_selection()->add_tags(tag);
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).tag(), "状态");
+  while (query.selection().tags_size() < 513) query.mutable_selection()->add_tags("状态");
+  EXPECT_EQ(mgr.GetPointTable("paged", &page, &query).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  query.clear_selection();
+  points.set_expected_revision(full.page().revision());
+  points.clear_points();
+  std::string savedRevision;
+  ASSERT_TRUE(mgr.UpsertPointTable(points, &savedRevision).ok());
+  EXPECT_CALL(*stub, UpsertConnTags(_, _, _)).Times(0);
+  EXPECT_EQ(mgr.UpsertPointTable(points).error_code(), grpc::StatusCode::ABORTED);
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  EXPECT_NE(page.page().revision(), full.page().revision());
+  EXPECT_EQ(page.page().revision(), savedRevision);
+  EXPECT_EQ(page.page().total(), 0u);
+  EXPECT_TRUE(page.points().empty());
 }
 
 // 验证：点表更新时连接不存在会返回 NOT_FOUND。

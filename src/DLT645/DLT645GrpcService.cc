@@ -115,7 +115,7 @@ grpc::Status DLT645GrpcServiceImpl::GetLink(grpc::ServerContext*,
 
 grpc::Status DLT645GrpcServiceImpl::ListLinks(
     grpc::ServerContext* context, const DLT645Proto::Empty*, DLT645Proto::ListLinksResponse* response) {
-  auto status = readLinks(response);
+  auto status = readLinks(response, mskdsp::display::HasDisplayFlag(context, "x-msk-link-count-only"));
   if (status.ok() && context) mskdsp::display::PrepareResponse(context, *response, "DLT645.ListLinks");
   return status;
 }
@@ -134,7 +134,7 @@ grpc::Status DLT645GrpcServiceImpl::ListLinkChanges(
   return grpc::Status::OK;
 }
 
-grpc::Status DLT645GrpcServiceImpl::readLinks(DLT645Proto::ListLinksResponse* response) {
+grpc::Status DLT645GrpcServiceImpl::readLinks(DLT645Proto::ListLinksResponse* response, bool countOnly) {
   if (module_ == nullptr) {
     LOG_ERROR("DLT645 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -143,7 +143,7 @@ grpc::Status DLT645GrpcServiceImpl::readLinks(DLT645Proto::ListLinksResponse* re
     LOG_ERROR("DLT645 ListLinks 响应为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "响应为空");
   }
-  auto status = module_->linkManager().ListLinks(response);
+  auto status = module_->linkManager().ListLinks(response, countOnly);
   if (!status.ok()) {
     LOG_ERROR("DLT645 获取连接列表失败: {}", status.error_message());
   }
@@ -210,7 +210,7 @@ grpc::Status DLT645GrpcServiceImpl::StopLink(grpc::ServerContext*,
   return status;
 }
 
-grpc::Status DLT645GrpcServiceImpl::UpsertPointTable(grpc::ServerContext*,
+grpc::Status DLT645GrpcServiceImpl::UpsertPointTable(grpc::ServerContext* context,
                                                      const DLT645Proto::UpsertPointTableRequest* request,
                                                      DLT645Proto::Empty*) {
   if (module_ == nullptr) {
@@ -221,7 +221,9 @@ grpc::Status DLT645GrpcServiceImpl::UpsertPointTable(grpc::ServerContext*,
     LOG_ERROR("DLT645 UpsertPointTable 请求为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求为空");
   }
-  auto status = module_->linkManager().UpsertPointTable(*request);
+  std::string revision;
+  auto status = module_->linkManager().UpsertPointTable(*request, &revision);
+  if (status.ok() && context) context->AddInitialMetadata("x-msk-point-table-revision", revision);
   if (!status.ok()) {
     LOG_ERROR("DLT645 点表更新失败: conn_name={}, 点数={}, 数据块数={}, replace={}, 原因={}",
               request->conn_name(), request->points_size(), request->blocks_size(),
@@ -267,11 +269,11 @@ grpc::Status DLT645GrpcServiceImpl::GetPointTable(grpc::ServerContext* context,
     LOG_ERROR("DLT645 GetPointTable 请求/响应为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
-  auto status = module_->linkManager().GetPointTable(request->conn_name(), response);
+  auto status = module_->linkManager().GetPointTable(request->conn_name(), response, request->has_page() ? &request->page() : nullptr);
   if (!status.ok()) {
     LOG_ERROR("DLT645 查询点表失败: conn_name={}, 原因={}", request->conn_name(), status.error_message());
   } else if (context) {
-    mskdsp::display::PrepareResponse(context, *response, "DLT645.GetPointTable");
+    mskdsp::display::PreparePointTableResponse(context, *response, "DLT645.GetPointTable");
   }
   return status;
 }

@@ -19,7 +19,7 @@ public:
   grpc::Status UpsertPointTable(grpc::ServerContext*, const ModbusTCPProto::UpsertPointTableRequest*, ModbusTCPProto::Empty*) override;
   grpc::Status GetPointTable(grpc::ServerContext*, const ModbusTCPProto::GetPointTableRequest*, ModbusTCPProto::PointTable*) override;
 private:
-  grpc::Status readLinks(ModbusTCPProto::ListLinksResponse* response);
+  grpc::Status readLinks(ModbusTCPProto::ListLinksResponse* response, bool countOnly = false);
   mskdsp::display::LinkSnapshots<ModbusTCPProto::LinkInfo> linkSnapshots_;
   ModbusTCP* module_ = nullptr;
 };

@@ -3,6 +3,7 @@
 #include <grpcpp/support/status.h>
 
 #include "Logger.h"
+#include "DisplayTransport.hpp"
 #include "ProtoLogUtil.hpp"
 
 namespace AVC {
@@ -55,7 +56,7 @@ grpc::Status AVCGrpcServiceImpl::RenameGroup(
 }
 
 grpc::Status AVCGrpcServiceImpl::GetGroup(
-    grpc::ServerContext*, const AVCProto::GetGroupRequest* request, AVCProto::GroupInfo* response) {
+    grpc::ServerContext* context, const AVCProto::GetGroupRequest* request, AVCProto::GroupInfo* response) {
   if (module_ == nullptr) {
     LOG_ERROR("AVC 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -64,13 +65,15 @@ grpc::Status AVCGrpcServiceImpl::GetGroup(
     LOG_ERROR("AVC GetGroup 请求/响应为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
-  LOG_INFO("收到 AVC 查询控制组请求报文: {}", formatProtoForLog(*request));
-  auto status = module_->groupManager().GetGroup(request->group_name(), response);
+  LOG_DEBUG("收到 AVC 查询控制组请求报文: {}", formatProtoForLog(*request));
+  auto status = module_->groupManager().GetGroup(request->group_name(), response, request->summary_only());
   if (!status.ok()) {
     LOG_ERROR("AVC 查询控制组失败: group_name={}, 原因={}", request->group_name(), status.error_message());
     return status;
   }
-  LOG_INFO("收到 AVC 查询控制组响应报文: {}", formatProtoForLog(*response));
+  LOG_DEBUG("AVC 查询控制组响应: group_name={}, 摘要={}, 状态={}, 远方={}",
+            request->group_name(), request->summary_only(), static_cast<int>(response->state()), response->remote_enabled());
+  mskdsp::display::PrepareResponse(context, *response, "AVC.GetGroup");
   return grpc::Status::OK;
 }
 
@@ -111,7 +114,7 @@ grpc::Status AVCGrpcServiceImpl::ApplyLocalVoltagePolicy(
 }
 
 grpc::Status AVCGrpcServiceImpl::ListGroups(
-    grpc::ServerContext*, const AVCProto::Empty* request, AVCProto::ListGroupsResponse* response) {
+    grpc::ServerContext* context, const AVCProto::Empty* request, AVCProto::ListGroupsResponse* response) {
   if (module_ == nullptr) {
     LOG_ERROR("AVC 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -121,12 +124,14 @@ grpc::Status AVCGrpcServiceImpl::ListGroups(
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
   LOG_INFO("收到 AVC 控制组列表请求报文: {}", formatProtoForLog(*request));
-  auto status = module_->groupManager().ListGroups(response);
+  const bool summaryOnly = mskdsp::display::HasDisplayFlag(context, "x-msk-group-summary");
+  auto status = module_->groupManager().ListGroups(response, summaryOnly);
   if (!status.ok()) {
     LOG_ERROR("AVC 获取控制组列表失败: {}", status.error_message());
     return status;
   }
-  LOG_INFO("收到 AVC 控制组列表响应报文: {}", formatProtoForLog(*response));
+  LOG_DEBUG("AVC 控制组列表响应: 摘要={}, 组数={}", summaryOnly, response->groups_size());
+  mskdsp::display::PrepareResponse(context, *response, "AVC.ListGroups");
   return grpc::Status::OK;
 }
 

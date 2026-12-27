@@ -180,6 +180,8 @@ grpc::Status SequenceManager::LoadPersistedConfig() {
   }
   std::lock_guard<std::mutex> lock(mu_);
   sequences_.clear();
+  pageNames_.clear();
+  ++pageRevision_;
   for (const auto &sequence : config.configs()) {
     sequences_[sequence.sequence_name()] = sequence;
     sequenceLocks_[sequence.sequence_name()] = std::make_shared<std::mutex>();
@@ -242,6 +244,27 @@ grpc::Status SequenceManager::ListSequences(
   out->Clear();
   for (const auto &[_, sequence] : sequences_) {
     *out->add_configs() = sequence;
+  }
+  return grpc::Status::OK;
+}
+
+grpc::Status SequenceManager::QuerySequences(
+    const ControlOrchestratorProto::QuerySequencesRequest &query,
+    ControlOrchestratorProto::QuerySequencesResponse *out) const {
+  if (out == nullptr || query.limit() > 512) return invalid("编排分页响应为空或长度超过 512");
+  std::lock_guard<std::mutex> lock(mu_);
+  out->Clear();
+  out->set_total(static_cast<uint32_t>(sequences_.size()));
+  out->set_revision(pageRevision_);
+  const auto start = std::min(query.offset(), out->total());
+  const auto count = std::min(query.limit(), out->total() - start);
+  if (!count) return grpc::Status::OK;
+  if (pageNames_.empty()) {
+    for (const auto &[name, _] : sequences_) pageNames_.push_back(name);
+    std::sort(pageNames_.begin(), pageNames_.end());
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    *out->add_configs() = sequences_.at(pageNames_[start + i]);
   }
   return grpc::Status::OK;
 }
@@ -615,6 +638,8 @@ grpc::Status SequenceManager::ExecuteTriggeredCommand(
 }
 
 grpc::Status SequenceManager::saveLocked() {
+  pageNames_.clear();
+  ++pageRevision_;
   ControlOrchestratorProto::SequencesConfig config;
   for (const auto &[_, sequence] : sequences_) {
     *config.add_configs() = sequence;

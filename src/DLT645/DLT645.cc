@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "DLT645GrpcService.h"
+#include "DisplayTransport.hpp"
 #include "DLT645LibInfo.h"
 #include "Logger.h"
 #include "ModuleManager.pb.h"
@@ -49,7 +50,7 @@ void DLT645::start(std::stop_token stopToken) {
   LOG_INFO("DLT645 模块启动");
   dlt645Service_->getDLT645(this);
   LOG_INFO("DLT645 服务实例绑定完成");
-  grpcServerBuilder(dlt645Service_);
+  grpcServerBuilder(dlt645Service_, mskdsp::display::kPointTableLimit);
   LOG_INFO("DLT645 gRPC 服务已启动");
   linkManager_.LoadPersistedConfig();
   while (!stopToken.stop_requested()) {

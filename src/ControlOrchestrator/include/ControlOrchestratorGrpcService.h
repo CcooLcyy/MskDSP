@@ -22,6 +22,9 @@ public:
   grpc::Status ListSequences(grpc::ServerContext *context,
                              const ControlOrchestratorProto::ListSequencesRequest *request,
                              ControlOrchestratorProto::ListSequencesResponse *response) override;
+  grpc::Status QuerySequences(grpc::ServerContext *context,
+                              const ControlOrchestratorProto::QuerySequencesRequest *request,
+                              ControlOrchestratorProto::QuerySequencesResponse *response) override;
   grpc::Status DeleteSequence(grpc::ServerContext *context,
                               const ControlOrchestratorProto::DeleteSequenceRequest *request,
                               DataCenterProto::Empty *response) override;

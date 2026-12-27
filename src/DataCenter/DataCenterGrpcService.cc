@@ -934,6 +934,24 @@ grpc::Status DataCenterGrpcServiceImpl::ListRoutes(grpc::ServerContext* context,
   return grpc::Status::OK;
 }
 
+grpc::Status DataCenterGrpcServiceImpl::QueryPage(grpc::ServerContext* context, const DataCenterProto::QueryPageRequest* request,
+                                                DataCenterProto::QueryPageResponse* response) {
+  if (!request || !response) return {grpc::StatusCode::INVALID_ARGUMENT, "分页请求或响应为空"};
+  grpc::Status status;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    status = impl_->core.QueryPage(*request, response);
+  }
+  if (!status.ok()) {
+    LOG_WARNING("DataCenter 分页查询失败，类别={}，原因={}", static_cast<int>(request->kind()), status.error_message());
+    return status;
+  }
+  LOG_DEBUG("DataCenter 分页查询完成，类别={}，偏移={}，长度={}，匹配数={}，版本={}",
+            static_cast<int>(request->kind()), request->offset(), request->limit(), response->total(), response->revision());
+  mskdsp::display::PrepareResponse(context, *response, "DataCenter.QueryPage");
+  return grpc::Status::OK;
+}
+
 grpc::Status DataCenterGrpcServiceImpl::Publish(grpc::ServerContext*, const DataCenterProto::PublishRequest* request, DataCenterProto::Empty*) {
   if (request == nullptr) {
     LOG_ERROR("DataCenter Publish 请求为空");

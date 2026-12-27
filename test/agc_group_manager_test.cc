@@ -641,6 +641,34 @@ TEST(AgcGroupManagerTest, UpsertGroupCreateOnlyReturnsConnIdAndAutoStartsReadyGr
   ASSERT_TRUE(mgr.StopGroup("g-1").ok());
 }
 
+// 验证：摘要不带成员，保留组名、命令模式与状态，不改变详情或默认全量列表。
+TEST(AgcGroupManagerTest, SummaryPreservesCommandAndStatusWithoutCopyingMembers) {
+  FakeDataCenterState state;
+  GroupManager mgr("AGC");
+  mgr.setDataCenterStub(MakeStub(&state));
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(mgr.UpsertGroup(MakeGroupReq("summary"), &info).ok());
+  AGCProto::ListGroupsResponse list;
+  ASSERT_TRUE(mgr.ListGroups(&list, true).ok());
+  ASSERT_EQ(list.groups_size(), 1);
+  const auto &summary = list.groups(0);
+  EXPECT_EQ(summary.config().group_name(), "summary");
+  EXPECT_EQ(summary.config().p_cmd().signal().tag(), "P_CMD");
+  EXPECT_EQ(summary.state(), info.state());
+  EXPECT_EQ(summary.conn_id(), info.conn_id());
+  EXPECT_EQ(summary.default_points_size(), info.default_points_size());
+  EXPECT_TRUE(summary.supports_setpoint_refresh_interval());
+  EXPECT_EQ(summary.summary_member_count(), 2u);
+  EXPECT_TRUE(summary.config().members().empty());
+  ASSERT_TRUE(mgr.GetGroup("summary", &info).ok());
+  ASSERT_FALSE(info.has_summary_member_count());
+  EXPECT_EQ(info.config().members_size(), 2);
+  ASSERT_TRUE(mgr.ListGroups(&list).ok());
+  ASSERT_EQ(list.groups_size(), 1);
+  EXPECT_EQ(list.groups(0).SerializeAsString(), info.SerializeAsString());
+  ASSERT_TRUE(mgr.StopGroup("summary").ok());
+}
+
 // 验证：UpsertGroup 返回 AGC 自动生成的默认点列表，供上位机直接发现并配置路由。
 TEST(AgcGroupManagerTest, UpsertGroupReturnsDefaultPointInfos) {
   FakeDataCenterState state;

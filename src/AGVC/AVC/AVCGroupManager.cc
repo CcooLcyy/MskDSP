@@ -117,13 +117,23 @@ grpc::Status GroupManager::validateGroupConfig(const AVCProto::GroupConfig& conf
   return AVC::ValidateGroupConfig(config);
 }
 
-grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime& group, AVCProto::GroupInfo* out) const {
+grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime& group, AVCProto::GroupInfo* out, bool summaryOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   out->Clear();
-  *out->mutable_config() = group.config;
-  out->mutable_config()->clear_local_voltage_policy();
+  if (summaryOnly) {
+    auto* config = out->mutable_config();
+    config->set_group_name(group.config.group_name());
+    config->set_control_mode(group.config.control_mode());
+    if (group.config.has_voltage_meas()) *config->mutable_voltage_meas() = group.config.voltage_meas();
+    if (group.config.has_voltage_cmd()) *config->mutable_voltage_cmd() = group.config.voltage_cmd();
+    if (group.config.has_q_total_cmd()) *config->mutable_q_total_cmd() = group.config.q_total_cmd();
+    out->set_summary_member_count(group.config.members_size());
+  } else {
+    *out->mutable_config() = group.config;
+    out->mutable_config()->clear_local_voltage_policy();
+  }
   out->set_conn_id(group.connId);
   out->set_state(group.state);
   out->set_last_error(group.lastError);
@@ -562,7 +572,7 @@ grpc::Status GroupManager::RenameGroup(const std::string& oldGroupName, const st
   }
 }
 
-grpc::Status GroupManager::GetGroup(const std::string& groupName, AVCProto::GroupInfo* out) const {
+grpc::Status GroupManager::GetGroup(const std::string& groupName, AVCProto::GroupInfo* out, bool summaryOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
@@ -576,10 +586,10 @@ grpc::Status GroupManager::GetGroup(const std::string& groupName, AVCProto::Grou
   if (it == groupsByName_.end()) {
     return makeNotFound(groupName);
   }
-  return fillGroupInfoLocked(it->second, out);
+  return fillGroupInfoLocked(it->second, out, summaryOnly);
 }
 
-grpc::Status GroupManager::ListGroups(AVCProto::ListGroupsResponse* out) const {
+grpc::Status GroupManager::ListGroups(AVCProto::ListGroupsResponse* out, bool summaryOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
@@ -587,7 +597,7 @@ grpc::Status GroupManager::ListGroups(AVCProto::ListGroupsResponse* out) const {
   out->Clear();
   for (const auto& [_, group] : groupsByName_) {
     auto* elem = out->add_groups();
-    fillGroupInfoLocked(group, elem);
+    fillGroupInfoLocked(group, elem, summaryOnly);
   }
   return grpc::Status::OK;
 }

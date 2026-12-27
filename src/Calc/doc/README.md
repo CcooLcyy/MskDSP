@@ -16,17 +16,22 @@ Calc 类型化运算模块：从 DataCenter 订阅同一计算分组 `conn_id` �
 - Protobuf：`protobuf/Calc.proto`
 - gRPC Service：`CalcProto::CalcService`
 
-控制面 RPC 固定为 group 级 7 项：
+控制面 RPC 按分组管理：
 
 - `UpsertGroup`
 - `RenameGroup`
 - `GetGroup`
 - `ListGroups`
+- `QueryGroups`
 - `DeleteGroup`
 - `StartGroup`
 - `StopGroup`
 
 `CalcItem` 不单独暴露 item 级 CRUD/启停 RPC。上位机应把 item 视为 `group` 的子配置，通过一次 `UpsertGroup` 覆盖整组 items。
+
+浏览时通过 `QueryGroups` 获取窗口。省略组名时按组名排序和搜索，只返回分组摘要和计算项数量。指定组名时按配置顺序返回此组的部分计算项和对应诊断。偏移从零开始，每次最多 512 行，长度为零只取数量及所属组信息。配置变更递增版本，运行值变化不影响窗口位置。只为可见计算项和上下缓冲按组连接及输入、输出标签查询 DataCenter 路由。打开点位选择器才查询候选点。旧设备未实现分页时沿用完整读取，其他错误保留明确的失败状态。
+
+编辑、删除和恢复草稿时单独读取目标组的完整配置及相关路由。保存和重试继续核对整组配置、新旧计算项涉及的全部关联，禁止将浏览页提交为整组。验收应覆盖越界、配置更新后版本变化、按名称重新定位离屏项、路由回读失败和重试。
 
 上位机通过 `DeleteGroup` 显式删除指定分组，通过 `StartGroup` 启动分组运算功能。设备不再根据初始化模板清理分组。
 

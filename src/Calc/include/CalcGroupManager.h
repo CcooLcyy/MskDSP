@@ -34,6 +34,7 @@ public:
   grpc::Status RenameGroup(const std::string &oldGroupName, const std::string &newGroupName, CalcProto::CalcGroupInfo *out);
   grpc::Status GetGroup(const std::string &groupName, CalcProto::CalcGroupInfo *out) const;
   grpc::Status ListGroups(CalcProto::ListGroupsResponse *out) const;
+  grpc::Status QueryGroups(const CalcProto::QueryGroupsRequest &query, CalcProto::QueryGroupsResponse *out) const;
   grpc::Status StartGroup(const std::string &groupName);
   grpc::Status StopGroup(const std::string &groupName);
   grpc::Status DeleteGroup(const std::string &groupName);
@@ -62,7 +63,9 @@ private:
 
   grpc::Status validateGroupName(const std::string &groupName) const;
   grpc::Status validateGroupConfig(const CalcProto::CalcGroupConfig &config) const;
-  grpc::Status fillGroupInfoLocked(const GroupRuntime &group, CalcProto::CalcGroupInfo *out) const;
+  grpc::Status fillGroupInfoLocked(const GroupRuntime &group, CalcProto::CalcGroupInfo *out,
+                                   const CalcProto::QueryGroupsRequest *window = nullptr) const;
+  void invalidatePagesLocked();
   grpc::Status checkStartPreconditionsLocked(const GroupRuntime &group) const;
   grpc::Status tryAutoStartGroup(const std::string &groupName, std::string_view trigger);
   CalcProto::GroupsConfig dumpGroupsConfigLocked() const;
@@ -83,6 +86,8 @@ private:
   mutable std::mutex mu_;
   bool shutdown_{false};
   std::unordered_map<std::string, GroupRuntime> groupsByName_;
+  mutable std::vector<std::string> pageNames_;
+  uint64_t pageRevision_{1};
   GroupStore groupStore_;
   DataCenterClient dataCenter_;
 };

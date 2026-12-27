@@ -757,6 +757,10 @@ TEST(Dlt645LinkManagerTest, GetLinkAndListLinksWork) {
   DLT645Proto::ListLinksResponse resp;
   ASSERT_TRUE(mgr.ListLinks(&resp).ok());
   EXPECT_EQ(resp.links_size(), 1);
+  EXPECT_FALSE(resp.has_total_links());
+  ASSERT_TRUE(mgr.ListLinks(&resp, true).ok());
+  EXPECT_EQ(resp.total_links(), 1u);
+  EXPECT_EQ(resp.links_size(), 0);
 
   auto st = mgr.GetLink("missing", &got);
   EXPECT_EQ(st.error_code(), grpc::StatusCode::NOT_FOUND);
@@ -2518,6 +2522,86 @@ TEST(Dlt645LinkManagerTest, UpsertPointTableRejectsInvalidPoint) {
   EXPECT_EQ(st.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
+// 验证单点和块独立分页，块内条件必须命中同一子项，展示筛选不拆分数据块。
+TEST(Dlt645LinkManagerTest, PagesCompleteBlocksAndChecksRevisionBeforeUpdating) {
+  FakeDataCenterState state;
+  LinkManager mgr("DLT645");
+  mgr.setDataCenterStub(MakeStub(&state));
+  DLT645Proto::UpsertLinkRequest linkReq;
+  *linkReq.mutable_config() = MakeValidLinkConfig("paged", DLT645Proto::COMM_MODE_LORA);
+  DLT645Proto::LinkInfo link;
+  ASSERT_TRUE(mgr.UpsertLink(linkReq, &link).ok());
+  DLT645Proto::PointTable full;
+  ASSERT_TRUE(mgr.GetPointTable("paged", &full).ok());
+  ASSERT_FALSE(full.page().revision().empty());
+  DLT645Proto::UpsertPointTableRequest req;
+  req.set_conn_name("paged");
+  req.set_expected_revision(full.page().revision());
+  req.set_replace(true);
+  *req.add_points() = MakePointProto("单点", "02010100", 2, DLT645Proto::DATA_TYPE_UINT16);
+  for (const auto *di : {"0201FF00", "0202FF00"}) {
+    auto *block = req.add_blocks();
+    block->set_block_di(di);
+    block->set_block_data_len(6);
+    *block->add_items() = MakeBlockItemProto((std::string("Power-") + di).c_str(), 2, DLT645Proto::DATA_TYPE_UINT16);
+    *block->add_items() = MakeBlockItemProto((std::string("电流-") + di).c_str(), 4, DLT645Proto::DATA_TYPE_UINT32);
+  }
+  std::string savedRevision;
+  ASSERT_TRUE(mgr.UpsertPointTable(req, &savedRevision).ok());
+  EXPECT_EQ(mgr.UpsertPointTable(req).error_code(), grpc::StatusCode::ABORTED);
+  ASSERT_TRUE(mgr.GetPointTable("paged", &full).ok());
+  ASSERT_EQ(full.blocks_size(), 2);
+  EXPECT_NE(req.expected_revision(), full.page().revision());
+  EXPECT_EQ(full.page().revision(), savedRevision);
+  DLT645Proto::PointPageQuery query;
+  query.set_limit(1);
+  DLT645Proto::PointTable page;
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  EXPECT_EQ(page.page().total(), 1u);
+  EXPECT_EQ(page.page().block_count(), 2u);
+  EXPECT_EQ(page.page().revision(), full.page().revision());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_TRUE(page.blocks().empty());
+  query.set_blocks(true);
+  query.set_di("ff00");
+  query.set_access(DLT645Proto::ACCESS_READ_ONLY);
+  query.set_search("power");
+  query.set_data_type(DLT645Proto::DATA_TYPE_UINT32);
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  EXPECT_EQ(page.page().total(), 0u);
+  EXPECT_EQ(page.page().unfiltered_total(), 2u);
+  EXPECT_TRUE(page.points().empty());
+  EXPECT_TRUE(page.blocks().empty());
+  query.set_data_type(DLT645Proto::DATA_TYPE_UINT16);
+  query.set_offset(1);
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  EXPECT_EQ(page.page().total(), 2u);
+  EXPECT_EQ(page.page().point_count(), 1u);
+  ASSERT_EQ(page.blocks_size(), 1);
+  EXPECT_EQ(page.blocks(0).SerializeAsString(), full.blocks(1).SerializeAsString());
+  query.set_offset(0);
+  query.mutable_selection()->add_tags("电流-0201FF00");
+  query.mutable_selection()->add_tags("Power-0202FF00");
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  ASSERT_EQ(page.page().total(), 1u);
+  ASSERT_EQ(page.blocks_size(), 1);
+  EXPECT_EQ(page.blocks(0).SerializeAsString(), full.blocks(1).SerializeAsString());
+  query.clear_data_type();
+  query.clear_search();
+  query.mutable_selection()->add_tags("Power-0201FF00");
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  EXPECT_EQ(page.page().total(), 2u);
+  ASSERT_EQ(page.blocks_size(), 1);
+  EXPECT_EQ(page.blocks(0).SerializeAsString(), full.blocks(0).SerializeAsString());
+  query.set_blocks(false);
+  query.clear_di();
+  query.clear_access();
+  query.mutable_selection()->add_tags("单点");
+  ASSERT_TRUE(mgr.GetPointTable("paged", &page, &query).ok());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).tag(), "单点");
+}
+
 // 验证：模板批量追加识别 PCD 连接快照，保存后保留原点和数据块且连接保持停止。
 TEST(Dlt645LinkManagerTest, AppendPointTableChecksIdentityAndPersistsMixedBatch) {
   using namespace DLT645Proto;
@@ -2557,9 +2641,14 @@ TEST(Dlt645LinkManagerTest, AppendPointTableChecksIdentityAndPersistsMixedBatch)
   original.set_conn_name("conn-template");
   *original.add_points() = MakePointProto("原点", "02010200", 2, DATA_TYPE_UINT16);
   ASSERT_TRUE(mgr.UpsertPointTable(original).ok());
+  DLT645Proto::PointTable preview;
+  ASSERT_TRUE(mgr.GetPointTable("conn-template", &preview).ok());
+  additions.set_expected_revision(preview.page().revision());
   EXPECT_CALL(*stub, GetConnTags(_, _, _))
       .WillOnce(Return(grpc::Status(grpc::StatusCode::NOT_FOUND, "连接标签注册表未找到")));
   ASSERT_TRUE(mgr.AppendPointTable(additions).ok());
+  EXPECT_EQ(mgr.AppendPointTable(additions).error_code(), grpc::StatusCode::ABORTED);
+  additions.clear_expected_revision();
   EXPECT_EQ(mgr.AppendPointTable(additions).error_code(), grpc::StatusCode::ALREADY_EXISTS);
 
   ASSERT_TRUE(mgr.GetLink("conn-template", &link).ok());
@@ -2636,6 +2725,9 @@ TEST(Dlt645LinkManagerTest, AppendPointTableRestoresOldTableWhenTagSyncFails) {
   PointTablesConfig persisted;
   ASSERT_TRUE(DLT645::DLT645PointTableStore(db).Load(&persisted).ok());
   ASSERT_EQ(persisted.point_tables_size(), 1);
+  EXPECT_FALSE(persisted.point_tables(0).has_page());
+  ASSERT_EQ(live.page().total(), 1u);
+  live.clear_page();
   EXPECT_EQ(persisted.point_tables(0).SerializeAsString(), live.SerializeAsString());
 }
 

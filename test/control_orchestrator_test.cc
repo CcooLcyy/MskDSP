@@ -74,6 +74,41 @@ void PublishBool(FakeDataCenterState *state, uint32_t connId,
 
 }  // namespace
 
+// 验证：编排列表稳定分页，不截断步骤，删除后版本和数量变化，旧接口继续提供完整集合。
+TEST(ControlOrchestratorManagerTest, QuerySequencesKeepsAllStepsForTheVisibleRows) {
+  ScopedTempDir tempDir;
+  ControlOrchestrator::SequenceManager manager(tempDir.path() / "config.db");
+  ControlOrchestratorProto::WorkflowConfig out;
+  auto config = MakeSequence();
+  for (const auto *name : {"C", "A", "B"}) {
+    config.set_sequence_name(name);
+    ASSERT_TRUE(manager.UpsertSequence(config, true, &out).ok());
+  }
+  ControlOrchestratorProto::QuerySequencesRequest query;
+  ControlOrchestratorProto::QuerySequencesResponse page;
+  ASSERT_TRUE(manager.QuerySequences(query, &page).ok());
+  EXPECT_EQ(page.total(), 3u);
+  EXPECT_EQ(page.configs_size(), 0);
+  query.set_offset(1);
+  query.set_limit(1);
+  ASSERT_TRUE(manager.QuerySequences(query, &page).ok());
+  ASSERT_EQ(page.configs_size(), 1);
+  EXPECT_EQ(page.configs(0).sequence_name(), "B");
+  EXPECT_EQ(page.configs(0).steps_size(), 2);
+  const auto version = page.revision();
+  ControlOrchestratorProto::ListSequencesResponse all;
+  ASSERT_TRUE(manager.ListSequences(&all).ok());
+  EXPECT_EQ(all.configs_size(), 3);
+  ASSERT_TRUE(manager.DeleteSequence("A").ok());
+  query.set_offset(2);
+  ASSERT_TRUE(manager.QuerySequences(query, &page).ok());
+  EXPECT_NE(page.revision(), version);
+  EXPECT_EQ(page.total(), 2u);
+  EXPECT_EQ(page.configs_size(), 0);
+  query.set_limit(513);
+  EXPECT_EQ(manager.QuerySequences(query, &page).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
 // 验证：新增编排时拒绝空名称、空步骤、重复步骤名及非法步骤数量。
 TEST(ControlOrchestratorManagerTest, RejectsInvalidSequenceConfig) {
   ScopedTempDir tempDir;

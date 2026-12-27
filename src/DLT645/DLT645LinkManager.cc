@@ -1135,12 +1135,16 @@ grpc::Status LinkManager::GetLink(const std::string &connName, DLT645Proto::Link
   return fillLinkInfoLocked(*it->second, out);
 }
 
-grpc::Status LinkManager::ListLinks(DLT645Proto::ListLinksResponse *out) const {
+grpc::Status LinkManager::ListLinks(DLT645Proto::ListLinksResponse *out, bool countOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "响应为空");
   }
   std::lock_guard<std::mutex> lock(mu_);
   out->Clear();
+  if (countOnly) {
+    out->set_total_links(linksByName_.size());
+    return grpc::Status::OK;
+  }
   for (const auto &item : linksByName_) {
     auto *info = out->add_links();
     fillLinkInfoLocked(*item.second, info);
@@ -1499,7 +1503,7 @@ grpc::Status LinkManager::DeleteLink(const std::string &connName) {
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::UpsertPointTable(const DLT645Proto::UpsertPointTableRequest &request) {
+grpc::Status LinkManager::UpsertPointTable(const DLT645Proto::UpsertPointTableRequest &request, std::string *savedRevision) {
   auto status = validateConnName(request.conn_name());
   if (!status.ok()) {
     return status;
@@ -1520,6 +1524,10 @@ grpc::Status LinkManager::UpsertPointTable(const DLT645Proto::UpsertPointTableRe
     }
     if (it->second->state == DLT645Proto::LINK_STATE_PENDING_DELETE) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "连接处于待删除状态");
+    }
+    if (request.has_expected_revision() && request.expected_revision() != it->second->pointTableRevision) {
+      LOG_WARNING("DLT645 点表版本已变化，拒绝覆盖: conn_name={}", request.conn_name());
+      return {grpc::StatusCode::ABORTED, "点表已变化，请重新读取后再保存"};
     }
     stopArchiveRetryLocked(it->second.get(), &archiveRetryThread);
     stopMqttSubscribeLocked(it->second.get());
@@ -1550,6 +1558,8 @@ grpc::Status LinkManager::UpsertPointTable(const DLT645Proto::UpsertPointTableRe
       return grpc::Status(grpc::StatusCode::NOT_FOUND, "连接不存在");
     }
     it->second->pointTable = std::move(next);
+    it->second->pointTableRevision = mskdsp::display::NewTableRevision();
+    if (savedRevision) *savedRevision = it->second->pointTableRevision;
     it->second->pointTableConfigured =
         !it->second->pointTable.Points().empty() || !it->second->pointTable.Blocks().empty();
     pointTablesConfig = dumpPointTablesConfigLocked();
@@ -1594,6 +1604,9 @@ grpc::Status LinkManager::AppendPointTable(const DLT645Proto::AppendPointTableRe
     if (link->connId != request.expected_conn_id() ||
         link->config.SerializeAsString() != request.expected_link_config().SerializeAsString()) {
       return grpc::Status(grpc::StatusCode::ABORTED, "连接身份或配置已变化，请刷新点表后重试");
+    }
+    if (request.has_expected_revision() && request.expected_revision() != link->pointTableRevision) {
+      return {grpc::StatusCode::ABORTED, "模板预览后点表已变化，请重新读取"};
     }
     if (link->config.protocol_variant() != DLT645Proto::PROTOCOL_VARIANT_DLT645_PCD) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "仅支持向 PCD 连接追加模板点表");
@@ -1647,12 +1660,14 @@ grpc::Status LinkManager::AppendPointTable(const DLT645Proto::AppendPointTableRe
   {
     std::lock_guard lock(mu_);
     link->pointTable = std::move(next);
+    link->pointTableRevision = mskdsp::display::NewTableRevision();
     link->pointTableConfigured = true;
   }
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::GetPointTable(const std::string &connName, DLT645Proto::PointTable *out) const {
+grpc::Status LinkManager::GetPointTable(const std::string &connName, DLT645Proto::PointTable *out,
+                                       const DLT645Proto::PointPageQuery *page) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "响应为空");
   }
@@ -1665,7 +1680,14 @@ grpc::Status LinkManager::GetPointTable(const std::string &connName, DLT645Proto
   if (it == linksByName_.end()) {
     return grpc::Status(grpc::StatusCode::NOT_FOUND, "连接不存在");
   }
+  if (page) {
+    out->Clear();
+    out->set_conn_name(connName);
+    out->mutable_page()->set_revision(it->second->pointTableRevision);
+    return it->second->pointTable.ReadPage(*page, out);
+  }
   it->second->pointTable.ToProto(connName, out);
+  mskdsp::display::SetTableCounts(out->mutable_page(), out->points_size(), out->blocks_size(), it->second->pointTableRevision);
   return grpc::Status::OK;
 }
 

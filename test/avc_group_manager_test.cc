@@ -526,6 +526,40 @@ TEST(AvcGroupManagerTest, UpsertGroupCreateOnlyReturnsConnIdAndAutoStartsReadyGr
   ASSERT_TRUE(mgr.StopGroup("g-1").ok());
 }
 
+// 验证：电压与总无功指令在摘要中仍互斥，成员只通过详情或原有完整列表返回。
+TEST(AvcGroupManagerTest, SummaryPreservesBothCommandModesWithoutCopyingMembers) {
+  for (const bool voltage : {true, false}) {
+    FakeDataCenterState state;
+    GroupManager mgr("AVC");
+    mgr.setDataCenterStub(MakeStub(&state));
+    const auto request = voltage ? MakeVoltageGroupReq("summary") : MakeQTotalGroupReq("summary");
+    AVCProto::GroupInfo info;
+    ASSERT_TRUE(mgr.UpsertGroup(request, &info).ok());
+    AVCProto::ListGroupsResponse list;
+    ASSERT_TRUE(mgr.ListGroups(&list, true).ok());
+    ASSERT_EQ(list.groups_size(), 1);
+    const auto& summary = list.groups(0);
+    EXPECT_EQ(summary.config().group_name(), "summary");
+    EXPECT_EQ(summary.config().has_voltage_cmd(), voltage);
+    EXPECT_EQ(summary.config().has_q_total_cmd(), !voltage);
+    EXPECT_EQ(summary.config().voltage_meas().unit(), "pu");
+    AVCProto::GroupInfo single;
+    ASSERT_TRUE(mgr.GetGroup("summary", &single, true).ok());
+    EXPECT_EQ(single.SerializeAsString(), summary.SerializeAsString());
+    EXPECT_EQ(summary.state(), info.state());
+    EXPECT_EQ(summary.default_points_size(), info.default_points_size());
+    EXPECT_EQ(summary.summary_member_count(), 2u);
+    EXPECT_TRUE(summary.config().members().empty());
+    ASSERT_TRUE(mgr.GetGroup("summary", &info).ok());
+    EXPECT_FALSE(info.has_summary_member_count());
+    EXPECT_EQ(info.config().members_size(), 2);
+    ASSERT_TRUE(mgr.ListGroups(&list).ok());
+    ASSERT_EQ(list.groups_size(), 1);
+    EXPECT_EQ(list.groups(0).SerializeAsString(), info.SerializeAsString());
+    ASSERT_TRUE(mgr.StopGroup("summary").ok());
+  }
+}
+
 // 验证：Decimal20 总无功命令经过倍率、分配、响应和 DataCenter 发布后仍保持固定 20 位文本。
 TEST(AvcGroupManagerTest, DecimalCommandRemainsExactThroughResponseAndPublishing) {
   FakeDataCenterState state;
@@ -833,6 +867,16 @@ TEST(AvcGroupManagerTest, ControlStateCommandsPublishStateAndGateTargetCommands)
   EXPECT_EQ(response.status(), DataCenterProto::COMMAND_ACCEPTED);
   EXPECT_TRUE(WaitForLatestBool(state, info.conn_id(), "AVC远方操作", false));
 
+  AVCProto::GroupInfo summary;
+  ASSERT_TRUE(mgr.GetGroup("g-control-state", &summary, true).ok());
+  EXPECT_EQ(summary.state(), AVCProto::GROUP_STATE_RUNNING);
+  EXPECT_FALSE(summary.function_enabled());
+  EXPECT_FALSE(summary.remote_enabled());
+  EXPECT_EQ(summary.conn_id(), info.conn_id());
+  EXPECT_EQ(summary.config().group_name(), "g-control-state");
+  EXPECT_EQ(summary.config().voltage_meas().unit(), "pu");
+  EXPECT_TRUE(summary.config().members().empty());
+
   DataCenterProto::ExecuteCommandRequest enableFunction;
   enableFunction.mutable_dst()->set_conn_name("g-control-state");
   enableFunction.mutable_dst()->set_tag("AVC功能投入");
@@ -842,6 +886,8 @@ TEST(AvcGroupManagerTest, ControlStateCommandsPublishStateAndGateTargetCommands)
   EXPECT_EQ(response.reason(), "AVC 当前不允许远方操作");
 
   ASSERT_TRUE(mgr.StopGroup("g-control-state").ok());
+  ASSERT_TRUE(mgr.GetGroup("g-control-state", &summary, true).ok());
+  EXPECT_EQ(summary.state(), AVCProto::GROUP_STATE_STOPPED);
 }
 
 // 验证：AVC 控制组重启或幂等启动时保留运行态控制状态并重新发布 BOOL 状态点。

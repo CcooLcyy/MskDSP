@@ -216,7 +216,17 @@ grpc::Status LinkManager::RenameLink(const ModbusTCPProto::RenameLinkRequest& re
   return fillInfoLocked(links_.at(request.new_conn_name()), out);
 }
 grpc::Status LinkManager::GetLink(const std::string& name, ModbusTCPProto::LinkInfo* out) const { if(name.empty())return {grpc::StatusCode::INVALID_ARGUMENT,"conn_name 不能为空"}; std::lock_guard lock(mu_); auto it=links_.find(name); if(it==links_.end())return notFound(name); return fillInfoLocked(it->second,out); }
-grpc::Status LinkManager::ListLinks(ModbusTCPProto::ListLinksResponse* out) const { if(!out)return {grpc::StatusCode::INVALID_ARGUMENT,"out 为空"}; std::lock_guard lock(mu_); out->Clear(); for(const auto& [_,link]:links_) fillInfoLocked(link,out->add_links()); return grpc::Status::OK; }
+grpc::Status LinkManager::ListLinks(ModbusTCPProto::ListLinksResponse* out, bool countOnly) const {
+  if (!out) return {grpc::StatusCode::INVALID_ARGUMENT, "out 为空"};
+  std::lock_guard lock(mu_);
+  out->Clear();
+  if (countOnly) {
+    out->set_total_links(links_.size());
+    return grpc::Status::OK;
+  }
+  for (const auto& [_, link] : links_) fillInfoLocked(link, out->add_links());
+  return grpc::Status::OK;
+}
 grpc::Status LinkManager::DeleteLink(const std::string& name) {
   auto s = StopLink(name);
   if (!s.ok() && s.error_code() != grpc::StatusCode::NOT_FOUND) return s;
@@ -270,7 +280,7 @@ grpc::Status LinkManager::StopLink(const std::string& name) {
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::UpsertPointTable(const ModbusTCPProto::UpsertPointTableRequest& request) {
+grpc::Status LinkManager::UpsertPointTable(const ModbusTCPProto::UpsertPointTableRequest& request, std::string* savedRevision) {
   if (request.conn_name().empty()) return {grpc::StatusCode::INVALID_ARGUMENT, "conn_name 不能为空"};
   if (request.has_template_bindings_json()) {
     if (!request.replace() || !request.has_expected_revision() || request.expected_revision() == 0) {
@@ -333,12 +343,13 @@ grpc::Status LinkManager::UpsertPointTable(const ModbusTCPProto::UpsertPointTabl
   link.pointTable = std::move(next);
   link.pointTableConfigured = !link.pointTable.Points().empty();
   link.pointTableRevision = nextRevision;
+  if (savedRevision) *savedRevision = std::to_string(nextRevision);
   link.templateBindingsJson = nextBindings;
   LOG_INFO("ModbusTCP 点表及来源保存成功，链路内功能保持停止: conn_name={}, 版本={}, 来源字节数={}", request.conn_name(), nextRevision, nextBindings.size());
   return grpc::Status::OK;
 }
 grpc::Status LinkManager::GetPointTable(
-    const std::string& name, ModbusTCPProto::PointTable* out) const {
+    const std::string& name, ModbusTCPProto::PointTable* out, const ModbusRTUProto::PointPageQuery* page) const {
   if (name.empty() || out == nullptr) {
     return {grpc::StatusCode::INVALID_ARGUMENT, "连接名或响应为空"};
   }
@@ -350,13 +361,9 @@ grpc::Status LinkManager::GetPointTable(
   out->Clear();
   out->set_conn_name(name);
   out->set_revision(it->second.pointTableRevision);
-  out->set_template_bindings_json(it->second.templateBindingsJson);
-  ModbusRTUProto::PointTable normalized;
-  it->second.pointTable.ToProto(name, &normalized);
-  for (const auto& point : normalized.points()) {
-    *out->add_points() = point;
-  }
-  return grpc::Status::OK;
+  out->mutable_page()->set_revision(std::to_string(it->second.pointTableRevision));
+  if (!page) out->set_template_bindings_json(it->second.templateBindingsJson);
+  return it->second.pointTable.ReadRows(page, out->mutable_points(), out->mutable_page());
 }
 
 grpc::Status LinkManager::executePointWrite(const Link& link,

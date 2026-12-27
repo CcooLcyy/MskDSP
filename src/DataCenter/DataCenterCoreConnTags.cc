@@ -74,6 +74,10 @@ grpc::Status DataCenterCore::UpsertConnTags(const DataCenterProto::UpsertConnTag
     table.insert(request.tags().begin(), request.tags().end());
     modified = modified || table.size() != previousSize;
   }
+  if (modified) {
+    pages_.tags.erase(request.conn_id());
+    ++pages_.revision;
+  }
   if (changed != nullptr) {
     *changed = modified;
   }
@@ -130,6 +134,8 @@ grpc::Status DataCenterCore::ReplaceConnTagsConfig(const DataCenterProto::ConnTa
     }
   }
   connTagsByKey_ = std::move(next);
+  pages_.tags.clear();
+  ++pages_.revision;
   size_t removed = 0;
   for (const auto &[key, tags] : connTagsByKey_) {
     removed += pruneRoutesRejectedByConnTags(key, tags);

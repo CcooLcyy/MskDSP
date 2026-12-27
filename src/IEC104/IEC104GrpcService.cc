@@ -225,7 +225,7 @@ grpc::Status IEC104GrpcServiceImpl::GetLink(
 
 grpc::Status IEC104GrpcServiceImpl::ListLinks(
     grpc::ServerContext *context, const IEC104Proto::Empty *, IEC104Proto::ListLinksResponse *response) {
-  auto status = readLinks(response);
+  auto status = readLinks(response, mskdsp::display::HasDisplayFlag(context, "x-msk-link-count-only"));
   if (status.ok() && context) mskdsp::display::PrepareResponse(context, *response, "IEC104.ListLinks");
   return status;
 }
@@ -244,7 +244,7 @@ grpc::Status IEC104GrpcServiceImpl::ListLinkChanges(
   return grpc::Status::OK;
 }
 
-grpc::Status IEC104GrpcServiceImpl::readLinks(IEC104Proto::ListLinksResponse *response) {
+grpc::Status IEC104GrpcServiceImpl::readLinks(IEC104Proto::ListLinksResponse *response, bool countOnly) {
   if (iec104_ == nullptr) {
     LOG_ERROR("IEC104 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -253,7 +253,7 @@ grpc::Status IEC104GrpcServiceImpl::readLinks(IEC104Proto::ListLinksResponse *re
     LOG_ERROR("IEC104 连接列表响应为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "响应为空");
   }
-  auto status = iec104_->linkManager().ListLinks(response);
+  auto status = iec104_->linkManager().ListLinks(response, countOnly);
   if (!status.ok()) {
     LOG_ERROR("IEC104 获取连接列表失败: {}", status.error_message());
   }
@@ -315,7 +315,7 @@ grpc::Status IEC104GrpcServiceImpl::StopLink(grpc::ServerContext *, const IEC104
 }
 
 grpc::Status IEC104GrpcServiceImpl::UpsertPointTable(
-    grpc::ServerContext *, const IEC104Proto::UpsertPointTableRequest *request, IEC104Proto::Empty *) {
+    grpc::ServerContext *context, const IEC104Proto::UpsertPointTableRequest *request, IEC104Proto::Empty *) {
   if (iec104_ == nullptr) {
     LOG_ERROR("IEC104 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -324,7 +324,9 @@ grpc::Status IEC104GrpcServiceImpl::UpsertPointTable(
     LOG_ERROR("IEC104 点表更新请求为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求为空");
   }
-  auto status = iec104_->linkManager().UpsertPointTable(*request);
+  std::string revision;
+  auto status = iec104_->linkManager().UpsertPointTable(*request, &revision);
+  if (status.ok() && context) context->AddInitialMetadata("x-msk-point-table-revision", revision);
   if (!status.ok()) {
     LOG_ERROR("IEC104 点表更新失败: conn_name={}, 点数={}, replace={}, 原因={}",
               request->conn_name(), request->points_size(), request->replace(), status.error_message());
@@ -345,17 +347,17 @@ grpc::Status IEC104GrpcServiceImpl::GetPointTable(
     LOG_ERROR("IEC104 点表查询请求为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
-  auto status = iec104_->linkManager().GetPointTable(request->conn_name(), response);
+  auto status = iec104_->linkManager().GetPointTable(request->conn_name(), response, request->has_page() ? &request->page() : nullptr);
   if (!status.ok()) {
     LOG_ERROR("IEC104 查询点表失败: conn_name={}, 原因={}", request->conn_name(), status.error_message());
   } else if (context) {
-    mskdsp::display::PrepareResponse(context, *response, "IEC104.GetPointTable");
+    mskdsp::display::PreparePointTableResponse(context, *response, "IEC104.GetPointTable");
   }
   return status;
 }
 
 grpc::Status IEC104GrpcServiceImpl::QuerySoe(
-    grpc::ServerContext *, const IEC104Proto::QuerySoeRequest *request, IEC104Proto::QuerySoeResponse *response) {
+    grpc::ServerContext *context, const IEC104Proto::QuerySoeRequest *request, IEC104Proto::QuerySoeResponse *response) {
   if (iec104_ == nullptr) {
     LOG_ERROR("IEC104 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -368,6 +370,7 @@ grpc::Status IEC104GrpcServiceImpl::QuerySoe(
   if (!status.ok()) {
     LOG_ERROR("IEC104 查询 SOE 历史失败: conn_name={}, 原因={}", request->conn_name(), status.error_message());
   } else {
+    mskdsp::display::PrepareResponse(context, *response, "IEC104.QuerySoe", mskdsp::display::kPointTableLimit);
     LOG_DEBUG("IEC104 查询 SOE 历史成功: conn_name={}, 返回条数={}, 总条数={}, 未确认条数={}",
               request->conn_name(),
               response->events_size(),
@@ -434,14 +437,19 @@ grpc::Status IEC104GrpcServiceImpl::SetSimulationValues(
 }
 
 grpc::Status IEC104GrpcServiceImpl::GetSimulationSnapshot(
-    grpc::ServerContext *, const IEC104Proto::SimulationRequest *request, IEC104Proto::SimulationSnapshot *response) {
+    grpc::ServerContext *context, const IEC104Proto::SimulationRequest *request, IEC104Proto::SimulationSnapshot *response) {
   if (iec104_ == nullptr) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
   }
   if (request == nullptr || response == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请求/响应为空");
   }
-  return iec104_->linkManager().GetSimulationSnapshot(request->conn_name(), response);
+  auto status = iec104_->linkManager().GetSimulationSnapshot(request->conn_name(), response,
+      request->has_selection() ? &request->selection() : nullptr);
+  if (status.ok()) {
+    mskdsp::display::PrepareResponse(context, *response, "IEC104.GetSimulationSnapshot", mskdsp::display::kPointTableLimit);
+  }
+  return status;
 }
 
 grpc::Status IEC104GrpcServiceImpl::ApplySimulationValues(

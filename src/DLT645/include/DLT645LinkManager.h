@@ -39,13 +39,14 @@ public:
   grpc::Status UpsertLink(const DLT645Proto::UpsertLinkRequest &request, DLT645Proto::LinkInfo *out);
   grpc::Status RenameLink(const std::string &oldConnName, const std::string &newConnName, DLT645Proto::LinkInfo *out);
   grpc::Status GetLink(const std::string &connName, DLT645Proto::LinkInfo *out) const;
-  grpc::Status ListLinks(DLT645Proto::ListLinksResponse *out) const;
+  grpc::Status ListLinks(DLT645Proto::ListLinksResponse *out, bool countOnly = false) const;
   grpc::Status StartLink(const std::string &connName);
   grpc::Status StopLink(const std::string &connName);
   grpc::Status DeleteLink(const std::string &connName);
-  grpc::Status UpsertPointTable(const DLT645Proto::UpsertPointTableRequest &request);
+  grpc::Status UpsertPointTable(const DLT645Proto::UpsertPointTableRequest &request, std::string *savedRevision = nullptr);
   grpc::Status AppendPointTable(const DLT645Proto::AppendPointTableRequest &request);
-  grpc::Status GetPointTable(const std::string &connName, DLT645Proto::PointTable *out) const;
+  grpc::Status GetPointTable(const std::string &connName, DLT645Proto::PointTable *out,
+                             const DLT645Proto::PointPageQuery *page = nullptr) const;
   void LoadPersistedConfig();
   void TryAutoStartReadyLinks(std::string_view trigger);
 
@@ -73,6 +74,7 @@ private:
         DLT645Proto::COMMUNICATION_STATE_UNSPECIFIED;
     std::string lastError;
     PointTable pointTable;
+    std::string pointTableRevision = mskdsp::display::NewTableRevision();
     bool pointTableConfigured = false;
     bool archiveRetrying = false;
 

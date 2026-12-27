@@ -17,6 +17,8 @@ public:
   grpc::Status RenameGroup(grpc::ServerContext *context, const CalcProto::RenameGroupRequest *request, CalcProto::CalcGroupInfo *response) override;
   grpc::Status GetGroup(grpc::ServerContext *context, const CalcProto::GetGroupRequest *request, CalcProto::CalcGroupInfo *response) override;
   grpc::Status ListGroups(grpc::ServerContext *context, const CalcProto::Empty *request, CalcProto::ListGroupsResponse *response) override;
+  grpc::Status QueryGroups(grpc::ServerContext *context, const CalcProto::QueryGroupsRequest *request,
+                           CalcProto::QueryGroupsResponse *response) override;
   grpc::Status DeleteGroup(grpc::ServerContext *context, const CalcProto::DeleteGroupRequest *request, CalcProto::Empty *response) override;
   grpc::Status StartGroup(grpc::ServerContext *context, const CalcProto::StartGroupRequest *request, CalcProto::Empty *response) override;
   grpc::Status StopGroup(grpc::ServerContext *context, const CalcProto::StopGroupRequest *request, CalcProto::Empty *response) override;

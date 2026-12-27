@@ -454,6 +454,51 @@ TEST(CalcGroupManagerTest, DestructorStopsPeriodicThreadBeforeDependenciesAreDes
   EXPECT_EQ(state.GetPublishCount(connId, "sum/result"), destroyedCount);
 }
 
+// 验证：目录只返回摘要，计算项窗口与诊断同序，旧接口仍返回完整配置，更新后旧版本失效。
+TEST(CalcGroupManagerTest, QueryGroupsReturnsOnlyTheRequestedItemsAndDiagnostics) {
+  ScopedTempDir tempDir;
+  FakeDataCenterState state;
+  GroupManager mgr("Calc", tempDir.path() / "conf/config.db");
+  mgr.setDataCenterStub(MakeStub(&state));
+  auto req = MakeAddConstGroupReq("calc-1", 10.0);
+  auto second = req.config().items(0);
+  second.set_item_name("另一个");
+  *req.mutable_config()->add_items() = second;
+  CalcProto::CalcGroupInfo info;
+  ASSERT_TRUE(mgr.UpsertGroup(req, &info).ok());
+  CalcProto::QueryGroupsRequest query;
+  CalcProto::QueryGroupsResponse page;
+  query.set_limit(1);
+  query.set_search("alc");
+  ASSERT_TRUE(mgr.QueryGroups(query, &page).ok());
+  ASSERT_EQ(page.summaries_size(), 1);
+  EXPECT_EQ(page.summaries(0).item_count(), 2u);
+  EXPECT_FALSE(page.has_group());
+  query.clear_search();
+  query.set_group_name("calc-1");
+  query.set_offset(1);
+  ASSERT_TRUE(mgr.QueryGroups(query, &page).ok());
+  EXPECT_EQ(page.total(), 2u);
+  EXPECT_EQ(page.summaries_size(), 0);
+  ASSERT_EQ(page.group().config().items_size(), 1);
+  ASSERT_EQ(page.group().items_size(), 1);
+  EXPECT_EQ(page.group().config().items(0).item_name(), "另一个");
+  EXPECT_EQ(page.group().items(0).result_tag(), "另一个/result");
+  const auto version = page.revision();
+  query.set_offset(99);
+  ASSERT_TRUE(mgr.QueryGroups(query, &page).ok());
+  EXPECT_EQ(page.group().items_size(), 0);
+  ASSERT_TRUE(mgr.GetGroup("calc-1", &info).ok());
+  ASSERT_EQ(info.config().items_size(), 2);
+  ASSERT_TRUE(mgr.StopGroup("calc-1").ok());
+  ASSERT_TRUE(mgr.RenameGroup("calc-1", "calc-2", &info).ok());
+  query.set_group_name("calc-2");
+  ASSERT_TRUE(mgr.QueryGroups(query, &page).ok());
+  EXPECT_NE(page.revision(), version);
+  query.set_limit(513);
+  EXPECT_EQ(mgr.QueryGroups(query, &page).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
 // 验证：create_only UpsertGroup 会向 DataCenter 取/建 conn_id，并在配置合法时自动启动分组功能。
 TEST(CalcGroupManagerTest, UpsertGroupCreateOnlyReturnsConnIdAndAutoStartsReadyGroup) {
   ScopedTempDir tempDir;

@@ -89,6 +89,7 @@ grpc::Status validateDecimalField(std::string_view fieldName,
 namespace ModbusRTU {
 
 grpc::Status PointTable::Upsert(const google::protobuf::RepeatedPtrField<ModbusRTUProto::Point> &points, bool replace) {
+  pageIndex_.Reset();
   if (replace) {
     byTag_.clear();
     tagByKey_.clear();
@@ -381,54 +382,82 @@ std::vector<std::string> PointTable::Tags() const {
   return tags;
 }
 
-void PointTable::ToProto(const std::string &connName, ModbusRTUProto::PointTable *out) const {
-  if (out == nullptr) {
-    return;
+namespace {
+void writePoint(const PointTable::Point &point, ModbusRTUProto::Point *dst) {
+  dst->set_tag(point.tag);
+  dst->set_function(point.function);
+  dst->set_address(point.address);
+  dst->set_type(point.type);
+  if (is16BitRegisterType(point.type)) {
+    dst->set_reg_count(point.regCount);
+    dst->set_byte_order(point.byteOrder);
+  } else if (is32BitRegisterType(point.type)) {
+    dst->set_reg_count(point.regCount);
+    dst->set_word_order(point.wordOrder);
+    dst->set_byte_order(point.byteOrder);
+  } else if (point.type == ModbusRTUProto::DATA_TYPE_BOOL &&
+             (point.bitIndex.has_value() || point.enumValue.has_value())) {
+    dst->set_reg_count(point.regCount);
+    dst->set_word_order(point.wordOrder);
+    dst->set_byte_order(point.byteOrder);
+    if (point.bitIndex.has_value()) {
+      dst->set_bit_index(point.bitIndex.value());
+    }
+    if (point.enumValue.has_value()) {
+      dst->set_enum_value(point.enumValue.value());
+    }
   }
+  const auto legacyScale = point.scale.ToDouble();
+  const auto legacyOffset = point.offset.ToDouble();
+  const auto legacyDeadband = point.deadband.ToDouble();
+  if (legacyScale.has_value()) {
+    dst->set_scale(*legacyScale);
+  }
+  if (legacyOffset.has_value()) {
+    dst->set_offset(*legacyOffset);
+  }
+  if (legacyDeadband.has_value()) {
+    dst->set_deadband(*legacyDeadband);
+  }
+  dst->set_scale_decimal(point.scale.ToFixedString());
+  dst->set_offset_decimal(point.offset.ToFixedString());
+  dst->set_deadband_decimal(point.deadband.ToFixedString());
+}
+}  // namespace
+
+void PointTable::ToProto(const std::string &connName, ModbusRTUProto::PointTable *out) const {
+  if (!out) return;
   out->Clear();
   out->set_conn_name(connName);
-  auto points = Points();
-  for (const auto &point : points) {
-    auto *dst = out->add_points();
-    dst->set_tag(point.tag);
-    dst->set_function(point.function);
-    dst->set_address(point.address);
-    dst->set_type(point.type);
-    if (is16BitRegisterType(point.type)) {
-      dst->set_reg_count(point.regCount);
-      dst->set_byte_order(point.byteOrder);
-    } else if (is32BitRegisterType(point.type)) {
-      dst->set_reg_count(point.regCount);
-      dst->set_word_order(point.wordOrder);
-      dst->set_byte_order(point.byteOrder);
-    } else if (point.type == ModbusRTUProto::DATA_TYPE_BOOL &&
-               (point.bitIndex.has_value() || point.enumValue.has_value())) {
-      dst->set_reg_count(point.regCount);
-      dst->set_word_order(point.wordOrder);
-      dst->set_byte_order(point.byteOrder);
-      if (point.bitIndex.has_value()) {
-        dst->set_bit_index(point.bitIndex.value());
-      }
-      if (point.enumValue.has_value()) {
-        dst->set_enum_value(point.enumValue.value());
-      }
-    }
-    const auto legacyScale = point.scale.ToDouble();
-    const auto legacyOffset = point.offset.ToDouble();
-    const auto legacyDeadband = point.deadband.ToDouble();
-    if (legacyScale.has_value()) {
-      dst->set_scale(*legacyScale);
-    }
-    if (legacyOffset.has_value()) {
-      dst->set_offset(*legacyOffset);
-    }
-    if (legacyDeadband.has_value()) {
-      dst->set_deadband(*legacyDeadband);
-    }
-    dst->set_scale_decimal(point.scale.ToFixedString());
-    dst->set_offset_decimal(point.offset.ToFixedString());
-    dst->set_deadband_decimal(point.deadband.ToFixedString());
+  for (const auto &tag : Tags()) writePoint(byTag_.at(tag), out->add_points());
+}
+
+grpc::Status PointTable::ReadRows(const ModbusRTUProto::PointPageQuery *query,
+                                  google::protobuf::RepeatedPtrField<ModbusRTUProto::Point> *points,
+                                  ModbusRTUProto::PointPageInfo *info) const {
+  info->set_point_count(byTag_.size());
+  if (!query) {
+    for (const auto &tag : Tags()) writePoint(byTag_.at(tag), points->Add());
+    info->set_total(byTag_.size());
+    info->set_unfiltered_total(byTag_.size());
+    return grpc::Status::OK;
   }
+  if ((query->has_function() && !ModbusRTUProto::FunctionCode_IsValid(query->function())) ||
+      (query->has_data_type() && !ModbusRTUProto::DataType_IsValid(query->data_type()))) {
+    return {grpc::StatusCode::INVALID_ARGUMENT, "Modbus 点表筛选类型无效"};
+  }
+  const auto search = mskdsp::display::PointSearchText(query->search());
+  auto matches = [&](const Point &point) {
+    return (!query->has_function() || point.function == query->function()) &&
+           (!query->has_data_type() || point.type == query->data_type()) &&
+           (mskdsp::display::PointTextContains(point.tag, search) || std::to_string(point.address).contains(search));
+  };
+  auto before = [&](const Point &left, const Point &right) {
+    if (query->sort().empty() || left.address == right.address) return left.tag < right.tag;
+    return query->sort() == "ascend" ? left.address < right.address : left.address > right.address;
+  };
+  return pageIndex_.ReadPoints(*query, byTag_, matches, before,
+      [&](const Point &point) { writePoint(point, points->Add()); }, info);
 }
 
 }  // namespace ModbusRTU

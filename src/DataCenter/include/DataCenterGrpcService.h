@@ -26,6 +26,7 @@ public:
   grpc::Status UpsertRoutes(grpc::ServerContext* context, const DataCenterProto::UpsertRoutesRequest* request, DataCenterProto::Empty* response) override;
   grpc::Status DeleteRoutes(grpc::ServerContext* context, const DataCenterProto::DeleteRoutesRequest* request, DataCenterProto::Empty* response) override;
   grpc::Status ListRoutes(grpc::ServerContext* context, const DataCenterProto::ListRoutesRequest* request, DataCenterProto::ListRoutesResponse* response) override;
+  grpc::Status QueryPage(grpc::ServerContext* context, const DataCenterProto::QueryPageRequest* request, DataCenterProto::QueryPageResponse* response) override;
 
   grpc::Status Publish(grpc::ServerContext* context, const DataCenterProto::PublishRequest* request, DataCenterProto::Empty* response) override;
   grpc::Status ExecuteCommand(grpc::ServerContext* context, const DataCenterProto::ExecuteCommandRequest* request, DataCenterProto::ExecuteCommandResponse* response) override;

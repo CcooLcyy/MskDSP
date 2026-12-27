@@ -3,11 +3,13 @@
 #include <grpcpp/support/status.h>
 #include <grpcpp/server_context.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "ControlOrchestrator.pb.h"
 #include "ControlOrchestratorDataCenterClient.h"
@@ -29,6 +31,8 @@ public:
   grpc::Status GetSequence(const std::string &name,
                            ControlOrchestratorProto::WorkflowConfig *out) const;
   grpc::Status ListSequences(ControlOrchestratorProto::ListSequencesResponse *out) const;
+  grpc::Status QuerySequences(const ControlOrchestratorProto::QuerySequencesRequest &query,
+                              ControlOrchestratorProto::QuerySequencesResponse *out) const;
   grpc::Status DeleteSequence(const std::string &name);
   grpc::Status ExecuteSequence(const ControlOrchestratorProto::ExecuteSequenceRequest &request,
                                ControlOrchestratorProto::ExecuteSequenceResponse *response,
@@ -43,6 +47,8 @@ private:
 
   mutable std::mutex mu_;
   std::unordered_map<std::string, ControlOrchestratorProto::WorkflowConfig> sequences_;
+  mutable std::vector<std::string> pageNames_;
+  uint64_t pageRevision_{1};
   std::unordered_map<std::string, std::shared_ptr<std::mutex>> sequenceLocks_;
   SequenceStore store_;
   DataCenterClient dataCenter_;

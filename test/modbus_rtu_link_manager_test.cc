@@ -3815,6 +3815,10 @@ TEST(ModbusRtuLinkManagerTest, ReportsRestoreProgressBeforePublishingCompleteLis
   ASSERT_TRUE(reader.ListLinks(&list).ok());
   ASSERT_TRUE(list.has_restore_progress());
   EXPECT_EQ(list.restore_progress().total(), 0u);
+  ASSERT_TRUE(reader.ListLinks(&list, true).ok());
+  EXPECT_TRUE(list.has_restore_progress());
+  EXPECT_TRUE(list.has_total_links());
+  EXPECT_EQ(list.total_links(), 0u);
 
   // 在同步调用中读取同一个管理器，确定性地观察每条记录开始时的快照。
   uint32_t processed = 0;
@@ -3834,6 +3838,11 @@ TEST(ModbusRtuLinkManagerTest, ReportsRestoreProgressBeforePublishingCompleteLis
   ASSERT_TRUE(reader.ListLinks(&list).ok());
   EXPECT_FALSE(list.has_restore_progress());
   EXPECT_EQ(list.links_size(), 2);
+  EXPECT_FALSE(list.has_total_links());
+  ASSERT_TRUE(reader.ListLinks(&list, true).ok());
+  EXPECT_FALSE(list.has_restore_progress());
+  EXPECT_EQ(list.total_links(), 2u);
+  EXPECT_EQ(list.links_size(), 0);
 }
 
 // 验证：持久化恢复时 DataCenter 不可用，不会把已有点表配置回写为空。

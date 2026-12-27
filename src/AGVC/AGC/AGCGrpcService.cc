@@ -3,6 +3,7 @@
 #include <grpcpp/support/status.h>
 
 #include "Logger.h"
+#include "DisplayTransport.hpp"
 #include "AGC.h"
 
 namespace AGC {
@@ -47,7 +48,7 @@ grpc::Status AGCGrpcServiceImpl::GetGroup(
 }
 
 grpc::Status AGCGrpcServiceImpl::ListGroups(
-    grpc::ServerContext*, const AGCProto::Empty*, AGCProto::ListGroupsResponse* response) {
+    grpc::ServerContext* context, const AGCProto::Empty*, AGCProto::ListGroupsResponse* response) {
   if (module_ == nullptr) {
     LOG_ERROR("AGC 服务未就绪");
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
@@ -56,11 +57,15 @@ grpc::Status AGCGrpcServiceImpl::ListGroups(
     LOG_ERROR("AGC ListGroups 响应为空");
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "响应为空");
   }
-  auto status = module_->groupManager().ListGroups(response);
+  const bool summaryOnly = mskdsp::display::HasDisplayFlag(context, "x-msk-group-summary");
+  auto status = module_->groupManager().ListGroups(response, summaryOnly);
   if (!status.ok()) {
     LOG_ERROR("AGC 获取控制组列表失败: {}", status.error_message());
+    return status;
   }
-  return status;
+  LOG_DEBUG("AGC 控制组列表响应: 摘要={}, 组数={}", summaryOnly, response->groups_size());
+  mskdsp::display::PrepareResponse(context, *response, "AGC.ListGroups");
+  return grpc::Status::OK;
 }
 
 grpc::Status AGCGrpcServiceImpl::DeleteGroup(grpc::ServerContext*, const AGCProto::DeleteGroupRequest* request, AGCProto::Empty*) {

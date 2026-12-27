@@ -1210,13 +1210,17 @@ grpc::Status LinkManager::GetFrameCapture(const std::string &connName, std::shar
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::ListLinks(IEC104Proto::ListLinksResponse *out) const {
+grpc::Status LinkManager::ListLinks(IEC104Proto::ListLinksResponse *out, bool countOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   std::lock_guard<std::mutex> lock(mu_);
   out->Clear();
   out->set_supports_communication_mode(true);
+  if (countOnly) {
+    out->set_total_links(linksByName_.size());
+    return grpc::Status::OK;
+  }
   for (const auto &[_, link] : linksByName_) {
     auto *elem = out->add_links();
     fillLinkInfoLocked(link, elem);
@@ -1594,12 +1598,13 @@ grpc::Status LinkManager::DeleteLink(const std::string &connName) {
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::UpsertPointTable(const IEC104Proto::UpsertPointTableRequest &request) {
+grpc::Status LinkManager::UpsertPointTable(const IEC104Proto::UpsertPointTableRequest &request, std::string *savedRevision) {
   auto status = validateConnName(request.conn_name());
   if (!status.ok()) {
     return status;
   }
 
+  std::lock_guard writeLock(pointTableWriteMutex_);
   uint32_t connId = 0;
   IEC104Proto::LinkConfig config;
   PointTable current;
@@ -1614,6 +1619,10 @@ grpc::Status LinkManager::UpsertPointTable(const IEC104Proto::UpsertPointTableRe
     }
     if (it->second.state == IEC104Proto::LINK_STATE_PENDING_DELETE) {
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路处于待删除状态");
+    }
+    if (request.has_expected_revision() && request.expected_revision() != it->second.pointTableRevision) {
+      LOG_WARNING("IEC104 点表版本已变化，拒绝覆盖: conn_name={}", request.conn_name());
+      return {grpc::StatusCode::ABORTED, "点表已变化，请重新读取后再保存"};
     }
     connId = it->second.connId;
     config = it->second.config;
@@ -1637,6 +1646,10 @@ grpc::Status LinkManager::UpsertPointTable(const IEC104Proto::UpsertPointTableRe
     auto it = linksByName_.find(request.conn_name());
     if (it == linksByName_.end()) {
       return makeNotFound(request.conn_name());
+    }
+    if (it->second.connId != connId ||
+        (request.has_expected_revision() && request.expected_revision() != it->second.pointTableRevision)) {
+      return {grpc::StatusCode::ABORTED, "点表更新期间连接或点表已变化，请重新读取"};
     }
     // DataCenter 调用在锁外执行，回到提交点必须再次确认尚未启动链路功能。
     // 否则新点表可能与订阅线程捕获的旧配置同时生效，泄漏旧固定值或真实值。
@@ -1669,6 +1682,8 @@ grpc::Status LinkManager::UpsertPointTable(const IEC104Proto::UpsertPointTableRe
       LOG_ERROR("IEC104 点表配置落盘失败: conn_name={}, 原因={}", request.conn_name(), status.error_message());
       return status;
     }
+    it->second.pointTableRevision = mskdsp::display::NewTableRevision();
+    if (savedRevision) *savedRevision = it->second.pointTableRevision;
     it->second.lastReportedByTag.clear();
     it->second.lastReportedSingleByTag.clear();
     it->second.simulationValues.clear();
@@ -1678,7 +1693,8 @@ grpc::Status LinkManager::UpsertPointTable(const IEC104Proto::UpsertPointTableRe
   return grpc::Status::OK;
 }
 
-grpc::Status LinkManager::GetPointTable(const std::string &connName, IEC104Proto::PointTable *out) const {
+grpc::Status LinkManager::GetPointTable(const std::string &connName, IEC104Proto::PointTable *out,
+                                       const IEC104Proto::PointPageQuery *page) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
@@ -1692,7 +1708,14 @@ grpc::Status LinkManager::GetPointTable(const std::string &connName, IEC104Proto
   if (it == linksByName_.end()) {
     return makeNotFound(connName);
   }
+  if (page) {
+    out->Clear();
+    out->set_conn_name(connName);
+    out->mutable_page()->set_revision(it->second.pointTableRevision);
+    return it->second.pointTable.ReadPage(*page, out);
+  }
   it->second.pointTable.ToProto(connName, out);
+  mskdsp::display::SetTableCounts(out->mutable_page(), out->points_size(), 0, it->second.pointTableRevision);
   return grpc::Status::OK;
 }
 
@@ -1734,11 +1757,14 @@ grpc::Status LinkManager::QuerySoe(const IEC104Proto::QuerySoeRequest &request,
     options.beforeEventSequence = request.before_event_sequence();
   }
 
+  uint32_t connId = 0;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (linksByName_.find(request.conn_name()) == linksByName_.end()) {
+    const auto link = linksByName_.find(request.conn_name());
+    if (link == linksByName_.end()) {
       return makeNotFound(request.conn_name());
     }
+    connId = link->second.connId;
   }
   if (!soeStore_) {
     return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "SOE 存储未启用");
@@ -1762,13 +1788,24 @@ grpc::Status LinkManager::QuerySoe(const IEC104Proto::QuerySoeRequest &request,
     event->set_quality(record.quality);
     event->set_acknowledged(record.acknowledged);
   }
+  // 历史读取在锁外完成，仅对返回页查当前 IOA 索引，避免上位机另取整张点表。
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto link = linksByName_.find(request.conn_name());
+    if (link == linksByName_.end() || link->second.connId != connId) {
+      return {grpc::StatusCode::ABORTED, "SOE 查询期间连接已变化，请刷新后重试"};
+    }
+    for (auto &event : *out->mutable_events()) {
+      event.set_point_tag(link->second.pointTable.TagByIoa(event.ioa()));
+    }
+  }
   out->set_has_more(queryResult.hasMore);
   if (queryResult.nextEventSequence.has_value()) {
     out->set_next_event_sequence(queryResult.nextEventSequence.value());
   }
   out->set_total_count(static_cast<uint32_t>(queryResult.totalCount));
   out->set_unacknowledged_count(static_cast<uint32_t>(queryResult.unacknowledgedCount));
-  LOG_DEBUG("IEC104 SOE 历史查询返回: conn_name={}, 返回条数={}, 总条数={}, 未确认条数={}",
+  LOG_DEBUG("IEC104 SOE 历史已关联当前点表标签: conn_name={}, 返回条数={}, 总条数={}, 未确认条数={}",
             request.conn_name(),
             out->events_size(),
             out->total_count(),

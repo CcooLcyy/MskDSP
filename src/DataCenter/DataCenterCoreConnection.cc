@@ -181,6 +181,8 @@ grpc::Status DataCenterCore::GetOrCreateConnection(const DataCenterProto::GetOrC
 
   connections_.emplace(connId, conn);
   connIdsByKey_.emplace(std::move(key), connId);
+  pages_.connectionIds.clear();
+  ++pages_.revision;
   *out = std::move(conn);
   return grpc::Status::OK;
 }

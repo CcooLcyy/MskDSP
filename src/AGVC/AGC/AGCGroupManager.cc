@@ -148,12 +148,20 @@ grpc::Status GroupManager::validateGroupConfig(const AGCProto::GroupConfig &conf
   return AGC::ValidateGroupConfig(config);
 }
 
-grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime &g, AGCProto::GroupInfo *out) const {
+grpc::Status GroupManager::fillGroupInfoLocked(const GroupRuntime &g, AGCProto::GroupInfo *out, bool summaryOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
   out->Clear();
-  *out->mutable_config() = g.config;
+  if (summaryOnly) {
+    auto *config = out->mutable_config();
+    config->set_group_name(g.config.group_name());
+    config->set_control_mode(g.config.control_mode());
+    if (g.config.has_p_cmd()) *config->mutable_p_cmd() = g.config.p_cmd();
+    out->set_summary_member_count(g.config.members_size());
+  } else {
+    *out->mutable_config() = g.config;
+  }
   // 只在返回副本补齐旧配置的默认值，保留原始持久化内容和调试配置快照。
   out->mutable_config()->set_setpoint_refresh_interval_seconds(g.config.setpoint_refresh_interval_seconds());
   out->set_supports_setpoint_refresh_interval(true);
@@ -610,7 +618,7 @@ grpc::Status GroupManager::GetGroup(const std::string &groupName, AGCProto::Grou
   return fillGroupInfoLocked(it->second, out);
 }
 
-grpc::Status GroupManager::ListGroups(AGCProto::ListGroupsResponse *out) const {
+grpc::Status GroupManager::ListGroups(AGCProto::ListGroupsResponse *out, bool summaryOnly) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
   }
@@ -618,7 +626,7 @@ grpc::Status GroupManager::ListGroups(AGCProto::ListGroupsResponse *out) const {
   out->Clear();
   for (const auto &[_, g] : groupsByName_) {
     auto *elem = out->add_groups();
-    fillGroupInfoLocked(g, elem);
+    fillGroupInfoLocked(g, elem, summaryOnly);
   }
   return grpc::Status::OK;
 }

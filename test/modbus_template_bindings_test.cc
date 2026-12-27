@@ -68,6 +68,63 @@ TEST_F(ModbusTemplateBindingsTest, ValidatesBoundedBindings) {
   EXPECT_EQ(mskdsp::ValidateTemplateBindings(boost::json::serialize(duplicate)).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
+// 验证分页过滤和地址降序覆盖整表，同址枚举按标签稳定排序，来源只随整表返回。
+TEST_F(ModbusTemplateBindingsTest, PagedRegisterReadsKeepOrderAndSkipTemplatePayload) {
+  FakeDataCenterState state;
+  ModbusRTU::LinkManager manager("ModbusRTU", path / "config.db");
+  manager.setDataCenterStub(MakeStub(&state));
+  ModbusRTUProto::LinkInfo info;
+  ASSERT_TRUE(manager.UpsertLink(linkRequest(), &info).ok());
+  ModbusRTUProto::PointTable full;
+  ASSERT_TRUE(manager.GetPointTable("template", &full).ok());
+  auto request = pointRequest(full.revision());
+  for (const auto code : {3u, 0u, 1u}) {
+    auto *point = request.add_points();
+    point->set_tag("State-" + std::to_string(code));
+    point->set_function(ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS);
+    point->set_type(ModbusRTUProto::DATA_TYPE_BOOL);
+    point->set_address(code == 1 ? 5039 : 5038);
+    point->set_enum_value(code);
+  }
+  std::string savedRevision;
+  ASSERT_TRUE(manager.UpsertPointTable(request, &savedRevision).ok());
+  ASSERT_TRUE(manager.GetPointTable("template", &full).ok());
+  EXPECT_EQ(savedRevision, full.page().revision());
+  EXPECT_EQ(full.template_bindings_json(), kBindings);
+  ModbusRTUProto::PointPageQuery query;
+  query.set_limit(1);
+  query.set_function(ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS);
+  query.set_data_type(ModbusRTUProto::DATA_TYPE_BOOL);
+  query.set_sort("descend");
+  query.set_search("STATE");
+  ModbusRTUProto::PointTable page;
+  ASSERT_TRUE(manager.GetPointTable("template", &page, &query).ok());
+  EXPECT_EQ(page.page().total(), 3u);
+  EXPECT_EQ(page.page().unfiltered_total(), 4u);
+  EXPECT_EQ(page.page().revision(), std::to_string(full.revision()));
+  EXPECT_EQ(page.revision(), full.revision());
+  EXPECT_TRUE(page.template_bindings_json().empty());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).address(), 5039u);
+  query.set_offset(1);
+  ASSERT_TRUE(manager.GetPointTable("template", &page, &query).ok());
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_TRUE(page.points(0).has_enum_value());
+  EXPECT_EQ(page.points(0).enum_value(), 0u);
+  query.set_search("5038");
+  ASSERT_TRUE(manager.GetPointTable("template", &page, &query).ok());
+  EXPECT_EQ(page.page().total(), 2u);
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).tag(), "State-3");
+  query.set_offset(0);
+  query.mutable_selection()->add_tags("State-3");
+  query.mutable_selection()->add_tags("power");
+  ASSERT_TRUE(manager.GetPointTable("template", &page, &query).ok());
+  EXPECT_EQ(page.page().total(), 1u);
+  ASSERT_EQ(page.points_size(), 1);
+  EXPECT_EQ(page.points(0).tag(), "State-3");
+}
+
 // 验证：同时提交相同预期版本的两个请求，仅一个能成功并推进一次版本。
 TEST_F(ModbusTemplateBindingsTest, ConcurrentCasAcceptsExactlyOneWriter) {
   FakeDataCenterState state;
@@ -236,6 +293,9 @@ TEST_F(ModbusTemplateBindingsTest, DataCenterFailureRestoresDiskSnapshot) {
   ModbusRTUProto::PointTablesConfig disk;
   ASSERT_TRUE(store.Load(&disk).ok());
   ASSERT_EQ(disk.point_tables_size(), 1);
+  EXPECT_FALSE(disk.point_tables(0).has_page());
+  ASSERT_EQ(before.page().revision(), std::to_string(before.revision()));
+  before.clear_page();
   EXPECT_EQ(disk.point_tables(0).SerializeAsString(), before.SerializeAsString());
 }
 

@@ -8,6 +8,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "AgcWriteRegistry.h"
@@ -25,6 +26,8 @@ public:
 
   grpc::Status UpsertConnection(const DataCenterProto::UpsertConnectionRequest &request);
   DataCenterProto::ListConnectionsResponse ListConnections() const;
+  // 调用方持有核心锁，复用排序索引并仅复制命中窗口内的行。
+  grpc::Status QueryPage(const DataCenterProto::QueryPageRequest &request, DataCenterProto::QueryPageResponse *out);
 
   // 成功时通过 changed 报告注册表或路由是否变化，首次创建空表也算变化。
   grpc::Status UpsertConnTags(const DataCenterProto::UpsertConnTagsRequest &request, bool *changed = nullptr);
@@ -113,6 +116,7 @@ private:
   bool matchesAgcDispatch(const DataCenterProto::PointUpdate &command) const;
   bool matchesAgcFeedback(const DataCenterProto::PointUpdate &sample) const;
   void cacheRoutedUpdate(DataCenterProto::PointUpdate &update);
+  DataCenterProto::PointUpdate &monitorSlot(EndpointKey dst, const DataCenterProto::PointUpdate &update);
 
   static grpc::Status validateConnKey(const DataCenterProto::ConnectionKey &key);
 
@@ -145,6 +149,31 @@ private:
   mskdsp::agc::WriteRouteSource agcWriteRoutes_;
   std::unordered_map<EndpointKey, DataCenterProto::PointUpdate, EndpointKeyHash> latestByDst_;
   std::unordered_map<EndpointKey, DataCenterProto::SourcePointUpdate, EndpointKeyHash> latestBySrc_;
+  // 路由和目的点索引只引用容器节点。重排哈希桶不移动节点，删除或替换节点后同步清空索引。
+  struct PageIndex {
+    uint64_t revision{};
+    uint64_t monitorRevision{};
+    std::vector<uint32_t> connectionIds;
+    std::unordered_map<uint32_t, std::vector<std::string>> tags;
+    std::vector<std::pair<const StableEndpointKey *, const StableEndpointKey *>> routes;
+    std::vector<const DataCenterProto::PointUpdate *> updates;
+    struct Filter {
+      std::string key;
+      uint32_t available{};
+      std::vector<size_t> positions;
+    };
+    Filter routeFilter;
+    Filter monitorFilter;
+    void invalidateTopology() {
+      ++revision;
+      connectionIds.clear();
+      tags.clear();
+      routes.clear();
+      updates.clear();
+      routeFilter = {};
+      monitorFilter = {};
+    }
+  } pages_;
   uint64_t sourceUpdateSequence_{0};
   int64_t processStartTimeMs_{nowMs()};
   std::deque<ThroughputBucket> throughputBuckets_;

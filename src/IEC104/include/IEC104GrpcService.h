@@ -45,7 +45,7 @@ private:
   grpc::Status streamFrames(grpc::ServerContext *context, grpc::ServerWriter<IEC104Proto::FrameEvent> *writer,
                             const std::shared_ptr<FrameCapture>& capture, const std::string& connName,
                             const IEC104Proto::SubscribeAllFramesRequest *all);
-  grpc::Status readLinks(IEC104Proto::ListLinksResponse *response);
+  grpc::Status readLinks(IEC104Proto::ListLinksResponse *response, bool countOnly = false);
   mskdsp::display::LinkSnapshots<IEC104Proto::LinkInfo> linkSnapshots_;
   IEC104 *iec104_{nullptr};
   std::mutex frameSubscriptionMutex_;
