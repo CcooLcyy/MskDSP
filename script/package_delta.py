@@ -9,10 +9,10 @@ import hashlib
 import io
 from pathlib import Path
 import shutil
-import struct
 import sys
 import tarfile
 import tempfile
+import tokenize
 from typing import BinaryIO, Iterator
 import zipfile
 import zlib
@@ -104,14 +104,42 @@ def compress(path: Path, size: int, payload: BinaryIO) -> list[int]:
     return lengths
 
 
+def merge_small_segments(lengths: list[int], threshold: int) -> Iterator[int]:
+    """只合并连续小段的索引，保留大段的独立边界及压缩字节。"""
+    pending = 0
+    for size in lengths:
+        if size >= threshold:
+            if pending:
+                yield pending
+                pending = 0
+            yield size
+        else:
+            pending += size
+            if pending >= threshold:
+                yield pending
+                pending = 0
+    if pending:
+        yield pending
+
+
 def indexed_header(header: bytes, lengths: list[int]) -> bytes:
     if not header.endswith(MARKER):
         raise ValueError("安装脚本头缺少载荷分界标记")
-    if len(lengths) <= MAX_SEGMENTS and all(0 < size <= MAX_SEGMENT for size in lengths):
-        index = b"# MSKDSP_DELTA_V1=" + b",".join(str(n).encode("ascii") for n in lengths) + b"\n"
-        if len(header) + len(index) <= MAX_HEADER:
-            print(f"已生成增量传输索引，共 {len(lengths)} 个压缩段，含索引脚本头 {len(header) + len(index)} 字节")
-            return header[:-len(MARKER)] + index + MARKER
+    if (len(header) < MAX_HEADER and 0 < len(lengths) <= MAX_SEGMENTS
+            and all(0 < size <= MAX_SEGMENT for size in lengths)):
+        segments = lengths
+        threshold = 4 * 1024
+        while True:
+            index = b"# MSKDSP_DELTA_V1=" + b",".join(str(n).encode("ascii") for n in segments) + b"\n"
+            if len(header) + len(index) <= MAX_HEADER:
+                print(f"已生成增量传输索引，共 {len(segments)} 个压缩段，原始 {len(lengths)} 段，"
+                      f"含索引脚本头 {len(header) + len(index)} 字节")
+                return header[:-len(MARKER)] + index + MARKER
+            # 每组不足两倍阈值，保证合并结果仍符合上位机单段大小限制。
+            if threshold * 2 > MAX_SEGMENT:
+                break
+            segments = list(merge_small_segments(lengths, threshold))
+            threshold *= 2
     print(f"压缩段或脚本头超出增量索引限制，共 {len(lengths)} 段，未加索引脚本头 {len(header)} 字节，保留全量安装包")
     return header
 
@@ -130,6 +158,18 @@ def trust_checks(path: Path) -> bytes:
     return ('\n\n'.join(parts) + '\n').encode('utf-8')
 
 
+def compact_source(source: bytes, filename: str) -> bytes:
+    """保留编码声明及行号。按 Python 词法识别注释，避免误删多行字符串中的内容。"""
+    lines = source.split(b'\n')
+    for token in tokenize.tokenize(io.BytesIO(source).readline):
+        row, column = token.start
+        if token.type == tokenize.COMMENT and row > 2 and not token.line[:column].strip():
+            lines[row - 1] = b''
+    compact = b'\n'.join(lines)
+    compile(compact, filename, 'exec')
+    return compact
+
+
 def collector_archive(directory: Path) -> bytes:
     """只收录固定程序文件。排除本机授权、临时数据和 Python 缓存。"""
     stream = io.BytesIO()
@@ -140,7 +180,7 @@ def collector_archive(directory: Path) -> bytes:
                      'provision.py', 'verified.py', 'direct.py'):
             sources['vertical_backup/' + name] = (directory / name).read_bytes()
         for target, source in sources.items():
-            compile(source, target, 'exec')
+            source = compact_source(source, target)
             # 固定时间、平台和权限，重复封装不会因工作机时区改变增量段。
             entry = zipfile.ZipInfo(target)
             entry.create_system = 3
@@ -150,47 +190,32 @@ def collector_archive(directory: Path) -> bytes:
     return stream.getvalue()
 
 
-def collector_field(archive: bytes) -> bytes:
-    """gzip FEXTRA 中仅放一个 MS 子字段。XLEN 包含子字段头，不含自身。"""
-    if not 0 < len(archive) <= MAX_COLLECTOR:
-        raise ValueError("纵密只读采集程序超过 1 MiB 限制")
-    compressed = zlib.compress(archive, level=9)
-    if len(compressed) + 4 > 0xffff:
-        raise ValueError("纵密只读采集程序压缩后超过 gzip 扩展区限制")
-    return struct.pack("<H2sH", len(compressed) + 4, b"MS", len(compressed)) + compressed
-
-
 def package(source: Path, output: Path, helper: Path) -> None:
-    helper_source = helper.read_bytes()
-    compile(helper_source, str(helper), "exec")
+    helper_source = compact_source(helper.read_bytes(), str(helper))
     header = output.read_bytes()
     placeholder = b"@@MSKDSP_NETWORKD_POLICY@@"
-    if header.count(placeholder) != 1 or not header.endswith(MARKER):
+    collector = b"@@MSKDSP_VERTICAL_BACKUP@@"
+    if header.count(placeholder) != 1 or header.count(collector) != 1 or not header.endswith(MARKER):
         sys.exit("安装器宿主机准备器嵌入位置不唯一")
-    # 释放脚本头空间，避免新增采集器挤占增量传输索引。
-    header = header.replace(placeholder, base64.b64encode(zlib.compress(helper_source, level=9)))
+    # Base85 不含引号和换行。安装脚本用带引号的文档块禁止 shell 展开。
     archive = collector_archive(Path(__file__).with_name('vertical_backup'))
-    extra = collector_field(archive)
+    if not 0 < len(archive) <= MAX_COLLECTOR:
+        raise ValueError("纵密只读采集程序超过 1 MiB 限制")
+    header = header.replace(placeholder, base64.b85encode(zlib.compress(helper_source, level=9)))
+    header = header.replace(collector, base64.b85encode(zlib.compress(archive, level=9)))
     header = header[:-len(MARKER)] + b'# MSKDSP_COLLECTOR_V1=' + hashlib.sha256(archive).hexdigest().encode() + b'\n' + MARKER
-    print(f"已记录纵密只读采集程序校验标识，gzip 扩展区 {len(extra)} 字节，不包含现场采集资料")
+    print(f"已记录纵密只读采集程序校验标识，未加索引脚本头 {len(header)} 字节，不包含现场采集资料")
     size = source.stat().st_size
     if size > MAX_ARCHIVE_BYTES:
         sys.exit(f"原始镜像 tar 大小超过 4 GiB 限制，不能发布: {size} 字节")
     # 在发布目录暂存压缩流，确定长度后写入脚本头，避免缓存整个镜像或二次压缩。
     with tempfile.TemporaryFile(dir=output.parent) as payload:
         lengths = compress(source, size, payload)
-        # 首段包含 gzip 固定头和扩展区。其余压缩字节、分段边界和镜像 CRC 均沿用原结果。
-        payload_size = payload.tell() + len(extra)
-        payload.seek(0)
-        fixed = payload.read(10)
-        if len(fixed) != 10 or fixed[:4] != b"\x1f\x8b\x08\x00":
-            raise ValueError("镜像 gzip 固定头不符合安装包要求")
-        lengths[0] += len(extra)
         header = indexed_header(header, lengths)
-        print(f"镜像 tar 原始大小: {size} 字节，gzip 载荷大小: {payload_size} 字节")
+        print(f"镜像 tar 原始大小: {size} 字节，gzip 载荷大小: {payload.tell()} 字节")
+        payload.seek(0)
         with output.open("wb") as package_file:
             package_file.write(header)
-            package_file.write(fixed[:3] + b"\x04" + fixed[4:] + extra)
             shutil.copyfileobj(payload, package_file, length=1024 * 1024)
 
 

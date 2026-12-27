@@ -561,14 +561,19 @@ ensure_log_dir() {
 prepare_host_network() {
   echo "镜像身份已验证，开始准备宿主机 networkd 策略兼容"
   # 构建时嵌入独立准备器，安装时无需依赖源码目录或运行业务镜像。
-  if ! python3 -I -c "import base64, zlib; exec(compile(zlib.decompress(base64.b64decode('@@MSKDSP_NETWORKD_POLICY@@')), '<mskdsp-networkd-policy>', 'exec'))"; then
+  if ! python3 -I - <<'PY'
+import base64, zlib
+exec(compile(zlib.decompress(base64.b85decode(b"@@MSKDSP_NETWORKD_POLICY@@")), "<mskdsp-networkd-policy>", "exec"))
+PY
+  then
     die "宿主机网络准备失败，未替换既有业务容器"
   fi
 }
 
 extract_collector() {
-  # gzip 的镜像 CRC 不覆盖扩展区。单独核实采集器，再允许加载镜像和执行宿主机准备。
-  if ! python3 -I - "$0" "${PAYLOAD_TAR}" "$1" <<'PY'
+  # 单独核实脚本内嵌的采集器，再允许加载镜像和执行宿主机准备。
+  if ! python3 -I - "$0" "$1" <<'PY'
+import base64
 import hashlib
 import io
 import sys
@@ -577,23 +582,16 @@ import zlib
 
 limit = 1024 * 1024
 marker = b"# MSKDSP_COLLECTOR_V1="
+encoded_collector = b"@@MSKDSP_VERTICAL_BACKUP@@"
 try:
     with open(sys.argv[1], "rb") as package:
         header, boundary, _ = package.read(limit).partition(b"\n__ARCHIVE_BELOW__\n")
     digests = [line[len(marker):] for line in header.splitlines() if line.startswith(marker)]
     if not boundary or len(digests) != 1:
         raise ValueError("采集程序校验标识缺失或重复")
-    with open(sys.argv[2], "rb") as payload:
-        fixed = payload.read(16)
-        if len(fixed) != 16 or fixed[:4] != b"\x1f\x8b\x08\x04" or fixed[12:14] != b"MS":
-            raise ValueError("采集程序扩展字段缺失")
-        length = int.from_bytes(fixed[14:16], "little")
-        if not length or int.from_bytes(fixed[10:12], "little") != length + 4:
-            raise ValueError("采集程序扩展字段长度异常")
-        data = payload.read(length)
     decoder = zlib.decompressobj()
-    program = decoder.decompress(data, limit + 1)
-    if (len(data) != length or not 0 < len(program) <= limit or not decoder.eof
+    program = decoder.decompress(base64.b85decode(encoded_collector), limit + 1)
+    if (not 0 < len(program) <= limit or not decoder.eof
             or decoder.unused_data or decoder.unconsumed_tail):
         raise ValueError("采集程序压缩数据不完整或超限")
     if hashlib.sha256(program).hexdigest().encode("ascii") != digests[0]:
@@ -601,7 +599,7 @@ try:
     with zipfile.ZipFile(io.BytesIO(program)) as archive:
         if archive.testzip() is not None:
             raise ValueError("采集程序归档校验失败")
-    with open(sys.argv[3], "xb") as target:
+    with open(sys.argv[2], "xb") as target:
         target.write(program)
 except (OSError, ValueError, zlib.error, zipfile.BadZipFile) as error:
     sys.exit(f"纵密只读采集程序解包失败，{error}")

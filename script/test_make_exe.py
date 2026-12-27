@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import gzip
 import bz2
 import io
+from itertools import accumulate
 import json
 import lzma
 import os
@@ -20,6 +22,8 @@ import tempfile
 import unittest
 import zipfile
 import zlib
+
+from package_delta import MARKER, indexed_header
 
 
 def bash_path(path: Path) -> str:
@@ -313,7 +317,7 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
             if payload_fault == "raw":
                 payload = self.payload.read_bytes()
             else:
-                # 在成品上制造损坏，保留真实扩展区，确保 CRC、多成员和截断断言各自有效。
+                # 在成品上制造损坏，确保 CRC、多成员和截断断言各自有效。
                 payload = bytearray(payload)
                 if payload_fault == "crc":
                     payload[-8] ^= 1
@@ -325,26 +329,16 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
                     payload.extend(b"trailing")
                 elif payload_fault == "trailing_zero":
                     payload.extend(b"\0")
-                elif payload_fault == "collector_id":
-                    payload[12:14] = b"ZZ"
-                elif payload_fault == "collector_length":
-                    payload[14] ^= 1
-                elif payload_fault == "collector_data":
-                    payload[16] ^= 1
                 elif payload_fault == "collector_sha":
                     marker = b"\n# MSKDSP_COLLECTOR_V1="
                     start = header.index(marker) + len(marker)
                     header = header[:start] + b"0" * 64 + header[start + 64:]
-                elif payload_fault in ("collector_trailing", "collector_oversized", "collector_missing"):
-                    end = 12 + int.from_bytes(payload[10:12], "little")
-                    if payload_fault == "collector_missing":
-                        payload[3] = 0
-                        del payload[10:end]
-                    else:
-                        data = (payload[16:end] + b"extra" if payload_fault == "collector_trailing"
-                                else zlib.compress(b"A" * (1024 * 1024 + 1)))
-                        payload[10:end] = ((len(data) + 4).to_bytes(2, "little") + b"MS"
-                                           + len(data).to_bytes(2, "little") + data)
+                elif payload_fault in ("collector_trailing", "collector_oversized", "collector_data"):
+                    encoded = self.collector_encoded(header)
+                    data = {"collector_trailing": base64.b85decode(encoded) + b"extra",
+                            "collector_oversized": zlib.compress(b"A" * (1024 * 1024 + 1)),
+                            "collector_data": b"invalid"}[payload_fault]
+                    header = header.replace(encoded, base64.b85encode(data), 1)
                 else:
                     raise ValueError(payload_fault)
             package.write_bytes(header + b"\n__ARCHIVE_BELOW__\n" + payload)
@@ -400,60 +394,46 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
                 header = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[0]
                 marks = [line for line in header.splitlines() if line.startswith(b"# MSKDSP_COLLECTOR_V1=")]
                 self.assertEqual(len(marks), 1)
-                payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[1]
-                collector, end = self.collector_extension(payload)
-                self.assertGreater(len(self.indexed_segments()[0]), end)
+                self.indexed_segments()
+                collector = zlib.decompress(base64.b85decode(self.collector_encoded(header)))
                 self.assertEqual(marks[0].split(b"=", 1)[1], hashlib.sha256(collector).hexdigest().encode())
                 with zipfile.ZipFile(io.BytesIO(collector)) as archive:
                     self.assertIn("vertical_backup/direct.py", archive.namelist())
                     self.assertIsNone(archive.testzip())
 
-    def collector_extension(self, payload: bytes) -> tuple[bytes, int]:
-        self.assertEqual(payload[:4], b"\x1f\x8b\x08\x04", "gzip 只允许扩展字段，不得记录文件名")
-        end = 12 + int.from_bytes(payload[10:12], "little")
-        self.assertEqual(payload[12:14], b"MS")
-        self.assertEqual(end, 16 + int.from_bytes(payload[14:16], "little"))
-        decoder = zlib.decompressobj()
-        program = decoder.decompress(payload[16:end], 1024 * 1024 + 1)
-        self.assertTrue(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail)
-        self.assertTrue(0 < len(program) <= 1024 * 1024)
-        return program, end
+    def collector_encoded(self, header: bytes) -> bytes:
+        marker = b'\nencoded_collector = b"'
+        self.assertEqual(header.count(marker), 1)
+        return header.split(marker)[1].split(b'"', 1)[0]
 
-    # 采集器大于流式 tar 读缓冲区时，也要能读取完整镜像并给实际分段索引留出空间。
+    # 仅删除独立注释，保留多行字符串、编码声明、行号和真实程序，旧宿主机仍能读取载荷。
     def test_large_collector_does_not_displace_delta_index(self):
         module = self.root / "script" / "vertical_backup" / "direct.py"
-        source = b"# " + hashlib.shake_256(b"collector-fixture").hexdigest(32000).encode("ascii") + b"\n"
-        module.write_bytes(source)
+        literal = hashlib.shake_256(b"collector-fixture").hexdigest(21000).encode("ascii")
+        source = b'# coding: utf-8\n# keep\n\nvalue = """\n# literal\n' + literal + b'"""  # inline\n'
+        module.write_bytes(source.replace(b"\n\n", b"\n# " + literal[::-1] + b"\n"))
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        first = self.indexed_segments()[0]
-        program, end = self.collector_extension(first)
-        self.assertGreater(end, 32 * 1024)
+        self.indexed_segments()
+        header = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[0]
+        program = zlib.decompress(base64.b85decode(self.collector_encoded(header)))
         with zipfile.ZipFile(io.BytesIO(program)) as archive:
             self.assertEqual(archive.read("vertical_backup/direct.py"), source)
 
-    # 扩展区和原始采集程序各有上限，封装超限必须清理未完成的输出。
+    # 采集程序封装超限必须清理未完成的输出。
     def test_collector_limits_reject_incomplete_packages(self):
         module = self.root / "script" / "vertical_backup" / "direct.py"
-        for data, message in (
-            (hashlib.shake_256(b"oversized-field").hexdigest(80000).encode("ascii"), "超过 gzip 扩展区限制"),
-            (b"A" * (1024 * 1024), "超过 1 MiB 限制"),
-        ):
-            with self.subTest(limit=message):
-                module.write_bytes(b"# " + data + b"\n")
-                result = self.run_installer(build_only=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
-                self.assertFalse((self.root / "images" / "mskdsp-test").exists())
+        module.write_bytes(b"data = '" + b"A" * (1024 * 1024) + b"'\n")
+        result = self.run_installer(build_only=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("超过 1 MiB 限制", result.stderr)
+        self.assertFalse((self.root / "images" / "mskdsp-test").exists())
 
-    # 扩展区位于镜像数据 CRC 覆盖范围之外，必须独立拒绝损坏，不能执行任何宿主机操作。
+    # 采集程序独立于镜像载荷，校验失败时不能执行任何宿主机操作。
     def test_bad_collector_is_rejected_before_docker_and_preflight(self):
         for fault, reason in (
-            ("collector_id", "采集程序扩展字段缺失"),
-            ("collector_length", "采集程序扩展字段长度异常"),
             ("collector_data", "纵密只读采集程序解包失败"),
             ("collector_sha", "采集程序摘要与安装包不符"),
-            ("collector_missing", "采集程序扩展字段缺失"),
             ("collector_trailing", "采集程序压缩数据不完整或超限"),
             ("collector_oversized", "采集程序压缩数据不完整或超限"),
         ):
@@ -698,6 +678,27 @@ command -p mv "$@"
                 self.assertNotIn(b"# MSKDSP_DELTA_V1=", header)
                 self.assertEqual(gzip.decompress(payload), self.payload.read_bytes())
 
+    # 大量小段撑满脚本头时只合并原有边界，大文件仍可单独复用。
+    def test_delta_index_compacts_only_when_needed(self) -> None:
+        large = 512 * 1024
+        lengths = ([125, 240] * 11 + [large]) * 100
+        for padding in (0, 64000):
+            with self.subTest(padding=padding):
+                header = b"#" + b"x" * padding + b"\n" + MARKER
+                indexed = indexed_header(header, lengths)
+                self.assertLessEqual(len(indexed), 65536)
+                self.assertTrue(indexed.endswith(MARKER))
+                line = indexed.splitlines()[-2]
+                self.assertTrue(line.startswith(b"# MSKDSP_DELTA_V1="))
+                merged = [int(n) for n in line.split(b"=")[1].split(b",")]
+                self.assertEqual(sum(merged), sum(lengths))
+                self.assertTrue(set(accumulate(merged)) <= set(accumulate(lengths)))
+                self.assertEqual(merged.count(large), lengths.count(large))
+                if padding:
+                    self.assertLess(len(merged), len(lengths))
+                else:
+                    self.assertEqual(merged, lengths)
+
     # 发布仅压缩归档载荷，关闭 gzip 文件名和时间戳，Docker 完整还原原始 tar。
     def test_generated_payload_is_reproducible_gzip(self) -> None:
         result = self.run_installer()
@@ -705,14 +706,13 @@ command -p mv "$@"
         self.indexed_segments()
         payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[1]
         self.assertEqual(payload[:3], b"\x1f\x8b\x08")
-        _, end = self.collector_extension(payload)
+        self.assertEqual(payload[3], 0, "gzip 不能包含扩展区或原始文件名")
         self.assertEqual(payload[4:8], b"\0" * 4, "gzip 不能记录时间戳")
         self.assertEqual(gzip.decompress(payload), self.payload.read_bytes())
         expected = io.BytesIO()
         with gzip.GzipFile(filename="", fileobj=expected, mode="wb", compresslevel=6, mtime=0) as archive:
             archive.write(self.payload.read_bytes())
-        # 只有 FEXTRA 标志和扩展区可以变化，原 gzip 头其余字节、压缩数据及尾部均逐字节比较。
-        self.assertEqual(payload[:3] + b"\0" + payload[4:10] + payload[end:], expected.getvalue())
+        self.assertEqual(payload, expected.getvalue())
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertTrue(state["loaded_gzip"])
         self.assertEqual(state["load_input_name"], "image.tar.gz")
