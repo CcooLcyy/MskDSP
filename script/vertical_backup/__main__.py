@@ -56,11 +56,11 @@ def main():
             logging.info('未发现需要解除的认证暂停，未更改本机资料')
     elif command == 'provision-status':
         print(system.provision_status())
-    elif command == 'sync-verified':
+    elif command in ('sync-verified', 'sync-direct'):
         if not stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode):
             print('stale')
             return
-        print(verified.receive(system, sys.stdin.buffer), flush=True)
+        print(verified.receive(system, sys.stdin.buffer, direct_mode=command == 'sync-direct'), flush=True)
     elif command == 'provision':
         if not stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode):
             raise PermissionError('自动准备仅接受部署管道')

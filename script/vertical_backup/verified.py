@@ -16,15 +16,13 @@ import time
 
 from update.lower_update_task import require_no_acl
 
-from . import protocol
+from . import direct, protocol
+from .direct import MAX_AHEAD_MS, MAX_VERSION, ROLES
 from .host import MAX_BOUND_AUTH, atomic_write, unique_object
 from .protocol import require
 
 
-ROLES = ('administrator', 'operator')
 MAX_PACKET = 4096
-MAX_VERSION = (1 << 64) - 1
-MAX_AHEAD_MS = 5 * 60 * 1000  # 最多允许一个定时采集周期的时钟偏差。
 LOG = logging.getLogger(__name__)
 
 
@@ -151,31 +149,40 @@ def _previous(document, identity):
     if 'verified' not in document:
         return None
     saved = document['verified']
-    require(isinstance(saved, dict) and set(saved) == {'record', 'pause', 'binding'})
+    require(isinstance(saved, dict) and set(saved) in (
+        {'record', 'pause', 'binding'}, {'record', 'pause', 'binding', 'direct'}))
     require(isinstance(saved['binding'], str) and re.fullmatch(r'[0-9a-f]{64}', saved['binding']))
     _validate(saved['record'], identity, config)
+    if 'direct' in saved:
+        direct.validate_saved(saved['direct'], config, saved['record'])
     pause = saved['pause']
     if pause is not None:
         require(isinstance(pause, dict) and set(pause) == {'marker', 'generation', *ROLES})
-        marker = pause['marker']
-        require(isinstance(marker, list) and len(marker) == 4 and all(type(n) is int and n >= 0 for n in marker))
+        direct.validate_marker(pause['marker'])
         require(all(type(pause[k]) is int and 0 <= pause[k] <= MAX_VERSION for k in ('generation', *ROLES)))
     return saved
 
 
 def _eligible(saved, marker):
-    record = saved['record']
-    if max(record[role]['verified_at_ms'] for role in ROLES) * 1_000_000 > time.time_ns():
-        return False
-    if marker is None:
-        return True
-    pause = saved['pause']
-    if not pause or marker != pause['marker'] or record['generation'] < pause['generation']:
-        return False
-    # DSP 时钟稍慢可能使先前登录也晚于本机暂停时间，故两个角色还必须各自超过暂停前版本。
-    return all(record[role]['verified_at_ms'] * 1_000_000 > marker[2]
-               and (record['generation'] > pause['generation'] or record[role]['revision'] > pause[role])
-               for role in ROLES)
+    now = time.time_ns()
+    for role in ROLES:
+        account = direct.effective(saved, role)
+        if account is None or ('direct' in saved and not account['verified_at_ms']):
+            return False
+        when = account['verified_at_ms'] * 1_000_000
+        if when > now:
+            return False
+        if marker is None:
+            continue
+        # DSP 时钟稍慢时，仅比较毫秒时间会错误地放行旧登录。每个角色必须对应同一次暂停。
+        if when <= marker[2]:
+            return False
+        if 'marker' in account:
+            if account['marker'] != marker:
+                return False
+        elif not direct.platform_confirmed_after_pause(saved, marker, role):
+            return False
+    return True
 
 
 def credentials(system, document, recovering):
@@ -189,11 +196,11 @@ def credentials(system, document, recovering):
         require((not recovering or marker is not None) and _eligible(saved, marker))
         config = dict(document['authorization'])
         for role in ROLES:
-            account = record[role]
+            account = direct.effective(saved, role)
             if account['verified_at_ms']:
                 config[role] = {name: account[name] for name in ('username', 'login_digest')}
             else:
-                require(record['generation'] == 1 and account['revision'] == 0)
+                require('direct' not in saved and record['generation'] == 1 and account['revision'] == 0)
         return config
     except (KeyError, OSError, ValueError, TypeError, Paused, Pending):
         raise protocol.Unauthorized() from None
@@ -249,7 +256,7 @@ def _merge(registration, document, marker, record):
                 require(new['verified_at_ms'] >= old['verified_at_ms'])
         if record == previous:
             # 令牌轮换后可确认原有同设备资料，原状态重放不为新的拒绝创建放行条件。
-            return {**saved, 'binding': registration.binding}
+            return direct.reconcile(saved, {**saved, 'binding': registration.binding})
     pause = None
     if marker:
         if saved and saved['pause'] and saved['pause']['marker'] == marker:
@@ -258,10 +265,10 @@ def _merge(registration, document, marker, record):
             # 首次收到新状态时固定旧版本。分角色更新期间不能把先更新的角色算入下限。
             pause = {'marker': marker, 'generation': previous['generation'] if previous else 0}
             pause.update({role: previous[role]['revision'] if previous else 0 for role in ROLES})
-    return {'record': record, 'pause': pause, 'binding': registration.binding}
+    return direct.reconcile(saved, {'record': record, 'pause': pause, 'binding': registration.binding})
 
 
-def _receive(system, stream, pins):
+def _receive(system, stream, pins, direct_mode):
     with system.lock(timeout=2):
         initial = _target(system)
         registration, first, _, auth_stamp = initial
@@ -274,7 +281,8 @@ def _receive(system, stream, pins):
     # 证书只校验一次，发布前严格核对原有自动资料未改变。
     protocol.tls_context(first['authorization'])
     # 不持锁等待上位机发送资料，防止中途断开或迟迟未发送影响前台和后台。
-    print('MSKDSP_VERIFIED_READY_V1', registration.device_id, sep='\n', flush=True)
+    ready = 'MSKDSP_DIRECT_READY_V1' if direct_mode else 'MSKDSP_VERIFIED_READY_V1'
+    print(ready, registration.device_id, sep='\n', flush=True)
     raw = stream.read(MAX_PACKET + 1)
     require(len(raw) <= MAX_PACKET and raw.endswith(b'\n') and raw.count(b'\n') == 1 and b'\r' not in raw)
     record = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
@@ -282,7 +290,8 @@ def _receive(system, stream, pins):
         snapshot = _target(system)
         require(snapshot == initial)
         current, document, marker, _ = snapshot
-        updated = _merge(current, document, marker, record)
+        merge = direct.merge if direct_mode else _merge
+        updated = merge(current, document, marker, record)
         if updated != document.get('verified'):
             payload = json.dumps({**document, 'verified': updated}, separators=(',', ':')).encode('ascii')
             require(len(payload) <= MAX_BOUND_AUTH)
@@ -291,21 +300,26 @@ def _receive(system, stream, pins):
                 require(_target(system) == snapshot)
 
             atomic_write(system.authorization, payload, before_publish=recheck)
+        if direct_mode:
+            # 分角色确认以落盘后的资料为准。保持原暂停文件，真正采集仍须通过维护锁。
+            actual, stored, blocked, _ = _target(system)
+            require(actual == current and stored == {**document, 'verified': updated} and blocked == marker)
+            return 'applied' if _eligible(updated, marker) else 'stored'
         if (record['generation'] > 1 and all(record[role]['revision'] == 0 for role in ROLES)
                 and updated['record'] == record):
             # 等锁、等首次验证和明确停用不能共用回执。重放也须确认同一绑定已持久化。
             actual, stored, _, _ = _target(system)
             require(actual == current and stored.get('verified') == updated)
             return 'disabled'
-        if not all(updated['record'][role]['verified_at_ms'] for role in ROLES) or not _eligible(updated, marker):
+        if not _eligible(updated, marker) or not all(direct.effective(updated, r)['verified_at_ms'] for r in ROLES):
             return 'pending'
         return 'applied'
 
 
-def receive(system, stream):
+def receive(system, stream, *, direct_mode=False):
     try:
         with ExitStack() as pins:
-            state = _receive(system, stream, pins)
+            state = _receive(system, stream, pins, direct_mode)
     except (BlockingIOError, Pending):
         state = 'pending'
     except Paused:
@@ -313,5 +327,8 @@ def receive(system, stream):
     except Exception:
         # 丢弃解析、文件和证书异常，不回传账号、设备令牌、报文、资料路径或异常文字。
         state = 'stale'
-    LOG.debug('纵密采集角色状态同步结束，结果=%s，未触发装置登录', state)
+    if direct_mode:
+        LOG.debug('纵密采集直连验证资料同步结束，结果=%s，未触发装置登录', state)
+    else:
+        LOG.debug('纵密采集角色状态同步结束，结果=%s，未触发装置登录', state)
     return state

@@ -437,12 +437,15 @@ class HostTest(unittest.TestCase):
             self.assertIn('vertical_backup/provision.py', archive.namelist())
             self.assertIn('vertical_backup/activity.py', archive.namelist())
             self.assertIn('vertical_backup/verified.py', archive.namelist())
+            self.assertIn('vertical_backup/direct.py', archive.namelist())
+            self.assertIn(b'sync-direct', archive.read('__main__.py'))
             self.assertTrue(all(name.endswith('.py') for name in archive.namelist()))
         # 仅导入构建产物，不能在 CI 主机安装服务或连接实际装置。
         path = self.root / 'collector.pyz'
         path.write_bytes(payload)
         subprocess.run([sys.executable, '-I', '-c',
-                        'import sys; sys.path.insert(0,sys.argv[1]); from vertical_backup import service, host, install',
+                        'import sys; sys.path.insert(0,sys.argv[1]); '
+                        'from vertical_backup import service, host, install, verified, direct',
                         str(path)], check=True, timeout=10)
 
     def test_trusted_system_ancestors_do_not_relax_authorization_or_shared_roots(self):
@@ -589,14 +592,237 @@ class HostTest(unittest.TestCase):
         return {'device_id': 'fixture-dsp', 'generation': generation,
                 'administrator': account('fixture1', admin, 'C'), 'operator': account('fixture2', operator, 'D')}
 
-    def sync_roles(self, state, expected, handshake=True):
+    def sync_roles(self, state, expected, handshake=True, *, direct=False):
         raw = state if isinstance(state, bytes) else service.encode(state) + b'\n'
         with mock.patch.object(install, 'request_collection') as schedule, \
                 mock.patch.object(protocol, 'connection') as connect:
-            response = self.run_provision(raw, 'sync-verified')
-        self.assertEqual(response, (self.ready if handshake else '') + expected + '\n')
+            response = self.run_provision(raw, 'sync-direct' if direct else 'sync-verified')
+        ready = 'MSKDSP_DIRECT_READY_V1\nfixture-dsp\n' if direct else self.ready
+        self.assertEqual(response, (ready if handshake else '') + expected + '\n')
         schedule.assert_not_called()
         connect.assert_not_called()
+
+    def direct_state(self, role='administrator', serial=1, *, generation=1, base=0, code=None):
+        account = self.role_state()[role]
+        del account['revision']
+        account.update(id=f"{serial * 2 + int(role == 'operator'):032x}", base_revision=base,
+                       verified_at_ms=self.verified_at + serial)
+        if code:
+            account['login_digest'] = code * 64
+        return {'device_id': 'fixture-dsp', 'registration_revision': self.registration['revision'],
+                'generation': generation, 'administrator': None, 'operator': None, role: account}
+
+    def sync_direct(self, state, expected, handshake=True):
+        self.sync_roles(state, expected, handshake, direct=True)
+
+    def test_direct_first_role_is_durable_without_platform_or_fallback_to_deployed_password(self):
+        self.managed_fixture()
+        self.output.write_bytes(b'previous')
+        first = self.direct_state('operator')
+        with self.host.lock(), mock.patch.object(host, 'monotonic', side_effect=[0, 3]):
+            self.sync_direct(first, 'pending', False)
+        with self.assertLogs(level='DEBUG') as logs:
+            self.sync_direct(first, 'stored')
+            saved = self.host.authorization.stat()
+            self.sync_direct(first, 'stored')
+            self.assertTrue(os.path.samestat(saved, self.host.authorization.stat()))
+            self.assertEqual(stat.S_IMODE(saved.st_mode), 0o600)
+            with self.assertRaises(protocol.Unauthorized):
+                self.host.credentials()
+            self.sync_direct(self.direct_state(), 'applied')
+        current = self.host.credentials()
+        self.assertEqual(current['administrator']['login_digest'], 'C' * 64)
+        self.assertEqual(current['operator']['login_digest'], 'D' * 64)
+        self.assertEqual(current['tls'], self.managed['tls'])
+        self.assertEqual(self.output.read_bytes(), b'previous')
+        self.assertFalse(self.good.exists())
+        for value in ('fixture1', 'fixture2', 'C' * 64, 'D' * 64, first['operator']['id']):
+            self.assertNotIn(value, ''.join(logs.output))
+        self.assertNotIn(self.registration['device_token'].encode(), self.host.authorization.read_bytes())
+
+    def test_direct_resume_requires_new_logins_after_each_pause_and_waits_for_foreground_exit(self):
+        self.managed_fixture()
+        def read_only(_config, _context, gate, _check):
+            gate(True)
+            gate(False)
+            return TABLES, {}
+        for serial, reason in enumerate(('authentication_failed', 'credentials_rejected'), start=1):
+            self.host.gate(True, reason)
+            marker = self.host.blocked
+            # 模拟 DSP 时钟偏慢。上一轮登录时间也晚于本次标记，不能只看毫秒时间。
+            at = (self.verified_at - 1000) * 1_000_000
+            os.utime(marker, ns=(at, at))
+            original = marker.stat()
+            if serial == 1:
+                # 原有自动资料无 verified，更新收包程序不能重装身份或删除旧版暂停。
+                before = self.host.authorization.read_bytes()
+                self.assertNotIn('verified', json.loads(before))
+                install.deploy(self.host, b'update', mock.Mock())
+                self.assertEqual(self.host.authorization.read_bytes(), before)
+                self.assertTrue(os.path.samestat(original, marker.stat()))
+            with mock.patch.object(protocol, 'collect', side_effect=read_only) as collect:
+                if serial > 1:
+                    self.sync_direct(self.direct_state('operator', serial - 1), 'stored')
+                self.sync_direct(self.direct_state(serial=serial), 'stored')
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                with self.maintenance_file('lock').open('rb') as foreground:
+                    fcntl.flock(foreground, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    self.sync_direct(self.direct_state('operator', serial), 'applied')
+                    self.assertEqual(service.collect_once(self.host)['device_state'], 'busy')
+                    self.assertTrue(os.path.samestat(original, marker.stat()))
+                    collect.assert_not_called()
+                self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+                self.assertFalse(marker.exists())
+                collect.assert_called_once()
+
+    def test_direct_rejection_is_not_cleared_by_same_login_platform_echo_or_repeat(self):
+        self.managed_fixture()
+        first = self.direct_state()
+        second = self.direct_state('operator')
+        self.sync_direct(first, 'stored')
+        self.sync_direct(second, 'applied')
+        with mock.patch.object(protocol, 'collect', side_effect=protocol.CredentialsRejected()) as collect:
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            at = (self.verified_at - 1000) * 1_000_000
+            os.utime(self.host.blocked, ns=(at, at))
+            self.sync_direct(first, 'stored')
+            self.sync_direct(second, 'stored')
+            # 后到的两条平台回执，分别为平台截短的时间和原始时间。
+            echo = self.role_state()
+            echo['operator']['verified_at_ms'] += 1
+            self.sync_roles(echo, 'pending')
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+            collect.assert_called_once()
+        self.sync_direct(self.direct_state(serial=2, base=1), 'stored')
+        self.sync_direct(self.direct_state('operator', 2, base=1), 'applied')
+
+    def test_direct_platform_first_or_missing_ack_does_not_undo_a_newer_login(self):
+        self.managed_fixture()
+        self.host.gate(True, 'authentication_failed')
+        at = (self.verified_at - 1000) * 1_000_000
+        os.utime(self.host.blocked, ns=(at, at))
+        first = self.role_state(operator=0)
+        first['administrator']['verified_at_ms'] += 1
+        self.sync_roles(first, 'pending')
+        self.sync_direct(self.direct_state(), 'stored')
+        # 同一角色再次成功登录，即使平台未应答也立即使用最新直连认证值。
+        changed = self.direct_state(serial=2, base=1, code='E')
+        self.sync_direct(changed, 'stored')
+        self.sync_roles(first, 'pending')
+        self.sync_direct(self.direct_state('operator', 3), 'applied')
+        self.assertEqual(self.host.credentials()['administrator']['login_digest'], 'E' * 64)
+        delayed = self.role_state(admin=2)
+        delayed['administrator'].update(verified_at_ms=self.verified_at + 1, login_digest='E' * 64)
+        delayed['operator']['verified_at_ms'] += 3
+        self.sync_roles(delayed, 'applied')
+        self.sync_direct(changed, 'applied')
+        self.sync_direct(self.direct_state(), 'stale')
+        self.assertEqual(self.host.credentials()['administrator']['login_digest'], 'E' * 64)
+        self.assertEqual(self.host.credentials()['operator']['login_digest'], 'D' * 64)
+
+    def test_direct_waits_for_both_times_and_rejects_login_at_the_pause_boundary(self):
+        self.managed_fixture()
+        self.host.gate(True, 'credentials_rejected')
+        at = (self.verified_at + 1) * 1_000_000
+        os.utime(self.host.blocked, ns=(at, at))
+        first = self.direct_state()
+        first['operator'] = self.direct_state('operator', 2)['operator']
+        self.sync_direct(first, 'stored')
+        with self.assertRaises(protocol.Unauthorized):
+            self.host.credentials()
+        with mock.patch.object(verified.time, 'time_ns', return_value=at + 1_000_000) as clock:
+            updated = self.direct_state(serial=300_002)
+            self.sync_direct(updated, 'stored')
+            clock.return_value += 300_000 * 1_000_000 - 1
+            with self.assertRaises(protocol.Unauthorized):
+                self.host.credentials()
+            clock.return_value += 1
+            self.assertEqual(self.host.credentials()['operator']['login_digest'], 'D' * 64)
+            self.sync_direct(updated, 'applied')
+
+    def test_direct_platform_watermarks_and_reset_remain_independent(self):
+        self.managed_fixture()
+        self.sync_roles(self.role_state(admin=4, operator=4), 'applied')
+        self.sync_direct(self.direct_state(serial=20, code='E'), 'applied')
+        late = self.role_state(admin=5, operator=4)
+        late['administrator']['verified_at_ms'] += 5
+        self.sync_roles(late, 'applied')
+        self.assertEqual(self.host.credentials()['administrator']['login_digest'], 'E' * 64)
+        self.sync_roles(self.role_state(admin=-6, operator=4), 'pending')
+        self.sync_direct(self.direct_state(serial=25, base=5), 'stale')
+        with self.assertRaises(protocol.Unauthorized):
+            self.host.credentials()
+        self.sync_direct(self.direct_state(serial=30, base=6), 'applied')
+        newer = self.role_state(admin=7, operator=4)
+        newer['administrator'].update(verified_at_ms=self.verified_at + 40, login_digest='F' * 64)
+        self.sync_roles(newer, 'applied')
+        self.assertEqual(self.host.credentials()['administrator']['login_digest'], 'F' * 64)
+        self.sync_direct(self.direct_state(serial=30, base=6), 'stale')
+        reset = self.role_state(generation=2, admin=0, operator=0)
+        self.sync_roles(reset, 'disabled')
+        self.sync_direct(self.direct_state(serial=50, base=7), 'stale')
+        self.sync_direct(self.direct_state(serial=60, generation=2), 'stored')
+        with self.assertRaises(protocol.Unauthorized):
+            self.host.credentials()
+        self.sync_direct(self.direct_state('operator', 70, generation=2), 'applied')
+        self.sync_roles(reset, 'stale')
+        self.assertEqual(self.host.credentials()['operator']['login_digest'], 'D' * 64)
+
+    def test_direct_uses_exact_ssh_target_and_rechecks_before_writing(self):
+        self.managed_fixture()
+        original = self.host.authorization.read_bytes()
+        first = self.direct_state()
+        stream = mock.Mock()
+        def replace_registration(_limit):
+            self.assertEqual(response.getvalue(), 'MSKDSP_DIRECT_READY_V1\nfixture-dsp\n')
+            with self.host.lock():
+                host.atomic_write(self.platform, service.encode(self.registration))
+            return service.encode(first) + b'\n'
+        with mock.patch.object(sys, 'stdout', io.StringIO()) as response:
+            stream.read.side_effect = replace_registration
+            self.assertEqual(verified.receive(self.host, stream, direct_mode=True), 'stale')
+        self.assertEqual(self.host.authorization.read_bytes(), original)
+        with mock.patch.object(verified, 'atomic_write'):
+            self.sync_direct(first, 'stale')
+        self.sync_direct(first, 'stored')
+        self.sync_direct(self.direct_state('operator'), 'applied')
+        self.registration.update(device_token='another-binding', revision=2)
+        host.atomic_write(self.platform, service.encode(self.registration))
+        self.sync_direct(first, 'stale')
+        self.sync_direct(self.direct_state(serial=2), 'stored')
+        with self.assertRaises(protocol.Unauthorized):
+            self.host.credentials()
+        self.sync_direct(self.direct_state('operator', 2), 'applied')
+
+    def test_direct_rejects_ambiguous_messages_and_preserves_all_protected_pauses(self):
+        self.managed_fixture()
+        state = self.direct_state()
+        self.sync_direct(state, 'stored')
+        saved = self.host.authorization.read_bytes()
+        raw = service.encode(state)
+        for packet in (dict(state, administrator=None), dict(state, device_id='other'), dict(state, generation=True),
+                       dict(state, registration_revision=True), dict(state, registration_revision=2),
+                       dict(state, operator=state['administrator']), dict(state, extra=True), raw, raw + b'\n{}\n',
+                       b'{"device_id":"dup",' + raw[1:] + b'\n', self.direct_state(serial=0)):
+            self.sync_direct(packet, 'stale')
+        for field, value in (('id', 'A' * 32), ('id', 'b' * 31), ('login_digest', 'a' * 64), ('username', 'wrong'),
+                             ('base_revision', True), ('base_revision', 2**64), ('base_revision', 1),
+                             ('verified_at_ms', 0),
+                             ('verified_at_ms', time.time_ns() // 1_000_000 + 600_000), ('login_digest', 'E' * 64)):
+            self.sync_direct(dict(state, administrator={**state['administrator'], field: value}), 'stale')
+        for reason in set(host.BLOCK_REASONS) - {'credentials_rejected', 'authentication_failed'}:
+            self.host.gate(True, reason)
+            self.sync_direct(state, 'paused', False)
+        self.host.gate(False)
+        pause = self.host.auth_dir / 'paused'
+        pause.touch()
+        self.sync_direct(state, 'paused', False)
+        self.assertEqual(self.host.authorization.read_bytes(), saved)
+        pause.unlink()
+        self.authorize()
+        self.sync_direct(state, 'paused', False)
+        self.host.revoke()
+        self.sync_direct(state, 'paused', False)
 
     def test_verified_sync_binds_first_role_and_changes_neither_snapshot_nor_tls(self):
         self.managed_fixture()
