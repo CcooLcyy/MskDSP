@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import gzip
 import bz2
@@ -19,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 import zlib
 
 
@@ -244,6 +244,7 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
                       archive_limit: int | None = None,
                       compressed_input: str | None = None,
                       build_archive_limit: int | None = None,
+                      build_only: bool = False,
                       managed_update: bool = False,
                       system_bus_socket: bool | None = None,
                       resolved_stub: bool | None = None,
@@ -283,7 +284,7 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
         built = subprocess.run([self.bash, bash_path(self.root / "script" / "make_exe.sh"),
                                 bash_path(build_input)], env=env, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=30)
-        if compressed_input or build_archive_limit is not None:
+        if build_only or compressed_input or build_archive_limit is not None:
             return built
         self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
         package = self.root / "images" / "mskdsp-test"
@@ -312,7 +313,8 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
             if payload_fault == "raw":
                 payload = self.payload.read_bytes()
             else:
-                payload = bytearray(gzip.compress(self.payload.read_bytes(), compresslevel=6, mtime=0))
+                # 在成品上制造损坏，保留真实扩展区，确保 CRC、多成员和截断断言各自有效。
+                payload = bytearray(payload)
                 if payload_fault == "crc":
                     payload[-8] ^= 1
                 elif payload_fault == "truncated":
@@ -323,6 +325,26 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
                     payload.extend(b"trailing")
                 elif payload_fault == "trailing_zero":
                     payload.extend(b"\0")
+                elif payload_fault == "collector_id":
+                    payload[12:14] = b"ZZ"
+                elif payload_fault == "collector_length":
+                    payload[14] ^= 1
+                elif payload_fault == "collector_data":
+                    payload[16] ^= 1
+                elif payload_fault == "collector_sha":
+                    marker = b"\n# MSKDSP_COLLECTOR_V1="
+                    start = header.index(marker) + len(marker)
+                    header = header[:start] + b"0" * 64 + header[start + 64:]
+                elif payload_fault in ("collector_trailing", "collector_oversized", "collector_missing"):
+                    end = 12 + int.from_bytes(payload[10:12], "little")
+                    if payload_fault == "collector_missing":
+                        payload[3] = 0
+                        del payload[10:end]
+                    else:
+                        data = (payload[16:end] + b"extra" if payload_fault == "collector_trailing"
+                                else zlib.compress(b"A" * (1024 * 1024 + 1)))
+                        payload[10:end] = ((len(data) + 4).to_bytes(2, "little") + b"MS"
+                                           + len(data).to_bytes(2, "little") + data)
                 else:
                     raise ValueError(payload_fault)
             package.write_bytes(header + b"\n__ARCHIVE_BELOW__\n" + payload)
@@ -378,9 +400,72 @@ sys.exit(32 if s.get("collector_" + sys.argv[1] + "_fail") else 0)
                 header = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[0]
                 marks = [line for line in header.splitlines() if line.startswith(b"# MSKDSP_COLLECTOR_V1=")]
                 self.assertEqual(len(marks), 1)
-                encoded = header.split(b"sys.stdout.buffer.write(zlib.decompress(base64.b64decode('", 1)[1].split(b"'", 1)[0]
-                collector = zlib.decompress(base64.b64decode(encoded, validate=True))
+                payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[1]
+                collector, end = self.collector_extension(payload)
+                self.assertGreater(len(self.indexed_segments()[0]), end)
                 self.assertEqual(marks[0].split(b"=", 1)[1], hashlib.sha256(collector).hexdigest().encode())
+                with zipfile.ZipFile(io.BytesIO(collector)) as archive:
+                    self.assertIn("vertical_backup/direct.py", archive.namelist())
+                    self.assertIsNone(archive.testzip())
+
+    def collector_extension(self, payload: bytes) -> tuple[bytes, int]:
+        self.assertEqual(payload[:4], b"\x1f\x8b\x08\x04", "gzip 只允许扩展字段，不得记录文件名")
+        end = 12 + int.from_bytes(payload[10:12], "little")
+        self.assertEqual(payload[12:14], b"MS")
+        self.assertEqual(end, 16 + int.from_bytes(payload[14:16], "little"))
+        decoder = zlib.decompressobj()
+        program = decoder.decompress(payload[16:end], 1024 * 1024 + 1)
+        self.assertTrue(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail)
+        self.assertTrue(0 < len(program) <= 1024 * 1024)
+        return program, end
+
+    # 采集器大于流式 tar 读缓冲区时，也要能读取完整镜像并给实际分段索引留出空间。
+    def test_large_collector_does_not_displace_delta_index(self):
+        module = self.root / "script" / "vertical_backup" / "direct.py"
+        source = b"# " + hashlib.shake_256(b"collector-fixture").hexdigest(32000).encode("ascii") + b"\n"
+        module.write_bytes(source)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = self.indexed_segments()[0]
+        program, end = self.collector_extension(first)
+        self.assertGreater(end, 32 * 1024)
+        with zipfile.ZipFile(io.BytesIO(program)) as archive:
+            self.assertEqual(archive.read("vertical_backup/direct.py"), source)
+
+    # 扩展区和原始采集程序各有上限，封装超限必须清理未完成的输出。
+    def test_collector_limits_reject_incomplete_packages(self):
+        module = self.root / "script" / "vertical_backup" / "direct.py"
+        for data, message in (
+            (hashlib.shake_256(b"oversized-field").hexdigest(80000).encode("ascii"), "超过 gzip 扩展区限制"),
+            (b"A" * (1024 * 1024), "超过 1 MiB 限制"),
+        ):
+            with self.subTest(limit=message):
+                module.write_bytes(b"# " + data + b"\n")
+                result = self.run_installer(build_only=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((self.root / "images" / "mskdsp-test").exists())
+
+    # 扩展区位于镜像数据 CRC 覆盖范围之外，必须独立拒绝损坏，不能执行任何宿主机操作。
+    def test_bad_collector_is_rejected_before_docker_and_preflight(self):
+        for fault, reason in (
+            ("collector_id", "采集程序扩展字段缺失"),
+            ("collector_length", "采集程序扩展字段长度异常"),
+            ("collector_data", "纵密只读采集程序解包失败"),
+            ("collector_sha", "采集程序摘要与安装包不符"),
+            ("collector_missing", "采集程序扩展字段缺失"),
+            ("collector_trailing", "采集程序压缩数据不完整或超限"),
+            ("collector_oversized", "采集程序压缩数据不完整或超限"),
+        ):
+            with self.subTest(fault=fault):
+                result = self.run_installer(payload_fault=fault, managed_update=True, container_status="running")
+                self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(json.loads(self.state_path.read_text())["calls"], [])
+                self.assertEqual(list(self.payload_temp.iterdir()), [])
+                self.assertFalse(list((self.root / "runtime").glob(".install-stage.*")))
+                self.assertEqual(gzip.decompress(self.package.read_bytes().split(
+                    b"\n__ARCHIVE_BELOW__\n", 1)[1]), self.payload.read_bytes())
 
     # 宿主服务安装失败必须报告给托管升级，避免误报已启用备份。
     def test_vertical_backup_install_failure_is_not_success(self):
@@ -620,13 +705,14 @@ command -p mv "$@"
         self.indexed_segments()
         payload = self.package.read_bytes().split(b"\n__ARCHIVE_BELOW__\n", 1)[1]
         self.assertEqual(payload[:3], b"\x1f\x8b\x08")
-        self.assertEqual(payload[3], 0, "gzip 不能记录原始文件名")
+        _, end = self.collector_extension(payload)
         self.assertEqual(payload[4:8], b"\0" * 4, "gzip 不能记录时间戳")
         self.assertEqual(gzip.decompress(payload), self.payload.read_bytes())
         expected = io.BytesIO()
         with gzip.GzipFile(filename="", fileobj=expected, mode="wb", compresslevel=6, mtime=0) as archive:
             archive.write(self.payload.read_bytes())
-        self.assertEqual(payload, expected.getvalue())
+        # 只有 FEXTRA 标志和扩展区可以变化，原 gzip 头其余字节、压缩数据及尾部均逐字节比较。
+        self.assertEqual(payload[:3] + b"\0" + payload[4:10] + payload[end:], expected.getvalue())
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertTrue(state["loaded_gzip"])
         self.assertEqual(state["load_input_name"], "image.tar.gz")

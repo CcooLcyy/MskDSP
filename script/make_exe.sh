@@ -406,9 +406,6 @@ image_matches_payload() {
 }
 
 load_image_if_needed() {
-  extract_payload
-  parse_manifest "${PAYLOAD_TAR}"
-
   local existing_id
   existing_id="$(docker image inspect --format '{{.Id}}' "${IMAGE_TAG}" 2>/dev/null || true)"
   if image_matches_payload "${existing_id}"; then
@@ -569,6 +566,52 @@ prepare_host_network() {
   fi
 }
 
+extract_collector() {
+  # gzip 的镜像 CRC 不覆盖扩展区。单独核实采集器，再允许加载镜像和执行宿主机准备。
+  if ! python3 -I - "$0" "${PAYLOAD_TAR}" "$1" <<'PY'
+import hashlib
+import io
+import sys
+import zipfile
+import zlib
+
+limit = 1024 * 1024
+marker = b"# MSKDSP_COLLECTOR_V1="
+try:
+    with open(sys.argv[1], "rb") as package:
+        header, boundary, _ = package.read(limit).partition(b"\n__ARCHIVE_BELOW__\n")
+    digests = [line[len(marker):] for line in header.splitlines() if line.startswith(marker)]
+    if not boundary or len(digests) != 1:
+        raise ValueError("采集程序校验标识缺失或重复")
+    with open(sys.argv[2], "rb") as payload:
+        fixed = payload.read(16)
+        if len(fixed) != 16 or fixed[:4] != b"\x1f\x8b\x08\x04" or fixed[12:14] != b"MS":
+            raise ValueError("采集程序扩展字段缺失")
+        length = int.from_bytes(fixed[14:16], "little")
+        if not length or int.from_bytes(fixed[10:12], "little") != length + 4:
+            raise ValueError("采集程序扩展字段长度异常")
+        data = payload.read(length)
+    decoder = zlib.decompressobj()
+    program = decoder.decompress(data, limit + 1)
+    if (len(data) != length or not 0 < len(program) <= limit or not decoder.eof
+            or decoder.unused_data or decoder.unconsumed_tail):
+        raise ValueError("采集程序压缩数据不完整或超限")
+    if hashlib.sha256(program).hexdigest().encode("ascii") != digests[0]:
+        raise ValueError("采集程序摘要与安装包不符")
+    with zipfile.ZipFile(io.BytesIO(program)) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("采集程序归档校验失败")
+    with open(sys.argv[3], "xb") as target:
+        target.write(program)
+except (OSError, ValueError, zlib.error, zipfile.BadZipFile) as error:
+    sys.exit(f"纵密只读采集程序解包失败，{error}")
+PY
+  then
+    die "纵密只读采集程序校验失败，未加载镜像或替换现有业务容器"
+  fi
+  echo "纵密只读采集程序摘要和归档校验通过"
+}
+
 start_container() {
   trap 'cleanup_install "$?"' EXIT
   trap 'exit 130' INT
@@ -576,20 +619,19 @@ start_container() {
   require_cmd docker
   require_cmd python3
 
+  extract_payload
+  parse_manifest "${PAYLOAD_TAR}"
+  mkdir -p "${HOST_DIR}"
+  INSTALL_STAGING_DIR="$(mktemp -d "${HOST_DIR}/.install-stage.XXXXXX")"
+  local collector="${INSTALL_STAGING_DIR}/mskdsp-vertical-backup.pyz"
+  extract_collector "${collector}"
   load_image_if_needed
   prepare_host_network
   cleanup_repo_tags
-  mkdir -p "${HOST_DIR}"
-  INSTALL_STAGING_DIR="$(mktemp -d "${HOST_DIR}/.install-stage.XXXXXX")"
   stage_module_dir
   stage_default_conf
   ensure_log_dir
-  # 解出独立程序，旧容器仍运行时完成归档及宿主机预检。
-  local collector="${INSTALL_STAGING_DIR}/mskdsp-vertical-backup.pyz"
-  if ! python3 -I -c "import base64, sys, zlib; sys.stdout.buffer.write(zlib.decompress(base64.b64decode('@@MSKDSP_VERTICAL_BACKUP@@', validate=True)))" > "${collector}" \
-    || ! python3 -I -c "import sys, zipfile; sys.exit(int(zipfile.ZipFile(sys.argv[1]).testzip() is not None))" "${collector}"; then
-    die "纵密只读采集程序解包失败，未替换现有业务容器"
-  fi
+  # 旧容器仍运行时完成宿主机预检。
   if ! python3 -I "${collector}" preflight; then
     die "纵密采集预检失败，请检查管理员权限、Python 3.9、systemd 和固定目录，未替换既有容器"
   fi

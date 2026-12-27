@@ -9,6 +9,7 @@ import hashlib
 import io
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tarfile
 import tempfile
@@ -21,6 +22,7 @@ MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_HEADER = 65536
 MAX_SEGMENTS = 4096
 MAX_SEGMENT = 16 * 1024 * 1024
+MAX_COLLECTOR = 1024 * 1024
 MARKER = b"__ARCHIVE_BELOW__\n"
 LARGE_FILE = 64 * 1024
 READ_SIZE = 4 * 1024 * 1024
@@ -108,9 +110,9 @@ def indexed_header(header: bytes, lengths: list[int]) -> bytes:
     if len(lengths) <= MAX_SEGMENTS and all(0 < size <= MAX_SEGMENT for size in lengths):
         index = b"# MSKDSP_DELTA_V1=" + b",".join(str(n).encode("ascii") for n in lengths) + b"\n"
         if len(header) + len(index) <= MAX_HEADER:
-            print(f"已生成增量传输索引，共 {len(lengths)} 个压缩段")
+            print(f"已生成增量传输索引，共 {len(lengths)} 个压缩段，含索引脚本头 {len(header) + len(index)} 字节")
             return header[:-len(MARKER)] + index + MARKER
-    print(f"压缩段或脚本头超出增量索引限制，共 {len(lengths)} 段，保留全量安装包")
+    print(f"压缩段或脚本头超出增量索引限制，共 {len(lengths)} 段，未加索引脚本头 {len(header)} 字节，保留全量安装包")
     return header
 
 
@@ -143,9 +145,19 @@ def collector_archive(directory: Path) -> bytes:
             entry = zipfile.ZipInfo(target)
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
-            # 整个归档统一压缩，复用各模块的公共文本并保留安装包头的增量索引空间。
+            # 整个归档统一压缩，复用各模块的公共文本。
             archive.writestr(entry, source, compress_type=zipfile.ZIP_STORED)
     return stream.getvalue()
+
+
+def collector_field(archive: bytes) -> bytes:
+    """gzip FEXTRA 中仅放一个 MS 子字段。XLEN 包含子字段头，不含自身。"""
+    if not 0 < len(archive) <= MAX_COLLECTOR:
+        raise ValueError("纵密只读采集程序超过 1 MiB 限制")
+    compressed = zlib.compress(archive, level=9)
+    if len(compressed) + 4 > 0xffff:
+        raise ValueError("纵密只读采集程序压缩后超过 gzip 扩展区限制")
+    return struct.pack("<H2sH", len(compressed) + 4, b"MS", len(compressed)) + compressed
 
 
 def package(source: Path, output: Path, helper: Path) -> None:
@@ -153,26 +165,32 @@ def package(source: Path, output: Path, helper: Path) -> None:
     compile(helper_source, str(helper), "exec")
     header = output.read_bytes()
     placeholder = b"@@MSKDSP_NETWORKD_POLICY@@"
-    collector = b"@@MSKDSP_VERTICAL_BACKUP@@"
-    if header.count(placeholder) != 1 or header.count(collector) != 1 or not header.endswith(MARKER):
+    if header.count(placeholder) != 1 or not header.endswith(MARKER):
         sys.exit("安装器宿主机准备器嵌入位置不唯一")
     # 释放脚本头空间，避免新增采集器挤占增量传输索引。
     header = header.replace(placeholder, base64.b64encode(zlib.compress(helper_source, level=9)))
     archive = collector_archive(Path(__file__).with_name('vertical_backup'))
-    header = header.replace(collector, base64.b64encode(zlib.compress(archive, level=9)))
+    extra = collector_field(archive)
     header = header[:-len(MARKER)] + b'# MSKDSP_COLLECTOR_V1=' + hashlib.sha256(archive).hexdigest().encode() + b'\n' + MARKER
-    print('已记录纵密只读采集程序校验标识，安装包不包含现场采集资料')
+    print(f"已记录纵密只读采集程序校验标识，gzip 扩展区 {len(extra)} 字节，不包含现场采集资料")
     size = source.stat().st_size
     if size > MAX_ARCHIVE_BYTES:
         sys.exit(f"原始镜像 tar 大小超过 4 GiB 限制，不能发布: {size} 字节")
     # 在发布目录暂存压缩流，确定长度后写入脚本头，避免缓存整个镜像或二次压缩。
     with tempfile.TemporaryFile(dir=output.parent) as payload:
         lengths = compress(source, size, payload)
-        header = indexed_header(header, lengths)
-        print(f"镜像 tar 原始大小: {size} 字节，gzip 载荷大小: {payload.tell()} 字节")
+        # 首段包含 gzip 固定头和扩展区。其余压缩字节、分段边界和镜像 CRC 均沿用原结果。
+        payload_size = payload.tell() + len(extra)
         payload.seek(0)
+        fixed = payload.read(10)
+        if len(fixed) != 10 or fixed[:4] != b"\x1f\x8b\x08\x00":
+            raise ValueError("镜像 gzip 固定头不符合安装包要求")
+        lengths[0] += len(extra)
+        header = indexed_header(header, lengths)
+        print(f"镜像 tar 原始大小: {size} 字节，gzip 载荷大小: {payload_size} 字节")
         with output.open("wb") as package_file:
             package_file.write(header)
+            package_file.write(fixed[:3] + b"\x04" + fixed[4:] + extra)
             shutil.copyfileobj(payload, package_file, length=1024 * 1024)
 
 
