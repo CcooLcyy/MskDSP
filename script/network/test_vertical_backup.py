@@ -1782,19 +1782,38 @@ class HostTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 install.preflight(self.host)
 
-    def test_trusted_systemd_parent_allows_preflight_deploy_and_address_read(self):
+    # 覆盖现场三级 0775、原有末级 0755 和仅末级组写，安装及升级均不得改动目录权限。
+    def test_trusted_systemd_directories_allow_preflight_deploy_and_address_read(self):
         self.prepare_preflight()
-        entries = {self.root / path: (0o775, self.host.owner, 0) for path in ('etc', 'etc/systemd')}
-        run = mock.Mock()
-        with self.directory_metadata(entries), mock.patch.object(host, 'verify_root_group') as verify:
-            install.preflight(self.host)
-            verify.assert_called()
-            verify.reset_mock()
-            install.deploy(self.host, b'v1', run)
-            verify.assert_called()
-            run.assert_any_call('enable', '--now', 'mskdsp-vertical-backup.timer')
-            verify.reset_mock()
-            self.assertEqual(self.host.addresses(), ('ready', ADDRESSES))
+        paths = (self.root / 'etc', self.root / 'etc/systemd', self.unit.parent)
+        for payload, modes in ((b'v1', (0o775, 0o775, 0o775)),
+                               (b'v2', (0o775, 0o775, 0o755)),
+                               (b'v3', (0o755, 0o755, 0o775))):
+            entries = {}
+            for path, mode in zip(paths, modes):
+                path.chmod(mode)
+                entries[path] = (mode, self.host.owner, 0)
+            run = mock.Mock()
+            with self.subTest(modes=modes), self.directory_metadata(entries), \
+                    mock.patch.object(host, 'verify_root_group') as verify:
+                install.preflight(self.host)
+                verify.assert_called()
+                verify.reset_mock()
+                install.deploy(self.host, payload, run)
+                verify.assert_called()
+                self.assertEqual((self.script.parent / 'mskdsp-vertical-backup.pyz').read_bytes(), payload)
+                run.assert_any_call('enable', '--now', 'mskdsp-vertical-backup.timer')
+                verify.reset_mock()
+                self.assertEqual(self.host.addresses(), ('ready', ADDRESSES))
+                verify.assert_called_once()
+                self.assertEqual(tuple(stat.S_IMODE(path.stat().st_mode) for path in paths), modes)
+
+    # 目录的组写兼容不能让同组可改写的服务文件成为采集依据。
+    def test_trusted_systemd_directory_still_rejects_group_writable_unit(self):
+        self.unit.chmod(0o664)
+        with self.directory_metadata({self.unit.parent: (0o775, self.host.owner, 0)}), \
+                mock.patch.object(host, 'verify_root_group') as verify:
+            self.assertEqual(self.host.addresses(), ('error', []))
             verify.assert_called_once()
 
     def test_systemd_exception_rejects_unsafe_parents_and_does_not_extend_to_other_directories(self):
@@ -1802,7 +1821,9 @@ class HostTest(unittest.TestCase):
         parent = self.root / 'etc/systemd'
         owner = self.host.owner
         for path, metadata in ((parent, (0o775, owner, 100)), (parent, (0o777, owner, 0)),
-                               (parent, (0o775, owner + 1, 0)), (self.unit.parent, (0o775, owner, 0)),
+                               (parent, (0o775, owner + 1, 0)), (self.unit.parent, (0o775, owner, 100)),
+                               (self.unit.parent, (0o775, owner + 1, 0)), (self.unit.parent, (0o777, owner, 0)),
+                               (self.unit.parent, (0o770, owner, 0)), (self.unit.parent, (0o2775, owner, 0)),
                                (self.host.auth_dir, (0o770, owner, 0)), (self.host.state, (0o770, owner, 0))):
             with self.subTest(path=path, metadata=metadata), self.directory_metadata({path: metadata}), \
                     mock.patch.object(host, 'verify_root_group') as verify, self.assertLogs(level='ERROR') as logs:
@@ -1812,28 +1833,28 @@ class HostTest(unittest.TestCase):
                 self.assertIn(str(path), logs.output[0])
                 self.assertIn(f'{metadata[0]:04o}', logs.output[0])
 
-    def test_systemd_parent_requires_verified_root_group_and_no_acl(self):
+    def test_systemd_directories_require_verified_root_group_and_no_acl(self):
         self.prepare_preflight()
-        parent = self.root / 'etc/systemd'
 
         def attributes(path, *, follow_symlinks):
             self.assertFalse(follow_symlinks)
-            return ['system.posix_acl_default'] if path == parent else []
+            return ['system.posix_acl_default'] if path == directory else []
 
-        with self.directory_metadata({parent: (0o775, self.host.owner, 0)}), \
-                mock.patch.object(host, 'verify_root_group', side_effect=ValueError('模拟账号记录')) as verify:
-            with self.assertLogs(level='ERROR') as logs, self.assertRaises(PermissionError):
-                install.preflight(self.host)
-            verify.assert_called_once()
-            self.assertIn(str(parent), logs.output[0])
-            self.assertNotIn('模拟账号记录', ''.join(logs.output))
-            verify.reset_mock()
-            with mock.patch.object(os, 'listxattr', side_effect=attributes), \
-                    self.assertLogs(level='ERROR') as logs, self.assertRaises(PermissionError):
-                install.preflight(self.host)
-            verify.assert_not_called()
-            self.assertIn(str(parent), logs.output[0])
-            self.assertIn('ACL', logs.output[0])
+        for directory in (self.root / 'etc/systemd', self.unit.parent):
+            with self.subTest(directory=directory), self.directory_metadata({directory: (0o775, self.host.owner, 0)}), \
+                    mock.patch.object(host, 'verify_root_group', side_effect=ValueError('模拟账号记录')) as verify:
+                with self.assertLogs(level='ERROR') as logs, self.assertRaises(PermissionError):
+                    install.preflight(self.host)
+                verify.assert_called_once()
+                self.assertIn(str(directory), logs.output[0])
+                self.assertNotIn('模拟账号记录', ''.join(logs.output))
+                verify.reset_mock()
+                with mock.patch.object(os, 'listxattr', side_effect=attributes), \
+                        self.assertLogs(level='ERROR') as logs, self.assertRaises(PermissionError):
+                    install.preflight(self.host)
+                verify.assert_not_called()
+                self.assertIn(str(directory), logs.output[0])
+                self.assertIn('ACL', logs.output[0])
 
 
 if __name__ == '__main__':

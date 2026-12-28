@@ -69,7 +69,7 @@ def preflight(host):
     if (sys.version_info < (3, 9) or not (host.root / 'run/systemd/system').is_dir()
             or not all(os.access(host.root / 'usr/bin' / name, os.X_OK) for name in ('systemctl', 'python3'))):
         raise RuntimeError('缺少 Python 3.9 或 systemd')
-    host.directory(host.root / 'etc/systemd/system')
+    host.directory(host.unit_dir)
     for directory in (host.auth_dir, host.state, host.conf, (host.root / PROGRAM[1:]).parent):
         try:
             host.directory(directory, private=directory in (host.auth_dir, host.state))
@@ -82,7 +82,7 @@ def preflight(host):
 def deploy(host, payload, run=systemctl):
     host.prepare()
     host.directory(host.conf)
-    directory = host.directory(host.root / 'etc/systemd/system')
+    directory = host.directory(host.unit_dir)
     program = host.root / PROGRAM[1:]
     host.directory(program.parent, create=True)
     timer = directory / (NAME + '.timer')

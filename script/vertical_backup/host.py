@@ -139,10 +139,11 @@ class Host:
         self.auth_dir = root / 'etc/mskdsp/vertical-backup'
         self.state = root / 'var/lib/mskdsp-vertical-backup'
         self.conf = root / 'data/mskdsp/conf'
+        self.unit_dir = root / 'etc/systemd/system'
         self.authorization = self.auth_dir / 'authorization.json'
         self.revoked = self.auth_dir / 'revoked'
         self.blocked = self.state / 'authentication.blocked'
-        # 仅对固定的系统祖先核验 root 组写权限，不能扩展到存放服务定义的 system 目录。
+        # 服务单元目录单独限制组写模式，不纳入通用的系统目录名单。
         self.system_dirs = {root / name for name in ('usr', 'usr/local', 'usr/local/libexec', 'etc', 'etc/systemd')}
 
     def directory(self, path, *, private=False, create=False):
@@ -165,14 +166,21 @@ class Host:
             except TrustCheckError:
                 reject_directory(current, info, '目录存在额外 ACL 或无法核验 ACL')
             if info.st_mode & 0o020:
-                if current not in self.system_dirs or info.st_gid != 0:
-                    reject_directory(current, info, '此目录不允许组写或所属组不是 root')
+                if current == self.unit_dir:
+                    if stat.S_IMODE(info.st_mode) != 0o775:
+                        reject_directory(current, info, 'systemd 服务目录允许组写时权限必须为 0775')
+                elif current not in self.system_dirs:
+                    reject_directory(current, info, '此目录不允许组写')
+                if info.st_gid != 0:
+                    reject_directory(current, info, '组写目录的所属组不是 root')
                 if not checked:
                     try:
                         verify_root_group()
                     except (OSError, ValueError, subprocess.SubprocessError):
                         reject_directory(current, info, '无法确认 root 组仅包含特权账号')
                     checked = True
+                if current == self.unit_dir:
+                    logging.debug('纵密采集已核验 systemd 服务目录 %s 的 root 组写权限，保留 0775', current)
         return path
 
     def prepare(self):
@@ -194,7 +202,7 @@ class Host:
 
     def addresses(self):
         script = self.root / 'usr/local/libexec/mskdsp-vertical-security'
-        unit = self.root / 'etc/systemd/system/mskdsp-vertical-security.service'
+        unit = self.unit_dir / 'mskdsp-vertical-security.service'
         try:
             if not os.path.lexists(script) and not os.path.lexists(unit):
                 return 'missing', []
