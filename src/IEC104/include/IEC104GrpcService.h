@@ -21,6 +21,8 @@ public:
   grpc::Status SubscribeAllFrames(grpc::ServerContext *context, const IEC104Proto::SubscribeAllFramesRequest *request,
                                   grpc::ServerWriter<IEC104Proto::FrameEvent> *writer) override;
   grpc::Status UpsertLink(grpc::ServerContext *context, const IEC104Proto::UpsertLinkRequest *request, IEC104Proto::LinkInfo *response) override;
+  grpc::Status SetCommunicationMode(grpc::ServerContext *context, const IEC104Proto::SetCommunicationModeRequest *request,
+                                    IEC104Proto::LinkInfo *response) override;
   grpc::Status RenameLink(grpc::ServerContext *context, const IEC104Proto::RenameLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status GetLink(grpc::ServerContext *context, const IEC104Proto::GetLinkRequest *request, IEC104Proto::LinkInfo *response) override;
   grpc::Status ListLinks(grpc::ServerContext *context, const IEC104Proto::Empty *, IEC104Proto::ListLinksResponse *response) override;

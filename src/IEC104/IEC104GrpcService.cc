@@ -181,6 +181,22 @@ grpc::Status IEC104GrpcServiceImpl::UpsertLink(
   return status;
 }
 
+grpc::Status IEC104GrpcServiceImpl::SetCommunicationMode(
+    grpc::ServerContext *, const IEC104Proto::SetCommunicationModeRequest *request, IEC104Proto::LinkInfo *response) {
+  if (!iec104_) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "模块未就绪");
+  }
+  if (!request || !response) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "通信模式切换请求或响应为空");
+  }
+  const auto status = iec104_->linkManager().SetCommunicationMode(*request, response);
+  if (!status.ok()) {
+    LOG_ERROR("IEC104 人工切换通信模式失败: conn_name={}, conn_id={}, 原因={}",
+              request->conn_name(), request->conn_id(), status.error_message());
+  }
+  return status;
+}
+
 grpc::Status IEC104GrpcServiceImpl::RenameLink(
     grpc::ServerContext *, const IEC104Proto::RenameLinkRequest *request, IEC104Proto::LinkInfo *response) {
   if (iec104_ == nullptr) {

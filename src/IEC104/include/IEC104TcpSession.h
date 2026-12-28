@@ -22,6 +22,7 @@
 #include <boost/asio/streambuf.hpp>
 #include <boost/system/error_code.hpp>
 
+#include "IEC104CommunicationMode.hpp"
 #include "IEC104TcpLink.h"
 
 namespace IEC104 {
@@ -64,7 +65,8 @@ public:
   using DataTransferCallback = std::function<void(bool)>;
 
   TcpSession(boost::asio::io_context& io, IEC104Proto::LinkConfig config, bool isClient,
-             std::shared_ptr<FrameCapture> frameCapture = {});
+             std::shared_ptr<FrameCapture> frameCapture = {},
+             std::shared_ptr<CommunicationModeState> modes = {});
   ~TcpSession();
 
   void Start(boost::asio::ip::tcp::socket socket);
@@ -129,6 +131,9 @@ private:
   bool isClient_;
   Apci apci_;
   const std::shared_ptr<FrameCapture> frameCapture_;
+  const std::shared_ptr<CommunicationModeState> modes_;
+  // TCP 会话代次独立于 STARTDT/STOPDT，重新激活传输时保留实际模式。
+  uint64_t modeGeneration_ = 0;
   uint16_t sendSeq_ = 0;
   uint16_t sendAckedSeq_ = 0;
   uint16_t recvSeqExpected_ = 0;

@@ -111,6 +111,11 @@ LinkManager::~LinkManager() {
   StopSimulationPeriodicReports();
 }
 
+IEC104Proto::CommunicationModeStatus LinkManager::LinkRuntime::RetireModeStatus() {
+  // 同时冻结旧传输层的计数，避免在锁外停止传输期间遗漏最后一次容错。
+  return transport ? transport->RetireModeStatus() : modeHistory;
+}
+
 bool LinkManager::LinkRuntime::CancelServerBindRetry() {
   if (!serverBindRetrySince) {
     return false;
@@ -371,6 +376,14 @@ grpc::Status LinkManager::fillLinkInfoLocked(const LinkRuntime &link, IEC104Prot
   out->set_state(link.state);
   out->set_last_error(link.lastError);
   out->set_connection_state(link.connectionState);
+  auto *mode = out->mutable_mode_status();
+  *mode = link.transport ? link.transport->ModeStatus() : link.modeHistory;
+  // 会话开始或结束时，连接回调可能还在等管理器锁。按同一份会话快照返回两项状态。
+  if (mode->has_active_mode()) {
+    out->set_connection_state(IEC104Proto::CONNECTION_STATE_CONNECTED);
+  } else if (link.connectionState == IEC104Proto::CONNECTION_STATE_CONNECTED) {
+    out->set_connection_state(IEC104Proto::CONNECTION_STATE_DISCONNECTED);
+  }
   return grpc::Status::OK;
 }
 
@@ -441,6 +454,7 @@ void LinkManager::loadPersistedConfig(std::string_view trigger) {
     return;
   }
 
+  std::unique_lock snapshotLock(linkSnapshotMutex_);
   LOG_INFO("IEC104 开始加载本地持久化配置: 触发来源={}", trigger);
 
   IEC104Proto::LinksConfig linksConfig;
@@ -653,6 +667,9 @@ void LinkManager::loadPersistedConfig(std::string_view trigger) {
       const auto previous = linksByName_.find(connName);
       if (previous != linksByName_.end()) {
         link.serverBindRetryCancelled = previous->second.serverBindRetryCancelled;
+        if (previous->second.connId == link.connId) {
+          link.modeHistory = previous->second.RetireModeStatus();
+        }
       }
     }
     // 用 swap 摘出旧表：保证锁内不发生任何链路析构。
@@ -998,6 +1015,7 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
     return status;
   }
 
+  std::unique_lock snapshotLock(linkSnapshotMutex_);
   uint32_t expectedConnId = 0;
   bool reservedRenameName = false;
   IEC104Proto::LinksConfig linksConfig;
@@ -1178,6 +1196,63 @@ grpc::Status LinkManager::RenameLink(const std::string &oldConnName,
   return grpc::Status::OK;
 }
 
+grpc::Status LinkManager::SetCommunicationMode(const IEC104Proto::SetCommunicationModeRequest &request,
+                                               IEC104Proto::LinkInfo *out) {
+  const auto &connName = request.conn_name();
+  const auto validName = validateConnName(connName);
+  if (!validName.ok()) {
+    return validName;
+  }
+  if (!out || !request.conn_id() || !request.has_mode() || !request.has_expected_configured_mode() ||
+      !IEC104Proto::CommunicationMode_IsValid(request.mode()) ||
+      !IEC104Proto::CommunicationMode_IsValid(request.expected_configured_mode())) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "请提供有效的连接编号、原配置模式及目标通信模式");
+  }
+
+  std::shared_lock snapshotLock(linkSnapshotMutex_, std::try_to_lock);
+  if (!snapshotLock.owns_lock()) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "连接配置正在重载或改名，请刷新后重试");
+  }
+  std::lock_guard lock(mu_);
+  auto it = linksByName_.find(connName);
+  if (it == linksByName_.end()) {
+    return makeNotFound(connName);
+  }
+  auto &link = it->second;
+  if (link.state == IEC104Proto::LINK_STATE_PENDING_DELETE || pendingCreateByName_.contains(connName)) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路正在改名或待删除，不能切换通信模式");
+  }
+  if (link.connId != request.conn_id() || link.config.communication_mode() != request.expected_configured_mode()) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "链路身份或配置模式已变化，请刷新后重新操作");
+  }
+
+  // 配置库确认成功后再更新人工配置和会话。失败时两者都保持原值。
+  if (persistenceEnabled()) {
+    const auto status = linkStore_->UpdateCommunicationMode(request);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+  link.config.set_communication_mode(request.mode());
+  // 从自动兼容切回标准时，人工配置可能已经是标准，仍须通知当前会话。
+  IEC104Proto::CommunicationModeStatus previous;
+  if (link.transport) {
+    previous = link.transport->ApplyConfiguredMode(request.mode());
+  }
+  const auto modeName = [](IEC104Proto::CommunicationMode mode) {
+    return mode == IEC104Proto::COMMUNICATION_MODE_COMPATIBLE ? "兼容" : "标准";
+  };
+  if (previous.has_active_mode()) {
+    LOG_INFO("IEC104 人工设置通信模式成功: conn_name={}, conn_id={}, 原配置={}, 原实际={}（{}）, 新配置及实际={}（人工）",
+             connName, link.connId, modeName(request.expected_configured_mode()), modeName(previous.active_mode()),
+             previous.automatic() ? "自动" : "人工", modeName(request.mode()));
+  } else {
+    LOG_INFO("IEC104 人工保存通信模式成功: conn_name={}, conn_id={}, 原配置={}, 新配置={}, 当前无 TCP 会话，下次连接生效",
+             connName, link.connId, modeName(request.expected_configured_mode()), modeName(request.mode()));
+  }
+  return fillLinkInfoLocked(link, out);
+}
+
 grpc::Status LinkManager::GetLink(const std::string &connName, IEC104Proto::LinkInfo *out) const {
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out 为空");
@@ -1217,6 +1292,7 @@ grpc::Status LinkManager::ListLinks(IEC104Proto::ListLinksResponse *out, bool co
   std::lock_guard<std::mutex> lock(mu_);
   out->Clear();
   out->set_supports_communication_mode(true);
+  out->set_supports_online_mode_switch(true);
   if (countOnly) {
     out->set_total_links(linksByName_.size());
     return grpc::Status::OK;
@@ -1232,8 +1308,8 @@ void LinkManager::configureTransportCallbacksLocked(const std::string &connName,
   if (link == nullptr || !link->transport) {
     return;
   }
-  link->transport->SetConnectionStateCallback([this, connName](IEC104Proto::ConnectionState state) {
-    handleTransportConnectionState(connName, state);
+  link->transport->SetConnectionStateCallback([this, connName, source = link->transport.get()](IEC104Proto::ConnectionState state) {
+    handleTransportConnectionState(connName, source, state);
   });
   if (isMasterStation(link->config)) {
     link->transport->SetPointValueCallback([this, connName](const PointValue &pv) {
@@ -1321,7 +1397,7 @@ void LinkManager::configureTransportCallbacksLocked(const std::string &connName,
       });
 }
 
-void LinkManager::handleTransportConnectionState(const std::string &connName,
+void LinkManager::handleTransportConnectionState(const std::string &connName, const TcpLink *source,
                                                   IEC104Proto::ConnectionState state) {
   std::lock_guard<std::mutex> lock(mu_);
   auto it = linksByName_.find(connName);
@@ -1332,10 +1408,8 @@ void LinkManager::handleTransportConnectionState(const std::string &connName,
                   state == IEC104Proto::CONNECTION_STATE_CONNECTING ? "连接中" : "已断开");
     return;
   }
-  if (!it->second.transport && state != IEC104Proto::CONNECTION_STATE_DISCONNECTED) {
-    LOG_DEBUG("IEC104 忽略已停止链路的连接状态回调: conn_name={}, 状态={}",
-              connName,
-              state == IEC104Proto::CONNECTION_STATE_CONNECTED ? "已连接" : "连接中");
+  if (it->second.transport.get() != source) {
+    LOG_DEBUG("IEC104 忽略已停止或已替换链路的连接状态回调: conn_name={}", connName);
     return;
   }
   if (it->second.connectionState == state) {
@@ -1426,8 +1500,11 @@ grpc::Status LinkManager::startLink(const std::string &connName, StartMode mode,
   // 说明：正常路径下「链路未运行 ⇒ transport 已被 StopLink 摘空」，此处属于兜底处理；
   // 若日后要调整该不变式，必须保持同样的锁外回收方式，否则会重新引入持锁析构/悬垂引用。
   detachTransportCallbacks(link.transport.get());
+  if (link.transport) {
+    link.modeHistory = link.RetireModeStatus();
+  }
   staleTransport = std::move(link.transport);
-  link.transport = std::make_unique<TcpLink>(link.config, LinkAlarmTiming{}, link.frameCapture);
+  link.transport = std::make_unique<TcpLink>(link.config, LinkAlarmTiming{}, link.frameCapture, link.modeHistory);
   link.transport->SetAlarmCallbacks([name = connName](mskdsp::alarm::Kind kind) {
     const auto detail = kind == mskdsp::alarm::Kind::Iec104Interrupted
                             ? "IEC104 链路意外中断后 5 秒内未恢复 STARTDT"
@@ -1527,6 +1604,7 @@ grpc::Status LinkManager::StopLink(const std::string &connName) {
     detachDataCenterSubscribeLocked(&it->second, &dataCenterSubscribe);
     detachTimeSyncSubscribeLocked(&it->second, &timeSyncSubscribe);
     detachCommandSubscribeLocked(&it->second, &commandSubscribe);
+    it->second.modeHistory = it->second.RetireModeStatus();
     transport = std::move(it->second.transport);
     if (transport) {
       transport->SetAlarmCallbacks({}, {});

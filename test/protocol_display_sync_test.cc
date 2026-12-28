@@ -141,6 +141,49 @@ TEST(ProtocolDisplaySync, TracksFourProtocolListsIndependently) {
   CheckListChanges<IEC104Proto::ListLinksResponse, IEC104Proto::ListLinkChangesResponse>();
 }
 
+// 验证自动兼容、重连后的标准零值均走状态增量，手动固化兼容会携带完整的配置。
+TEST(ProtocolDisplaySync, SeparatesIec104SessionModeFromSavedMode) {
+  LinkSnapshots<IEC104Proto::LinkInfo> views;
+  IEC104Proto::ListLinksResponse all;
+  auto* link = all.add_links();
+  link->set_conn_id(7);
+  link->mutable_config()->set_conn_name("调度");
+  link->mutable_config()->set_communication_mode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  auto* status = link->mutable_mode_status();
+  status->set_active_mode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  IEC104Proto::ListLinkChangesResponse initial, automatic, counted, reconnected, saved;
+  views.Build("", all.links(), initial);
+  status->set_active_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  status->set_automatic(true);
+  status->set_last_auto_switch_reason("S 帧确认号越界");
+  auto* count = status->add_counts();
+  count->set_reason(status->last_auto_switch_reason());
+  count->set_count(1);
+  views.Build(initial.cursor(), all.links(), automatic);
+  ASSERT_EQ(automatic.links_size(), 1);
+  EXPECT_FALSE(automatic.links(0).has_config());
+  EXPECT_TRUE(automatic.links(0).mode_status().automatic());
+  count->set_count(2);
+  views.Build(automatic.cursor(), all.links(), counted);
+  ASSERT_EQ(counted.links_size(), 1);
+  EXPECT_FALSE(counted.links(0).has_config());
+  ASSERT_EQ(counted.links(0).mode_status().counts_size(), 1);
+  EXPECT_EQ(counted.links(0).mode_status().counts(0).count(), 2u);
+  status->set_active_mode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  status->set_automatic(false);
+  views.Build(counted.cursor(), all.links(), reconnected);
+  ASSERT_EQ(reconnected.links_size(), 1);
+  EXPECT_FALSE(reconnected.links(0).has_config());
+  EXPECT_TRUE(reconnected.links(0).mode_status().has_active_mode());
+  EXPECT_FALSE(reconnected.links(0).mode_status().automatic());
+  EXPECT_EQ(reconnected.links(0).mode_status().last_auto_switch_reason(), "S 帧确认号越界");
+  status->set_active_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  link->mutable_config()->set_communication_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  views.Build(reconnected.cursor(), all.links(), saved);
+  ASSERT_EQ(saved.links_size(), 1);
+  EXPECT_EQ(saved.links(0).config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+}
+
 // 验证状态清零不会丢失，连接名不变时，串口配置的变化也会下发整行。
 TEST(ProtocolDisplaySync, ClearsStatusAndNoticesNestedConfig) {
   LinkSnapshots<LinkInfo> views;

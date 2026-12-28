@@ -27,6 +27,8 @@ TEST(IEC104GrpcServiceTest, RejectsWhenModuleNotReady) {
   IEC104Proto::LinkInfo linkResp;
   auto st = service.UpsertLink(&ctx, &linkReq, &linkResp);
   EXPECT_EQ(st.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  IEC104Proto::SetCommunicationModeRequest modeReq;
+  EXPECT_EQ(service.SetCommunicationMode(&ctx, &modeReq, &linkResp).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
 
   IEC104Proto::RenameLinkRequest renameReq;
   st = service.RenameLink(&ctx, &renameReq, &linkResp);
@@ -62,6 +64,7 @@ TEST(IEC104GrpcServiceTest, RejectsNullRequestOrResponse) {
   grpc::ServerContext ctx;
   auto st = service.UpsertLink(&ctx, nullptr, nullptr);
   EXPECT_EQ(st.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(service.SetCommunicationMode(&ctx, nullptr, nullptr).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 
   IEC104Proto::UpsertLinkRequest linkReq;
   st = service.UpsertLink(&ctx, &linkReq, nullptr);
@@ -100,6 +103,14 @@ TEST(IEC104GrpcServiceTest, DelegatesToLinkManager) {
   IEC104Proto::ListLinksResponse listResp;
   st = service.ListLinks(&ctx, nullptr, &listResp);
   EXPECT_TRUE(st.ok());
+  EXPECT_TRUE(listResp.supports_online_mode_switch());
+
+  IEC104Proto::SetCommunicationModeRequest mode;
+  mode.set_conn_name("missing");
+  mode.set_conn_id(1);
+  mode.set_mode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  mode.set_expected_configured_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_EQ(service.SetCommunicationMode(&ctx, &mode, &linkResp).error_code(), grpc::StatusCode::NOT_FOUND);
 
   IEC104Proto::QuerySoeRequest soeReq;
   soeReq.set_conn_name("missing");

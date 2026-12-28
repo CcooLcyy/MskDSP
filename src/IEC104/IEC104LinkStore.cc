@@ -30,6 +30,30 @@ grpc::Status IEC104LinkStore::Load(IEC104Proto::LinksConfig* out) {
   return store.Load(out);
 }
 
+grpc::Status IEC104LinkStore::UpdateCommunicationMode(const IEC104Proto::SetCommunicationModeRequest& request) {
+  IEC104Proto::LinksConfig stored;
+  auto status = Load(&stored);
+  if (!status.ok()) {
+    return status;
+  }
+  // DataCenter 暂不可用的连接仍留在配置库中，不能用内存中的部分链路覆盖它们。
+  for (auto& link : *stored.mutable_links()) {
+    if (link.config().conn_name() != request.conn_name()) {
+      continue;
+    }
+    if (link.pending_delete() || link.conn_id() != request.conn_id() ||
+        link.config().communication_mode() != request.expected_configured_mode()) {
+      break;
+    }
+    if (link.config().has_communication_mode() && link.config().communication_mode() == request.mode()) {
+      return grpc::Status::OK;
+    }
+    link.mutable_config()->set_communication_mode(request.mode());
+    return Save(stored);
+  }
+  return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "配置库中的链路或通信模式已变化，请刷新后重试");
+}
+
 std::filesystem::path IEC104LinkStore::databasePath() const {
   return configDbPath_;
 }

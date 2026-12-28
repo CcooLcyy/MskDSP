@@ -23,6 +23,7 @@
 namespace IEC104 {
 
 class FrameCapture;
+class CommunicationModeState;
 
 struct PointValue {
   uint32_t ioa = 0;
@@ -74,7 +75,8 @@ public:
   using StartDtCallback = std::function<void()>;
 
   explicit TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming = {},
-                   std::shared_ptr<FrameCapture> frameCapture = {});
+                   std::shared_ptr<FrameCapture> frameCapture = {},
+                   IEC104Proto::CommunicationModeStatus modeHistory = {});
   ~TcpLink();
 
   TcpLink(const TcpLink&) = delete;
@@ -84,6 +86,11 @@ public:
   void Stop();
   bool IsRunning() const;
   IEC104Proto::ConnectionState ConnectionState() const;
+  // 返回实际切换发生前的状态，供管理器区分人工和自动来源。
+  IEC104Proto::CommunicationModeStatus ApplyConfiguredMode(IEC104Proto::CommunicationMode mode);
+  IEC104Proto::CommunicationModeStatus ModeStatus() const;
+  // 仅在摘除当前传输对象时调用，不可逆地冻结本对象的模式状态，不操作 TCP。
+  IEC104Proto::CommunicationModeStatus RetireModeStatus();
 
   void SendPointValue(const PointValue& value, uint8_t cause);
   // 显式发送不带时标的点值快照，不改变连接时标配置，也不生成 SOE。
@@ -130,6 +137,8 @@ private:
   IEC104Proto::LinkConfig config_;
   const LinkAlarmTiming alarmTiming_;
   const std::shared_ptr<FrameCapture> frameCapture_;
+  // 同一链路的服务端新接入和客户端重连都从这里取得最新的人工选择。
+  const std::shared_ptr<CommunicationModeState> modes_;
   mutable std::mutex mu_;
   std::jthread thread_;
 

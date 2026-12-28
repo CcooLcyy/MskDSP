@@ -285,7 +285,7 @@ TEST(IEC104PersistenceTest, LoadsPendingDeleteStateAfterRestart) {
   }
 }
 
-// 验证：恢复过程中若单条链路获取 DataCenter 连接失败，不会中断其他链路恢复。
+// 验证单条链路暂时无法恢复时，其他链路仍可运行并保存模式，且不丢失未恢复的记录。
 TEST(IEC104PersistenceTest, ContinuesRestoringOtherLinksWhenSingleLinkFails) {
   ScopedTempDir dir;
   const auto configDbPath = dir.path() / "config.db";
@@ -340,8 +340,24 @@ TEST(IEC104PersistenceTest, ContinuesRestoringOtherLinksWhenSingleLinkFails) {
     auto status = mgr.GetLink("conn-bad", &bad);
     EXPECT_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
 
+    IEC104Proto::SetCommunicationModeRequest change;
+    change.set_conn_name("conn-good");
+    change.set_conn_id(good.conn_id());
+    change.set_expected_configured_mode(good.config().communication_mode());
+    change.set_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    ASSERT_TRUE(mgr.SetCommunicationMode(change, &good).ok());
     ASSERT_TRUE(mgr.StopLink("conn-good").ok());
   }
+
+  // 恢复正常的 DataCenter 后，两条配置都应仍在。
+  LinkManager recovered("IEC104", configDbPath);
+  recovered.setDataCenterStub(initialStub);
+  IEC104Proto::LinkInfo info;
+  ASSERT_TRUE(recovered.GetLink("conn-bad", &info).ok());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  ASSERT_TRUE(recovered.GetLink("conn-good", &info).ok());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  ASSERT_TRUE(recovered.StopLink("conn-good").ok());
 }
 
 // 验证：当 DataCenter 重新分配 conn_id 时，恢复后的链路会改用新 conn_id，并回写 SQLite 链路配置。

@@ -13,6 +13,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 
+#include "IEC104CommunicationMode.hpp"
 #include "IEC104TcpSession.h"
 #include "Logger.h"
 #include "IEC104LibInfo.h"
@@ -92,8 +93,9 @@ grpc::Status parseEndpoint(const IEC104Proto::Endpoint& ep, bool allowAny, tcp::
 }  // namespace
 
 TcpLink::TcpLink(IEC104Proto::LinkConfig config, LinkAlarmTiming alarmTiming,
-                 std::shared_ptr<FrameCapture> frameCapture) :
-  config_(normalizeConfig(config)), alarmTiming_(alarmTiming), frameCapture_(std::move(frameCapture)) {}
+                 std::shared_ptr<FrameCapture> frameCapture, IEC104Proto::CommunicationModeStatus modeHistory) :
+  config_(normalizeConfig(config)), alarmTiming_(alarmTiming), frameCapture_(std::move(frameCapture)),
+  modes_(std::make_shared<CommunicationModeState>(config_.communication_mode(), std::move(modeHistory))) {}
 
 TcpLink::~TcpLink() {
   Stop();
@@ -206,6 +208,19 @@ bool TcpLink::IsRunning() const {
 IEC104Proto::ConnectionState TcpLink::ConnectionState() const {
   std::lock_guard<std::mutex> lock(mu_);
   return connectionState_;
+}
+
+IEC104Proto::CommunicationModeStatus TcpLink::ApplyConfiguredMode(IEC104Proto::CommunicationMode mode) {
+  // 不在运行中改写传输配置副本。模式由当前和未来的会话共享，不需要等待 io_ 回调。
+  return modes_->ApplyConfiguredMode(mode);
+}
+
+IEC104Proto::CommunicationModeStatus TcpLink::ModeStatus() const {
+  return modes_->Snapshot();
+}
+
+IEC104Proto::CommunicationModeStatus TcpLink::RetireModeStatus() {
+  return modes_->Retire();
 }
 
 void TcpLink::SendPointValue(const PointValue& value, uint8_t cause) {
@@ -430,7 +445,7 @@ void TcpLink::startAccept() {
                remote.port());
     }
 
-    auto newSession = std::make_shared<TcpSession>(io_, config_, false, frameCapture_);
+    auto newSession = std::make_shared<TcpSession>(io_, config_, false, frameCapture_, modes_);
     setSession(newSession);
     newSession->Start(std::move(socket));
 
@@ -495,7 +510,7 @@ void TcpLink::startConnect() {
                  remote.address().to_string(),
                  remote.port());
       }
-      auto newSession = std::make_shared<TcpSession>(io_, config_, true, frameCapture_);
+      auto newSession = std::make_shared<TcpSession>(io_, config_, true, frameCapture_, modes_);
       setSession(newSession);
       newSession->Start(std::move(*sock));
     });

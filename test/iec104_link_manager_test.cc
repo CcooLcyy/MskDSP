@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <mutex>
 #include <memory>
@@ -27,6 +28,7 @@
 
 #include "DataCenter_mock.grpc.pb.h"
 #include "IEC104LinkManager.h"
+#include "IEC104LinkStore.h"
 #include "IEC104TcpLink.h"
 #include "support/FakeDataCenter.hpp"
 
@@ -92,6 +94,16 @@ IEC104Proto::Point MakeBoolPoint(const char* tag, uint32_t ioa) {
   return p;
 }
 
+IEC104Proto::SetCommunicationModeRequest MakeModeRequest(const IEC104Proto::LinkInfo& link,
+                                                       IEC104Proto::CommunicationMode mode) {
+  IEC104Proto::SetCommunicationModeRequest request;
+  request.set_conn_name(link.config().conn_name());
+  request.set_conn_id(link.conn_id());
+  request.set_mode(mode);
+  request.set_expected_configured_mode(link.config().communication_mode());
+  return request;
+}
+
 class ScopedTempDir {
 public:
   ScopedTempDir() {
@@ -134,6 +146,12 @@ public:
 
   static void SetStartTransport(LinkManager& mgr, std::function<grpc::Status(TcpLink&, boost::system::error_code*, bool)> start) {
     mgr.startTransport_ = std::move(start);
+  }
+
+  // 仅替换配置存储，便于验证 SQLite 不可访问时不影响活动 TCP 会话。
+  static void SetLinkStorePath(LinkManager& mgr, const std::filesystem::path& path) {
+    std::lock_guard lock(mgr.mu_);
+    mgr.linkStore_ = std::make_unique<IEC104LinkStore>(path);
   }
 
   static std::vector<PointValue> BuildInterrogationSnapshot(LinkManager& mgr, const std::string& connName) {
@@ -187,10 +205,12 @@ TEST(IEC104LinkManagerTest, ValidatesAndPreservesCommunicationModePerLink) {
   IEC104Proto::ListLinksResponse links;
   ASSERT_TRUE(mgr.ListLinks(&links).ok());
   EXPECT_TRUE(links.supports_communication_mode());
+  EXPECT_TRUE(links.supports_online_mode_switch());
   EXPECT_EQ(links.links_size(), 0);
   EXPECT_FALSE(links.has_total_links());
   ASSERT_TRUE(mgr.ListLinks(&links, true).ok());
   EXPECT_TRUE(links.supports_communication_mode());
+  EXPECT_TRUE(links.supports_online_mode_switch());
   ASSERT_TRUE(links.has_total_links());
   EXPECT_EQ(links.total_links(), 0u);
 
@@ -284,6 +304,8 @@ TEST(IEC104LinkManagerTest, DeleteLinkFailureMarksPendingDeleteAndKeepsLocal) {
   IEC104Proto::LinkInfo got;
   ASSERT_TRUE(mgr.GetLink("conn-fail", &got).ok());
   EXPECT_EQ(got.state(), IEC104Proto::LINK_STATE_PENDING_DELETE);
+  EXPECT_EQ(mgr.SetCommunicationMode(MakeModeRequest(got, IEC104Proto::COMMUNICATION_MODE_COMPATIBLE), &info).error_code(),
+            grpc::StatusCode::FAILED_PRECONDITION);
 }
 
 // 验证：当 DataCenter 返回 NOT_FOUND 时，DeleteLink 视为幂等成功并移除本地配置。
@@ -500,7 +522,74 @@ TEST(IEC104LinkManagerTest, UpsertPointTableRejectsWhenLinkRunning) {
   ASSERT_TRUE(mgr.StopLink("conn-running").ok());
 }
 
-// 验证：运行时禁止切换通信模式，停止后更新仍保持 STOPPED，原连接编号不变。
+// 验证：专用接口校验连接身份、模式及配置基线，停用链路上只保存配置，不启动或影响其他连接。
+TEST(IEC104LinkManagerTest, ManualModeSwitchGuardsIdentityAndKeepsStopped) {
+  FakeDataCenterState state;
+  LinkManager mgr("IEC104");
+  mgr.setDataCenterStub(MakeStub(&state));
+  IEC104Proto::LinkInfo link;
+  IEC104Proto::LinkInfo other;
+  ASSERT_TRUE(mgr.UpsertLink(MakeClientLinkReq("mode"), &link).ok());
+  ASSERT_TRUE(mgr.UpsertLink(MakeClientLinkReq("other"), &other).ok());
+  const auto request = MakeModeRequest(link, IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  auto invalid = request;
+  invalid.clear_mode();
+  EXPECT_EQ(mgr.SetCommunicationMode(invalid, &link).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  invalid.set_mode(static_cast<IEC104Proto::CommunicationMode>(7));
+  EXPECT_EQ(mgr.SetCommunicationMode(invalid, &link).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  invalid = request;
+  invalid.clear_expected_configured_mode();
+  EXPECT_EQ(mgr.SetCommunicationMode(invalid, &link).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  invalid = request;
+  invalid.set_conn_id(other.conn_id());
+  EXPECT_EQ(mgr.SetCommunicationMode(invalid, &link).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  ASSERT_TRUE(mgr.SetCommunicationMode(request, &link).ok());
+  EXPECT_EQ(link.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_EQ(link.state(), IEC104Proto::LINK_STATE_STOPPED);
+  ASSERT_TRUE(link.has_mode_status());
+  EXPECT_FALSE(link.mode_status().has_active_mode());
+  EXPECT_EQ(mgr.SetCommunicationMode(request, &link).error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  ASSERT_TRUE(mgr.GetLink("other", &other).ok());
+  EXPECT_EQ(other.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  EXPECT_FALSE(other.mode_status().has_active_mode());
+}
+
+// 验证：另一条链路正在锁外改名时不能用旧快照覆盖已回执的人工模式；改名后可正常保存。
+TEST(IEC104LinkManagerTest, ModeWriteCannotRaceAnotherLinksPersistedRename) {
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  const auto db = dir.path() / "config.db";
+  {
+    LinkManager mgr("IEC104", db);
+    mgr.setDataCenterStub(stub);
+    IEC104Proto::LinkInfo link, renamed;
+    ASSERT_TRUE(mgr.UpsertLink(MakeClientLinkReq("rename"), &renamed).ok());
+    ASSERT_TRUE(mgr.UpsertLink(MakeClientLinkReq("switch"), &link).ok());
+    const auto request = MakeModeRequest(link, IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    std::future<grpc::Status> concurrent;
+    EXPECT_CALL(*stub, RenameConnection(_, _, _))
+        .WillOnce(Invoke([&](grpc::ClientContext*, const DataCenterProto::RenameConnectionRequest& rename,
+                             DataCenterProto::ConnectionInfo* response) {
+          concurrent = std::async(std::launch::async, [&] { return mgr.SetCommunicationMode(request, &link); });
+          // 在改名期间应直接拒绝，避免回归时互相等待导致整个用例挂起。
+          EXPECT_EQ(concurrent.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+          return state.RenameConnection(rename, response);
+        }));
+    ASSERT_TRUE(mgr.RenameLink("rename", "renamed", &renamed).ok());
+    ASSERT_TRUE(concurrent.valid());
+    EXPECT_EQ(concurrent.get().error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    ASSERT_TRUE(mgr.SetCommunicationMode(request, &link).ok());
+  }
+  LinkManager restored("IEC104", db);
+  restored.setDataCenterStub(stub);
+  IEC104Proto::LinkInfo info;
+  ASSERT_TRUE(restored.GetLink("renamed", &info).ok());
+  ASSERT_TRUE(restored.GetLink("switch", &info).ok());
+  EXPECT_EQ(info.config().communication_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+}
+
+// 验证：运行时仍禁止通过整份配置修改模式，停止后更新仍保持 STOPPED，原连接编号不变。
 TEST(IEC104LinkManagerTest, UpsertLinkUpdateKeepsStoppedWhenPointTableReady) {
   FakeDataCenterState state;
   auto stub = MakeStub(&state);
@@ -1547,7 +1636,16 @@ public:
     ASSERT_THAT(response, testing::ElementsAre(0x68, 0x04, 0x0b, 0, 0, 0));
   }
 
-  void Expect(std::initializer_list<Frame> frames) {
+  void SendAck(uint16_t nr) {
+    const std::array<uint8_t, 6> ack{0x68, 0x04, 0x01, 0, static_cast<uint8_t>(nr << 1), static_cast<uint8_t>(nr >> 7)};
+    boost::system::error_code ec;
+    boost::asio::write(client_, boost::asio::buffer(ack), ec);
+    ASSERT_FALSE(ec) << ec.message();
+    // 同一 TCP 的后续 TESTFR 响应表明 S 帧已处理完毕。
+    ASSERT_NO_FATAL_FAILURE(Expect({}));
+  }
+
+  void Expect(std::initializer_list<Frame> frames, int firstSequence = -1) {
     size_t size = 0;
     for (const auto& expected : frames) {
       size += expected.Size();
@@ -1561,6 +1659,10 @@ public:
       SCOPED_TRACE(frame - response.data());
       ASSERT_EQ(frame[0], 0x68);
       ASSERT_EQ(frame[1], expected.Size() - 2);
+      if (firstSequence >= 0) {
+        EXPECT_EQ(frame[2] | (frame[3] << 8), firstSequence << 1);
+        ++firstSequence;
+      }
       EXPECT_EQ(frame[6], expected.type);
       EXPECT_EQ(frame[7] & 0x7F, 1);
       EXPECT_EQ(frame[8], 3);
@@ -1608,6 +1710,144 @@ void ExpectSoeOnActivation(uint16_t port, bool expectReplay) {
 }
 
 }  // 命名空间结束
+
+// 验证：自动进入兼容后同值切回和人工双向切换均保留 TCP、发送序号与数据订阅，重连读取人工配置。
+TEST(IEC104LinkManagerTest, SwitchesLiveModeWithoutResettingConnectionOrLosingHistory) {
+  constexpr auto standard = IEC104Proto::COMMUNICATION_MODE_STANDARD;
+  constexpr auto compatible = IEC104Proto::COMMUNICATION_MODE_COMPATIBLE;
+  constexpr auto name = "mode-live";
+  const auto port = AllocateFreeTcpPort();
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  const auto db = dir.path() / "config.db";
+  {
+    LinkManager mgr("IEC104", db);
+    mgr.setDataCenterStub(MakeStub(&state));
+    IEC104Proto::LinkInfo info;
+    ASSERT_TRUE(mgr.UpsertLink(MakeServerLinkReq(name, "127.0.0.1", port), &info).ok());
+    IEC104Proto::UpsertPointTableRequest points;
+    points.set_conn_name(name);
+    *points.add_points() = MakeBoolPoint("DI", 9);
+    points.mutable_points(0)->set_soe_enabled(false);
+    ASSERT_TRUE(mgr.UpsertPointTable(points).ok());
+    ASSERT_TRUE(mgr.StartLink(name).ok());
+    ASSERT_TRUE(WaitForSubscriptionCreated(state, info.conn_id()));
+    ASSERT_TRUE(mgr.SetCommunicationMode(MakeModeRequest(info, compatible), &info).ok());
+    EXPECT_EQ(info.state(), IEC104Proto::LINK_STATE_RUNNING);
+    EXPECT_FALSE(info.mode_status().has_active_mode());
+
+    SinglePointMaster first;
+    ASSERT_NO_FATAL_FAILURE(first.Connect(port));
+    ASSERT_TRUE(mgr.GetLink(name, &info).ok());
+    EXPECT_EQ(info.mode_status().active_mode(), compatible);
+    ASSERT_TRUE(mgr.SetCommunicationMode(MakeModeRequest(info, standard), &info).ok());
+    ASSERT_TRUE(info.mode_status().has_active_mode());
+    EXPECT_EQ(info.mode_status().active_mode(), standard);
+
+    // 同时保持另一条标准链路在线，核对自动兼容与手动操作的作用范围。
+    constexpr auto otherName = "mode-other";
+    const auto otherPort = AllocateFreeTcpPort();
+    IEC104Proto::LinkInfo other;
+    ASSERT_TRUE(mgr.UpsertLink(MakeServerLinkReq(otherName, "127.0.0.1", otherPort), &other).ok());
+    points.set_conn_name(otherName);
+    ASSERT_TRUE(mgr.UpsertPointTable(points).ok());
+    ASSERT_TRUE(mgr.StartLink(otherName).ok());
+    SinglePointMaster independent;
+    ASSERT_NO_FATAL_FAILURE(independent.Connect(otherPort));
+
+    IEC104Proto::SetSimulationValuesRequest simulation;
+    simulation.set_conn_name(name);
+    auto* point = simulation.add_points();
+    point->set_tag("DI");
+    point->set_type(IEC104Proto::POINT_TYPE_SINGLE);
+    point->set_bool_value(true);
+    IEC104Proto::SimulationSnapshot snapshot;
+    ASSERT_TRUE(mgr.SetSimulationValues(simulation, &snapshot).ok());
+    ASSERT_TRUE(mgr.ApplySimulationValues(name).ok());
+    ASSERT_NO_FATAL_FAILURE(first.Expect({{1, 9, 1}}, 0));
+    ASSERT_NO_FATAL_FAILURE(first.SendAck(9));
+    IEC104Proto::ListLinksResponse list;
+    ASSERT_TRUE(mgr.ListLinks(&list).ok());
+    ASSERT_EQ(list.links_size(), 2);
+    const int target = list.links(0).conn_id() == info.conn_id() ? 0 : 1;
+    ASSERT_EQ(list.links(target).conn_id(), info.conn_id());
+    info = list.links(target);
+    const auto& untouched = list.links(1 - target);
+    EXPECT_EQ(untouched.conn_id(), other.conn_id());
+    ASSERT_TRUE(untouched.mode_status().has_active_mode());
+    EXPECT_EQ(untouched.mode_status().active_mode(), standard);
+    EXPECT_FALSE(untouched.mode_status().automatic());
+    EXPECT_EQ(untouched.mode_status().counts_size(), 0);
+    EXPECT_EQ(info.config().communication_mode(), standard);
+    EXPECT_EQ(info.mode_status().active_mode(), compatible);
+    EXPECT_TRUE(info.mode_status().automatic());
+    EXPECT_GT(info.mode_status().last_auto_switch_unix_ms(), 0);
+    ASSERT_EQ(info.mode_status().counts_size(), 1);
+    EXPECT_EQ(info.mode_status().counts(0).count(), 1u);
+
+    ASSERT_TRUE(mgr.SetCommunicationMode(MakeModeRequest(info, standard), &info).ok());
+    EXPECT_EQ(info.mode_status().active_mode(), standard);
+    EXPECT_FALSE(info.mode_status().automatic());
+    ASSERT_NO_FATAL_FAILURE(first.SendAck(1));
+    ASSERT_TRUE(mgr.ApplySimulationValues(name).ok());
+    ASSERT_NO_FATAL_FAILURE(first.Expect({{1, 9, 1}}, 1));
+    ASSERT_NO_FATAL_FAILURE(first.SendAck(9));
+    ASSERT_TRUE(mgr.GetLink(name, &info).ok());
+    EXPECT_TRUE(info.mode_status().automatic());
+
+    // 主站新连接替换旧连接，自动兼容到此为止；本次模块运行的诊断仍可追溯。
+    SinglePointMaster next;
+    ASSERT_NO_FATAL_FAILURE(next.Connect(port));
+    ASSERT_TRUE(mgr.GetLink(name, &info).ok());
+    ASSERT_TRUE(info.mode_status().has_active_mode());
+    EXPECT_EQ(info.mode_status().active_mode(), standard);
+    EXPECT_FALSE(info.mode_status().automatic());
+    ASSERT_EQ(info.mode_status().counts_size(), 1);
+    EXPECT_EQ(info.mode_status().counts(0).count(), 2u);
+    ASSERT_TRUE(mgr.SetCommunicationMode(MakeModeRequest(info, compatible), &info).ok());
+    EXPECT_EQ(info.mode_status().active_mode(), compatible);
+    // 将目录作为数据库文件以稳定触发保存失败，之前已成功保存的兼容配置必须保留。
+    IEC104LinkManagerTestPeer::SetLinkStorePath(mgr, dir.path());
+    EXPECT_FALSE(mgr.SetCommunicationMode(MakeModeRequest(info, standard), &info).ok());
+    IEC104LinkManagerTestPeer::SetLinkStorePath(mgr, db);
+    ASSERT_TRUE(mgr.GetLink(name, &info).ok());
+    EXPECT_EQ(info.config().communication_mode(), compatible);
+    EXPECT_EQ(info.mode_status().active_mode(), compatible);
+    ASSERT_NO_FATAL_FAILURE(next.Expect({}));
+    EXPECT_EQ(state.GetSubscriptionCreateCount(info.conn_id()), 1u);
+    ASSERT_TRUE(mgr.StopLink(name).ok());
+    ASSERT_TRUE(mgr.GetLink(name, &info).ok());
+    EXPECT_FALSE(info.mode_status().has_active_mode());
+    ASSERT_EQ(info.mode_status().counts_size(), 1);
+    EXPECT_EQ(info.mode_status().counts(0).count(), 2u);
+    const auto lastSwitch = info.mode_status().last_auto_switch_unix_ms();
+    ASSERT_TRUE(mgr.StartLink(name).ok());
+    SinglePointMaster restarted;
+    ASSERT_NO_FATAL_FAILURE(restarted.Connect(port));
+    ASSERT_TRUE(mgr.GetLink(name, &info).ok());
+    ASSERT_TRUE(info.mode_status().has_active_mode());
+    EXPECT_EQ(info.mode_status().active_mode(), compatible);
+    EXPECT_FALSE(info.mode_status().automatic());
+    ASSERT_EQ(info.mode_status().counts_size(), 1);
+    EXPECT_EQ(info.mode_status().counts(0).count(), 2u);
+    EXPECT_EQ(info.mode_status().last_auto_switch_unix_ms(), lastSwitch);
+    ASSERT_NO_FATAL_FAILURE(independent.Expect({}));
+    ASSERT_TRUE(mgr.GetLink(otherName, &other).ok());
+    EXPECT_EQ(other.mode_status().active_mode(), standard);
+    EXPECT_EQ(other.mode_status().last_auto_switch_unix_ms(), 0);
+    EXPECT_EQ(other.mode_status().counts_size(), 0);
+    ASSERT_TRUE(mgr.StopLink(otherName).ok());
+    ASSERT_TRUE(mgr.StopLink(name).ok());
+  }
+
+  LinkManager restored("IEC104", db);
+  restored.setDataCenterStub(MakeStub(&state));
+  IEC104Proto::LinkInfo info;
+  ASSERT_TRUE(restored.GetLink(name, &info).ok());
+  EXPECT_EQ(info.config().communication_mode(), compatible);
+  EXPECT_EQ(info.mode_status().counts_size(), 0);
+  EXPECT_EQ(info.mode_status().last_auto_switch_unix_ms(), 0);
+}
 
 // 验证：首条遥信只建立基线，轮询重复发布同值遥信时不产生 SOE。
 TEST(IEC104LinkManagerTest, RepeatedUnchangedSinglePointDoesNotFormSoe) {

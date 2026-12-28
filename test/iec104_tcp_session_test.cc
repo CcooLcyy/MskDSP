@@ -15,8 +15,10 @@
 #include <poll.h>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include "IEC104CommunicationMode.hpp"
 #include "IEC104LibInfo.h"
 #include "IEC104FrameCapture.h"
 #include "IEC104TcpSession.h"
@@ -337,6 +339,7 @@ IEC104Proto::LinkConfig MakeConfig(const std::string& name,
 struct AckSession {
   boost::asio::io_context io;
   SocketPair sockets = MakeConnectedSockets(io);
+  std::shared_ptr<IEC104::CommunicationModeState> modes;
   std::shared_ptr<IEC104::TcpSession> session;
   std::promise<void> closed;
   std::atomic<int> commands{0};
@@ -344,11 +347,13 @@ struct AckSession {
   std::vector<uint64_t> acknowledged;
   std::jthread worker;
 
-  explicit AckSession(IEC104Proto::CommunicationMode mode, int t1 = 10) {
+  explicit AckSession(IEC104Proto::CommunicationMode mode, int t1 = 10,
+                      std::shared_ptr<IEC104::CommunicationModeState> sharedModes = {}) :
+    modes(sharedModes ? std::move(sharedModes) : std::make_shared<IEC104::CommunicationModeState>(mode)) {
     auto config = MakeConfig("确认序号校验", IEC104Proto::ROLE_SERVER, 5, t1, 5, 15, 8);
     config.mutable_apci()->set_k(2);
     config.set_communication_mode(mode);
-    session = std::make_shared<IEC104::TcpSession>(io, config, false);
+    session = std::make_shared<IEC104::TcpSession>(io, config, false, nullptr, modes);
     session->SetClosedCallback([this]() { closed.set_value(); });
     session->SetCommandCallback([this](const IEC104::CommandValue&) {
       ++commands;
@@ -375,6 +380,12 @@ struct AckSession {
   void Activate() {
     Send(BuildUFrame(kUStartDtAct));
     ASSERT_EQ(Read(), BuildUFrame(kUStartDtCon));
+  }
+
+  // 在对端确认处理完此前发出的报文后，再读取模式及确认回调结果。
+  void CheckAlive() {
+    Send(BuildUFrame(kUTestFrAct));
+    ASSERT_EQ(Read(), BuildUFrame(kUTestFrCon));
   }
 
   void QueueSoe(uint64_t id) {
@@ -408,21 +419,54 @@ struct AckSession {
 };
 }  // 命名空间结束
 
-// 验证标准模式仍在收到第一条越界 S 帧时断开，未确认 SOE 不会被标记送达。
-TEST(IEC104TcpSessionTest, StandardRejectsFirstOutOfRangeAck) {
+// 验证标准模式首次越界立即切换并处理本帧，人工来回切换不能恢复已消耗的容错机会。
+TEST(IEC104TcpSessionTest, ManualSwitchCannotRearmAutomaticTolerance) {
   AckSession link(IEC104Proto::COMMUNICATION_MODE_STANDARD);
   ASSERT_NO_FATAL_FAILURE(link.Activate());
   link.QueueSoe(101);
   ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
   link.Send(BuildSFrame(8463));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  const auto first = link.modes->Snapshot();
+  ASSERT_TRUE(first.has_active_mode());
+  EXPECT_EQ(first.active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_TRUE(first.automatic());
+  EXPECT_GT(first.last_auto_switch_unix_ms(), 0);
+  EXPECT_EQ(first.last_auto_switch_reason(), "S 帧确认号越界");
+  ASSERT_EQ(first.counts_size(), 1);
+  EXPECT_EQ(first.counts(0).reason(), first.last_auto_switch_reason());
+  EXPECT_EQ(first.counts(0).count(), 1u);
+  EXPECT_TRUE(link.Acknowledged().empty());
+
+  const auto beforeStandard = link.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  EXPECT_EQ(beforeStandard.active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_TRUE(beforeStandard.automatic());
+  EXPECT_EQ(beforeStandard.last_auto_switch_unix_ms(), first.last_auto_switch_unix_ms());
+  EXPECT_EQ(link.modes->Snapshot().active_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  EXPECT_FALSE(link.modes->Snapshot().automatic());
+  const auto beforeCompatible = link.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  ASSERT_TRUE(beforeCompatible.has_active_mode());
+  EXPECT_EQ(beforeCompatible.active_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  EXPECT_FALSE(beforeCompatible.automatic());
+  EXPECT_EQ(link.modes->Snapshot().active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_FALSE(link.modes->Snapshot().automatic());
+  link.Send(BuildSFrame(8463));
   link.ExpectClosed();
+  const auto closed = link.modes->Snapshot();
+  EXPECT_FALSE(closed.has_active_mode());
+  EXPECT_FALSE(closed.automatic());
+  EXPECT_EQ(closed.last_auto_switch_unix_ms(), first.last_auto_switch_unix_ms());
+  ASSERT_EQ(closed.counts_size(), 1);
+  EXPECT_EQ(closed.counts(0).count(), 1u);
 }
 
-// 验证兼容模式忽略一次越界，不释放满窗口。只有 S 或 I 帧的有效累计确认推进后才能再次容错。
+// 验证自动和人工兼容共用一次性容错，满窗口只在合法确认推进后释放，重复容错不会重复切换。
 TEST(IEC104TcpSessionTest, CompatibleKeepsWindowUntilCumulativeAckAdvances) {
-  for (const bool useIFrame : {false, true}) {
+  const auto exercise = [](IEC104Proto::CommunicationMode mode, bool useIFrame) {
+    const bool automatic = mode == IEC104Proto::COMMUNICATION_MODE_STANDARD;
+    SCOPED_TRACE(automatic ? "自动切换" : "人工兼容");
     SCOPED_TRACE(useIFrame ? "I 帧确认" : "S 帧确认");
-    AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    AckSession link(mode);
     ASSERT_NO_FATAL_FAILURE(link.Activate());
     link.QueueSoe(101);
     link.QueueSoe(102);
@@ -430,21 +474,45 @@ TEST(IEC104TcpSessionTest, CompatibleKeepsWindowUntilCumulativeAckAdvances) {
     ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
     ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
     link.Send(BuildSFrame(8463));
-    link.Send(BuildUFrame(kUTestFrAct));
-    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+    ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+    const auto first = link.modes->Snapshot();
+    ASSERT_EQ(first.automatic(), automatic);
     EXPECT_TRUE(link.Acknowledged().empty());
 
     link.Send(useIFrame ? BuildIFrame(0, 1, {0xFF, 1, 0, 0, 0, 0}) : BuildSFrame(1));
     ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(2));
     EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+    EXPECT_EQ(link.modes->Snapshot().automatic(), automatic);
     link.Send(BuildSFrame(0));
-    link.Send(BuildUFrame(kUTestFrAct));
-    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+    ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+    const auto second = link.modes->Snapshot();
+    EXPECT_EQ(second.automatic(), automatic);
+    EXPECT_EQ(second.last_auto_switch_unix_ms(), first.last_auto_switch_unix_ms());
+    ASSERT_EQ(second.counts_size(), 1);
+    EXPECT_EQ(second.counts(0).count(), 2u);
     EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+    const auto beforeSave = link.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    EXPECT_EQ(beforeSave.active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    EXPECT_EQ(beforeSave.automatic(), automatic);
+    ASSERT_EQ(beforeSave.counts_size(), 1);
+    EXPECT_EQ(beforeSave.counts(0).count(), 2u);
     link.Send(BuildSFrame(3));
-    link.Send(BuildUFrame(kUTestFrAct));
-    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+    ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
     EXPECT_EQ(link.Acknowledged(), (std::vector<uint64_t>{101, 102, 103}));
+    link.QueueSoe(104);
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(3));
+    link.Send(BuildSFrame(8463));
+    ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+    const auto manual = link.modes->Snapshot();
+    EXPECT_FALSE(manual.automatic());
+    EXPECT_EQ(manual.last_auto_switch_unix_ms(), first.last_auto_switch_unix_ms());
+    EXPECT_EQ(manual.last_auto_switch_reason(), first.last_auto_switch_reason());
+    ASSERT_EQ(manual.counts_size(), 1);
+    EXPECT_EQ(manual.counts(0).count(), 3u);
+  };
+  for (const bool useIFrame : {false, true}) {
+    exercise(IEC104Proto::COMMUNICATION_MODE_STANDARD, useIFrame);
+    exercise(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, useIFrame);
   }
 }
 
@@ -456,8 +524,13 @@ TEST(IEC104TcpSessionTest, CompatibleRejectsSecondInvalidAckWithoutProgress) {
   ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
   link.Send(BuildSFrame(8463));
   link.Send(BuildSFrame(0));
-  link.Send(BuildUFrame(kUTestFrAct));
-  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  const auto manual = link.modes->Snapshot();
+  EXPECT_FALSE(manual.automatic());
+  EXPECT_EQ(manual.last_auto_switch_unix_ms(), 0);
+  EXPECT_TRUE(manual.last_auto_switch_reason().empty());
+  ASSERT_EQ(manual.counts_size(), 1);
+  EXPECT_EQ(manual.counts(0).count(), 1u);
   ASSERT_NO_FATAL_FAILURE(link.Activate());
   link.QueueSoe(102);
   ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
@@ -465,18 +538,24 @@ TEST(IEC104TcpSessionTest, CompatibleRejectsSecondInvalidAckWithoutProgress) {
   link.ExpectClosed();
 }
 
-// 验证兼容模式不会放宽无待确认数据、异常格式 S 帧及携带非法序号的控制 I 帧。
+// 验证两种模式均不会对无待确认数据、异常格式 S 帧及携带非法序号的控制 I 帧进行容错。
 TEST(IEC104TcpSessionTest, CompatibleStillRejectsEmptyWindowMalformedAndCommandFrames) {
   const auto reject = [](const std::vector<uint8_t>& frame, bool pending) {
     SCOPED_TRACE(::testing::PrintToString(frame));
-    AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
-    ASSERT_NO_FATAL_FAILURE(link.Activate());
-    if (pending) {
-      link.QueueSoe(101);
-      ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+    for (const auto mode : {IEC104Proto::COMMUNICATION_MODE_STANDARD, IEC104Proto::COMMUNICATION_MODE_COMPATIBLE}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      AckSession link(mode);
+      ASSERT_NO_FATAL_FAILURE(link.Activate());
+      if (pending) {
+        link.QueueSoe(101);
+        ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+      }
+      link.Send(frame);
+      ASSERT_NO_FATAL_FAILURE(link.ExpectClosed());
+      const auto status = link.modes->Snapshot();
+      EXPECT_EQ(status.counts_size(), 0);
+      EXPECT_EQ(status.last_auto_switch_unix_ms(), 0);
     }
-    link.Send(frame);
-    link.ExpectClosed();
   };
   reject(BuildSFrame(2), false);
   reject({0x68, 0x05, 0x01, 0, 4, 0, 0}, true);
@@ -510,35 +589,170 @@ TEST(IEC104TcpSessionTest, MalformedAckCannotRestoreTolerance) {
   }
 }
 
-// 验证 STOPDT 后重新激活可再次容错，停止前的未确认 SOE 不会被新确认误认。
+// 验证 STOPDT 只清理本轮传输的容错资格，保留自动兼容模式，旧 SOE 不会被新确认误认。
 TEST(IEC104TcpSessionTest, StopDataTransferClearsAckTolerance) {
-  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_STANDARD);
   ASSERT_NO_FATAL_FAILURE(link.Activate());
   link.QueueSoe(101);
   ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
   link.Send(BuildSFrame(8463));
   link.Send(BuildUFrame(0x13));
   ASSERT_EQ(link.Read(), BuildUFrame(0x23));
+  const auto paused = link.modes->Snapshot();
+  ASSERT_TRUE(paused.has_active_mode());
+  EXPECT_TRUE(paused.automatic());
+  EXPECT_EQ(paused.active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
   ASSERT_NO_FATAL_FAILURE(link.Activate());
+  EXPECT_TRUE(link.modes->Snapshot().automatic());
   link.QueueSoe(102);
   ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
   link.Send(BuildSFrame(8463));
   link.Send(BuildSFrame(2));
-  link.Send(BuildUFrame(kUTestFrAct));
-  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
   EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{102});
+  const auto resumed = link.modes->Snapshot();
+  EXPECT_EQ(resumed.last_auto_switch_unix_ms(), paused.last_auto_switch_unix_ms());
+  ASSERT_EQ(resumed.counts_size(), 1);
+  EXPECT_EQ(resumed.counts(0).count(), 2u);
+  // 人工切回标准后，已推进的有效确认应允许后续异常再次触发自动切换。
+  link.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  EXPECT_FALSE(link.modes->Snapshot().automatic());
+  link.QueueSoe(103);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(2));
+  link.Send(BuildSFrame(8463));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  const auto switchedAgain = link.modes->Snapshot();
+  EXPECT_TRUE(switchedAgain.automatic());
+  ASSERT_EQ(switchedAgain.counts_size(), 1);
+  EXPECT_EQ(switchedAgain.counts(0).count(), 3u);
 }
 
-// 验证兼容模式忽略越界确认后，未获有效确认仍由 T1 到期断开。
+// 验证新 TCP 按当前人工值初始化，旧会话迟到的越界和断开都不能修改新会话的状态或累计值。
+TEST(IEC104TcpSessionTest, ReplacedSessionCannotChangeActiveModeOrHistory) {
+  AckSession old(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  ASSERT_NO_FATAL_FAILURE(old.Activate());
+  old.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(old.ExpectSoe(0));
+  old.Send(BuildSFrame(8463));
+  old.Send(BuildSFrame(1));
+  old.QueueSoe(102);
+  ASSERT_NO_FATAL_FAILURE(old.ExpectSoe(1));
+  ASSERT_NO_FATAL_FAILURE(old.CheckAlive());
+  const auto first = old.modes->Snapshot();
+  ASSERT_TRUE(first.automatic());
+
+  AckSession current(IEC104Proto::COMMUNICATION_MODE_STANDARD, 10, old.modes);
+  ASSERT_NO_FATAL_FAILURE(current.Activate());
+  old.Send(BuildSFrame(8463));
+  ASSERT_NO_FATAL_FAILURE(old.ExpectClosed({101}));
+  const auto replacement = current.modes->Snapshot();
+  EXPECT_TRUE(replacement.has_active_mode());
+  EXPECT_EQ(replacement.active_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  EXPECT_FALSE(replacement.automatic());
+  EXPECT_EQ(replacement.last_auto_switch_unix_ms(), first.last_auto_switch_unix_ms());
+  ASSERT_EQ(replacement.counts_size(), 1);
+  EXPECT_EQ(replacement.counts(0).count(), 1u);
+
+  current.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  AckSession next(IEC104Proto::COMMUNICATION_MODE_STANDARD, 10, current.modes);
+  ASSERT_NO_FATAL_FAILURE(next.Activate());
+  EXPECT_EQ(next.modes->Snapshot().active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_FALSE(next.modes->Snapshot().automatic());
+}
+
+// 验证传输层退出时原子保留历史，既有和迟到的 TCP 会话均不能再切换模式或递增计数。
+TEST(IEC104TcpSessionTest, RetiredTransportFreezesHistoryAndRejectsLateSessions) {
+  AckSession old(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  ASSERT_NO_FATAL_FAILURE(old.Activate());
+  old.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(old.ExpectSoe(0));
+  old.Send(BuildSFrame(8463));
+  old.Send(BuildSFrame(1));
+  ASSERT_NO_FATAL_FAILURE(old.CheckAlive());
+  const auto active = old.modes->Snapshot();
+  ASSERT_TRUE(active.automatic());
+  old.QueueSoe(102);
+  ASSERT_NO_FATAL_FAILURE(old.ExpectSoe(1));
+
+  const auto frozen = old.modes->Retire();
+  EXPECT_FALSE(frozen.has_active_mode());
+  EXPECT_FALSE(frozen.automatic());
+  EXPECT_EQ(frozen.last_auto_switch_unix_ms(), active.last_auto_switch_unix_ms());
+  EXPECT_EQ(frozen.last_auto_switch_reason(), active.last_auto_switch_reason());
+  ASSERT_EQ(frozen.counts_size(), 1);
+  EXPECT_EQ(frozen.counts(0).count(), 1u);
+  ASSERT_NO_FATAL_FAILURE(old.CheckAlive());
+  old.Send(BuildSFrame(8463));
+  ASSERT_NO_FATAL_FAILURE(old.ExpectClosed({101}));
+
+  // 模拟旧监听器的接入完成通知晚于管理器摘除传输对象。
+  AckSession late(IEC104Proto::COMMUNICATION_MODE_STANDARD, 10, old.modes);
+  ASSERT_NO_FATAL_FAILURE(late.Activate());
+  EXPECT_FALSE(late.modes->Snapshot().has_active_mode());
+  const auto before = late.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_FALSE(before.has_active_mode());
+  late.QueueSoe(103);
+  ASSERT_NO_FATAL_FAILURE(late.ExpectSoe(0));
+  late.Send(BuildSFrame(8463));
+  ASSERT_NO_FATAL_FAILURE(late.ExpectClosed());
+  const auto repeated = late.modes->Retire();
+  EXPECT_FALSE(repeated.has_active_mode());
+  EXPECT_FALSE(repeated.automatic());
+  EXPECT_EQ(repeated.last_auto_switch_unix_ms(), frozen.last_auto_switch_unix_ms());
+  EXPECT_EQ(repeated.last_auto_switch_reason(), frozen.last_auto_switch_reason());
+  ASSERT_EQ(repeated.counts_size(), 1);
+  EXPECT_EQ(repeated.counts(0).count(), 1u);
+}
+
+// 验证链路功能重新启动时仅沿用诊断历史，人工配置更新不会为未连接的 TCP 虚构运行模式。
+TEST(IEC104TcpSessionTest, RestartUsesOnlyHistoricalModeFields) {
+  IEC104Proto::CommunicationModeStatus history;
+  history.set_active_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  history.set_automatic(true);
+  history.set_last_auto_switch_unix_ms(12345);
+  history.set_last_auto_switch_reason("S 帧确认号越界");
+  auto* count = history.add_counts();
+  count->set_reason(history.last_auto_switch_reason());
+  count->set_count(3);
+  auto modes = std::make_shared<IEC104::CommunicationModeState>(IEC104Proto::COMMUNICATION_MODE_STANDARD, history);
+  const auto before = modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_FALSE(before.has_active_mode());
+  EXPECT_FALSE(before.automatic());
+  EXPECT_EQ(before.last_auto_switch_unix_ms(), 12345);
+  const auto offline = modes->Snapshot();
+  EXPECT_FALSE(offline.has_active_mode());
+  EXPECT_FALSE(offline.automatic());
+  {
+    AckSession link(IEC104Proto::COMMUNICATION_MODE_STANDARD, 10, modes);
+    ASSERT_NO_FATAL_FAILURE(link.Activate());
+    link.QueueSoe(101);
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+    link.Send(BuildSFrame(8463));
+    ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+    EXPECT_FALSE(modes->Snapshot().automatic());
+  }
+  const auto ended = modes->Snapshot();
+  EXPECT_FALSE(ended.has_active_mode());
+  EXPECT_FALSE(ended.automatic());
+  EXPECT_EQ(ended.last_auto_switch_unix_ms(), 12345);
+  EXPECT_EQ(ended.last_auto_switch_reason(), history.last_auto_switch_reason());
+  ASSERT_EQ(ended.counts_size(), 1);
+  EXPECT_EQ(ended.counts(0).count(), 4u);
+}
+
+// 验证自动或人工兼容忽略越界确认后，未获有效确认仍由 T1 到期断开。
 TEST(IEC104TcpSessionTest, IgnoredInvalidAckDoesNotPreventT1Timeout) {
-  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
-  ASSERT_NO_FATAL_FAILURE(link.Activate());
-  link.QueueSoe(101);
-  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
-  link.Send(BuildSFrame(8463));
-  link.Send(BuildUFrame(kUTestFrAct));
-  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrCon));
-  link.ExpectClosed();
+  for (const auto mode : {IEC104Proto::COMMUNICATION_MODE_STANDARD, IEC104Proto::COMMUNICATION_MODE_COMPATIBLE}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    AckSession link(mode, 1);
+    ASSERT_NO_FATAL_FAILURE(link.Activate());
+    link.QueueSoe(101);
+    ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+    link.Send(BuildSFrame(8463));
+    ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+    ASSERT_NO_FATAL_FAILURE(link.ExpectClosed());
+    EXPECT_FALSE(link.modes->Snapshot().has_active_mode());
+  }
 }
 
 // 验证 TCP 会话建立和停止时都会回调独立的连接状态。

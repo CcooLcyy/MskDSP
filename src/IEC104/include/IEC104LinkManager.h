@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -43,6 +44,7 @@ public:
 
   void LoadPersistedConfig();
   grpc::Status UpsertLink(const IEC104Proto::UpsertLinkRequest &request, IEC104Proto::LinkInfo *out);
+  grpc::Status SetCommunicationMode(const IEC104Proto::SetCommunicationModeRequest &request, IEC104Proto::LinkInfo *out);
   grpc::Status RenameLink(const std::string &oldConnName, const std::string &newConnName, IEC104Proto::LinkInfo *out);
   grpc::Status GetLink(const std::string &connName, IEC104Proto::LinkInfo *out) const;
   grpc::Status GetFrameCapture(const std::string &connName, std::shared_ptr<FrameCapture>& out) const;
@@ -105,8 +107,11 @@ private:
     LinkRuntime &operator=(LinkRuntime &&) = default;
 
     bool CancelServerBindRetry();
+    IEC104Proto::CommunicationModeStatus RetireModeStatus();
 
     IEC104Proto::LinkConfig config;
+    // 仅跨链路功能停启保留诊断，不随连接配置写入数据库。
+    IEC104Proto::CommunicationModeStatus modeHistory;
     uint64_t soeReplayGeneration = 0;
     uint32_t connId = 0;
     IEC104Proto::LinkState state = IEC104Proto::LINK_STATE_STOPPED;
@@ -186,7 +191,7 @@ private:
   bool persistenceEnabled() const;
 
   void configureTransportCallbacksLocked(const std::string &connName, LinkRuntime *link);
-  void handleTransportConnectionState(const std::string &connName,
+  void handleTransportConnectionState(const std::string &connName, const TcpLink *source,
                                       IEC104Proto::ConnectionState state);
   void startDataCenterSubscribeLocked(const std::string &connName, LinkRuntime *link);
   // 仅把订阅线程与上下文摘出到 out，实际停止（request_stop + join）由 SubscribeShutdown 在锁外完成。
@@ -230,6 +235,9 @@ private:
 
   // 跨锁外 DataCenter 同步串行提交，避免两个写请求同时通过旧版本检查。
   std::mutex pointTableWriteMutex_;
+  // 重载和改名在 mu_ 外处理整表快照。先取得此锁再取 mu_，防止旧快照覆盖人工选择。
+  // 会话内自动兼容不涉及持久化，不经过此锁。
+  std::shared_mutex linkSnapshotMutex_;
   mutable std::mutex mu_;
   // 工作线程不持有连接指针；停机先摘出线程，释放 mu_ 后再等待退出。
   std::mutex simulationLifecycleMu_;

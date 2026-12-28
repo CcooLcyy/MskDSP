@@ -132,7 +132,8 @@ std::string bytesToHex(const std::vector<uint8_t> &data) {
 }  // namespace
 
 TcpSession::TcpSession(boost::asio::io_context &io, IEC104Proto::LinkConfig config, bool isClient,
-                       std::shared_ptr<FrameCapture> frameCapture) :
+                       std::shared_ptr<FrameCapture> frameCapture,
+                       std::shared_ptr<CommunicationModeState> modes) :
   io_(io),
   socket_(io),
   buffer_(),
@@ -144,11 +145,14 @@ TcpSession::TcpSession(boost::asio::io_context &io, IEC104Proto::LinkConfig conf
   config_(std::move(config)),
   isClient_(isClient),
   apci_(parseApci(config_.apci())),
-  frameCapture_(std::move(frameCapture)) {
+  frameCapture_(std::move(frameCapture)),
+  modes_(modes ? std::move(modes) : std::make_shared<CommunicationModeState>(config_.communication_mode())) {
   initPointBatchSettings();
 }
 
 TcpSession::~TcpSession() {
+  // io_ 直接停止时，断开回调可能尚未执行。
+  modes_->endSession(modeGeneration_);
   t0Timer_.cancel();
   t1Timer_.cancel();
   t2Timer_.cancel();
@@ -182,6 +186,7 @@ void TcpSession::Start(boost::asio::ip::tcp::socket socket) {
   writeQueue_.clear();
   clearRemoteControlState();
   writing_ = false;
+  modeGeneration_ = modes_->beginSession();
   setConnectionState(IEC104Proto::CONNECTION_STATE_CONNECTED);
 
   LOG_INFO("IEC104 会话启动: conn_name={}, 角色={}, k={}, w={}, t0={}, t1={}, t2={}, t3={}", config_.conn_name(), isClient_ ? "客户端" : "服务端", apci_.k, apci_.w, apci_.t0, apci_.t1, apci_.t2, apci_.t3);
@@ -762,11 +767,23 @@ void TcpSession::handleSFrame(const std::vector<uint8_t> &apdu) {
   }
   // 起始字节和 S 帧类型已由分帧入口校验。仅在这里容错，避免放行携带错误确认的控制 I 帧。
   const bool validFormat = apdu.size() == 6 && apdu[1] == 0x04 && apdu[3] == 0 && (apdu[4] & 0x01) == 0;
-  if (config_.communication_mode() == IEC104Proto::COMMUNICATION_MODE_COMPATIBLE && validFormat &&
-      !ignoredOutOfRangeSFrame_ && sendUnacked_ != 0 && seqDistance(sendAckedSeq_, remoteAckSeq) > sendUnacked_) {
+  // 人工和自动兼容共用同一条规则，仅在本帧能实际容错时切换，不能借切换重置容错机会。
+  if (validFormat && !ignoredOutOfRangeSFrame_ && sendUnacked_ != 0 &&
+      seqDistance(sendAckedSeq_, remoteAckSeq) > sendUnacked_) {
+    constexpr auto reason = "S 帧确认号越界";
+    const auto result = modes_->useCompatibility(modeGeneration_, reason);
+    if (!result) {
+      LOG_DEBUG("IEC104 旧会话已失效，不再处理越界 S 帧: conn_name={}, 确认号={}", config_.conn_name(), remoteAckSeq);
+      Stop();
+      return;
+    }
+    if (result->switched) {
+      LOG_WARNING("IEC104 通信模式自动切换: conn_name={}, 标准模式转为兼容模式, 原因={}, 切换时间毫秒={}",
+                  config_.conn_name(), reason, result->switchUnixMs);
+    }
     ignoredOutOfRangeSFrame_ = true;
-    LOG_WARNING("IEC104 兼容模式忽略一次越界 S 帧，等待有效确认: conn_name={}, 确认号={}, 最旧={}, 未确认={}",
-                config_.conn_name(), remoteAckSeq, sendAckedSeq_, sendUnacked_);
+    LOG_WARNING("IEC104 兼容模式忽略一次越界 S 帧，等待有效确认: conn_name={}, 确认号={}, 最旧={}, 未确认={}, 累计容错次数={}",
+                config_.conn_name(), remoteAckSeq, sendAckedSeq_, sendUnacked_, result->count);
     return;
   }
   // 格式异常时保持原确认处理，但不能恢复兼容模式的单次容错资格。
@@ -2321,6 +2338,8 @@ void TcpSession::onT3Timeout(const boost::system::error_code &ec) {
 }
 
 void TcpSession::recordFrameDisconnect() const {
+  // 正常断开和链路停止均经过此处。旧会话迟到的通知不会结束替代它的新会话。
+  modes_->endSession(modeGeneration_);
   if (frameCapture_ && connectionState_ == IEC104Proto::CONNECTION_STATE_CONNECTED) {
     frameCapture_->Publish(IEC104Proto::FRAME_EVENT_KIND_DISCONNECTED, {}, "TCP 会话已断开");
   }
