@@ -160,7 +160,8 @@ class ProtocolTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 provision.convert(bad)
 
-    def test_managed_trust_matches_the_issued_leaf_and_still_checks_the_service_name(self):
+    def managed_tls_pair(self):
+        """临时签发固定服务名的叶证书，服务端也要求客户端出示配套身份。"""
         root = self.fixture_dir
         (root / 'leaf.ext').write_text('basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:NARI\n'
                                        'extendedKeyUsage=serverAuth\n')
@@ -174,29 +175,98 @@ class ProtocolTest(unittest.TestCase):
         saved = host.parse_authorization(provision.convert(self.managed_wire(der)))
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.load_cert_chain(root / 'leaf.pem', root / 'leaf.key')
+        server.load_verify_locations(cadata=self.pem.decode())
+        server.verify_mode = ssl.CERT_REQUIRED
+        return saved, server, der
+
+    def handshake(self, context, server, name):
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        client = context.wrap_bio(incoming, outgoing, server_hostname=name)
+        peer = server.wrap_bio(outgoing, incoming, server_side=True)
+        pending = [client, peer]
+        for _ in range(10):
+            for endpoint in pending.copy():
+                try:
+                    endpoint.do_handshake()
+                except ssl.SSLWantReadError:
+                    continue
+                pending.remove(endpoint)
+            if not pending:
+                self.assertEqual(peer.getpeercert(binary_form=True), self.der)
+                return client
+        self.fail('模拟双向证书握手未在预期轮次结束')
+
+    def test_managed_trust_matches_the_issued_leaf_and_still_checks_the_service_name(self):
+        saved, server, der = self.managed_tls_pair()
         context = protocol.tls_context(saved)
-
-        def handshake(name):
-            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-            client = context.wrap_bio(incoming, outgoing, server_hostname=name)
-            peer = server.wrap_bio(outgoing, incoming, server_side=True)
-            for _ in range(10):
-                try:
-                    client.do_handshake()
-                    return client.getpeercert(binary_form=True)
-                except ssl.SSLWantReadError:
-                    pass
-                try:
-                    peer.do_handshake()
-                except ssl.SSLWantReadError:
-                    pass
-            self.fail('模拟证书握手未在预期轮次结束')
-
-        self.assertEqual(handshake('NARI'), der)
+        self.assertEqual(self.handshake(context, server, 'NARI').getpeercert(binary_form=True), der)
         with self.assertRaises(ssl.SSLCertVerificationError):
-            handshake('other.invalid')
+            self.handshake(context, server, 'other.invalid')
         with self.assertRaises(ValueError):
             protocol.tls_context({**saved, 'tls': {**saved['tls'], 'server_certificate_sha256': '0' * 64}})
+
+    def test_managed_collection_negotiates_device_suite_and_keeps_existing_tls_settings(self):
+        saved, server, der = self.managed_tls_pair()
+        source = mock.MagicMock()
+        source.credentials.return_value = saved
+        with mock.patch.object(subprocess, 'run') as policy:
+            baseline = protocol.tls_context(saved)
+            manual = protocol.tls_context(self.authorization, for_collection=True)
+            policy.assert_not_called()
+            # 从采集入口创建真实上下文，仅替换会发出装置请求的部分。
+            policy.return_value.stdout = b'ECDHE-RSA-AES256-GCM-SHA384:AES256-GCM-SHA384\n'
+            with mock.patch.object(protocol, 'collect', return_value=(TABLES, {})) as collect:
+                self.assertEqual(service.read_device(source)[0], 'ready')
+                collect.assert_called_once()
+                context = collect.call_args.args[1]
+        original = [item['name'] for item in baseline.get_ciphers()]
+        self.assertEqual([item['name'] for item in manual.get_ciphers()], original)
+        expected = original if 'AES256-GCM-SHA384' in original else original + ['AES256-GCM-SHA384']
+        self.assertEqual([item['name'] for item in context.get_ciphers()], expected)
+        self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(context.maximum_version, baseline.maximum_version)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        if hasattr(baseline, 'security_level'):
+            self.assertEqual(context.security_level, baseline.security_level)
+        server.maximum_version = ssl.TLSVersion.TLSv1_2
+        for suite in ('ECDHE-RSA-AES256-GCM-SHA384', 'AES256-GCM-SHA384'):
+            with self.subTest(suite=suite):
+                server.set_ciphers(suite)
+                client = self.handshake(context, server, 'NARI')
+                self.assertEqual(client.version(), 'TLSv1.2')
+                self.assertEqual(client.cipher()[0], suite)
+                self.assertEqual(client.getpeercert(binary_form=True), der)
+                with self.assertRaises(ssl.SSLCertVerificationError):
+                    self.handshake(context, server, 'other.invalid')
+
+    def test_collection_adds_only_the_exact_suite_allowed_by_local_policy_once(self):
+        # 固定为缺少现场套件的客户端，避免测试结果依赖运行器的 Python 默认列表。
+        allowed = b'ECDHE-RSA-AES256-GCM-SHA384:AES256-GCM-SHA384:AES128-GCM-SHA256\n'
+        for answer in (allowed, b'ECDHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES256-GCM-SHA384\n',
+                       FileNotFoundError(), subprocess.TimeoutExpired('openssl', 1),
+                       subprocess.CalledProcessError(1, 'openssl')):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.set_ciphers('ECDHE-RSA-AES256-GCM-SHA384')
+            expected = [item['name'] for item in context.get_ciphers()]
+            with self.subTest(answer=answer), mock.patch.object(subprocess, 'run') as query, \
+                    mock.patch.dict(os.environ, {'OPENSSL_CONF': '/fixture/openssl.cnf', 'UNRELATED': 'fixture'}):
+                if isinstance(answer, bytes):
+                    query.return_value.stdout = answer
+                else:
+                    query.side_effect = answer
+                protocol._collection_ciphers(context)
+                if answer == allowed:
+                    expected.append('AES256-GCM-SHA384')
+                    protocol._collection_ciphers(context)
+                query.assert_called_once()
+                self.assertEqual(query.call_args.args[0], ['/usr/bin/openssl', 'ciphers', '-s', '-tls1_2'])
+                self.assertEqual(query.call_args.kwargs['stdin'], subprocess.DEVNULL)
+                self.assertLessEqual(query.call_args.kwargs['timeout'], 1)
+                self.assertTrue(query.call_args.kwargs['check'])
+                self.assertEqual(query.call_args.kwargs['env']['OPENSSL_CONF'], '/fixture/openssl.cnf')
+                self.assertNotIn('UNRELATED', query.call_args.kwargs['env'])
+                self.assertEqual([item['name'] for item in context.get_ciphers()], expected)
 
     def test_pin_mismatch_closes_before_login(self):
         config = {**self.authorization['tls'], 'server_certificate_sha256': '0' * 64}
@@ -233,11 +303,13 @@ class ProtocolTest(unittest.TestCase):
                     self.fail('握手断流不能发送认证资料')
             for error, reason in ((ssl.SSLCertVerificationError(), 'tls_certificate_failed'),
                                   (ssl.SSLError(), 'tls_handshake_failed')):
+                context.wrap_socket.reset_mock()
                 context.wrap_socket.side_effect = error
                 with self.subTest(reason=reason), self.assertRaises(protocol.Unauthorized) as failure:
                     with protocol.connection(self.authorization['tls'], context, time.monotonic() + 10):
                         self.fail('握手失败时不能进入登录')
                 self.assertEqual(failure.exception.reason, reason)
+                context.wrap_socket.assert_called_once()
 
     def test_maintenance_after_connect_preempts_the_tls_handshake(self):
         context = mock.Mock()
@@ -1340,6 +1412,7 @@ class HostTest(unittest.TestCase):
 
     def test_failed_tls_verification_is_not_retried_on_next_scheduled_collection(self):
         for failure, reason in ((protocol.Unauthorized(), 'authentication_failed'),
+                                (protocol.HandshakeFailed(), 'tls_handshake_failed'),
                                 (ssl.SSLCertVerificationError('内部敏感测试文字'), 'tls_certificate_failed')):
             self.authorize()
             with self.subTest(reason=reason), mock.patch.object(protocol, 'tls_context', return_value=object()), \
@@ -1461,6 +1534,23 @@ class HostTest(unittest.TestCase):
         if not path.exists():
             path.touch(mode=0o600)
         return path
+
+    def test_foreground_can_take_the_device_while_collection_tls_is_prepared(self):
+        self.authorize()
+        with self.maintenance_file('lock').open('rb') as foreground:
+            def prepare(config, *, for_collection):
+                self.assertTrue(for_collection)
+                fcntl.flock(foreground, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return object()
+
+            with mock.patch.object(protocol, 'tls_context', side_effect=prepare) as setup, \
+                    mock.patch.object(protocol, 'collect') as collect:
+                result = service.collect_once(self.host)
+                setup.assert_called_once()
+                self.assertEqual(result['device_state'], 'busy')
+                self.assertEqual(result['addresses'], ADDRESSES)
+                collect.assert_not_called()
+                self.assertFalse(self.host.blocked.exists())
 
     def test_all_foreground_holders_must_leave_before_the_next_collection(self):
         self.authorize()

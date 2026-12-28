@@ -14,6 +14,7 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
 import time
 
 
@@ -93,7 +94,27 @@ def validate_accounts_config(config):
     require(config['operator']['username'] != config['administrator']['username'])
 
 
-def tls_context(config):
+def _collection_ciphers(context):
+    # 现场配套装置协商的 TLS 1.2 套件。只补这一项，原有优先级及独立的 TLS 1.3 列表不变。
+    suite = 'AES256-GCM-SHA384'
+    names = [item['name'] for item in context.get_ciphers() if item['protocol'] != 'TLSv1.3']
+    if not names or suite in names:
+        return
+    try:
+        # 只读本机默认策略，不传采集资料，不访问装置，不指定安全级别或覆盖系统策略。
+        env = {key: value for key, value in os.environ.items() if key.startswith('OPENSSL_')}
+        policy = subprocess.run(
+            ['/usr/bin/openssl', 'ciphers', '-s', '-tls1_2'], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=1, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        LOG.warning('无法核对本机 TLS 套件，纵密采集沿用原有列表')
+        return
+    if suite.encode('ascii') in policy.stdout.strip().split(b':'):
+        context.set_ciphers(':'.join([*names, suite]))
+
+
+def tls_context(config, *, for_collection=False):
     require(isinstance(config, dict) and set(config) == {'version', 'operator', 'administrator', 'tls'})
     validate_accounts_config(config)
     tls = config['tls']
@@ -117,6 +138,8 @@ def tls_context(config):
         require(hmac.compare_digest(hashlib.sha256(anchor).hexdigest(), tls['server_certificate_sha256']))
         # Python 3.9 尚未导出该枚举，宿主机 OpenSSL 1.1.1 已支持相同验证标志。
         context.verify_flags |= getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0x80000)
+        if for_collection:
+            _collection_ciphers(context)
     context.load_verify_locations(cadata=tls['ca_pem'])
     with memory_file(tls['client_certificate_pem']) as cert, memory_file(tls['client_private_key_pem']) as key:
         context.load_cert_chain(cert, key, password=lambda: tls.get('key_password', ''))
@@ -155,6 +178,9 @@ def connection(tls, context, deadline, check=None):
             pin = tls.get('server_certificate_sha256')
             if pin and not hmac.compare_digest(hashlib.sha256(session.getpeercert(binary_form=True)).hexdigest(), pin.lower()):
                 raise CertificateFailed()
+            cipher = session.cipher()
+            if cipher:
+                LOG.info('纵密采集连接已通过校验，协议=%s，套件=%s', session.version(), cipher[0])
             yield session
 
 

@@ -26,7 +26,8 @@ def read_device(host):
         if credentials is None:
             return 'unconfigured', {}, {}
         host.check_available()
-        context = protocol.tls_context(credentials)
+        # 先在装置锁外准备两角色共用的 TLS 参数，前台无需等待本机套件查询。
+        context = protocol.tls_context(credentials, for_collection=True)
     except Busy:
         return 'busy', {}, {}
     except (protocol.Unauthorized, OSError, ValueError, RecursionError):
