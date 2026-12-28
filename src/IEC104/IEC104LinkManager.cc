@@ -109,6 +109,18 @@ LinkManager::LinkManager(std::string moduleName, std::filesystem::path configDbP
 
 LinkManager::~LinkManager() {
   StopSimulationPeriodicReports();
+
+  // 订阅线程通过 this 访问 dataCenter_，传输层回调也会持锁查表。
+  // 默认成员析构会先释放客户端，必须趁两者都有效时在锁外回收全部链路。
+  decltype(linksByName_) retiringLinks;
+  {
+    std::lock_guard lock(mu_);
+    retiringLinks.swap(linksByName_);
+  }
+  if (!retiringLinks.empty()) {
+    LOG_INFO("IEC104 管理器退出，在锁外回收链路: 链路数={}", retiringLinks.size());
+    retiringLinks.clear();
+  }
 }
 
 IEC104Proto::CommunicationModeStatus LinkManager::LinkRuntime::RetireModeStatus() {
@@ -130,11 +142,25 @@ LinkManager::LinkRuntime::~LinkRuntime() {
   if (frameCapture) {
     frameCapture->Close();
   }
-  if (!transport) {
-    return;
+  // 三类订阅均可能阻塞在读取中，先全部取消。
+  dcSubscribeThread.request_stop();
+  dcTimeSyncThread.request_stop();
+  dcCommandThread.request_stop();
+  if (transport) {
+    // 等待订阅退出前先停止接收旧链路的请求。只摘除 TcpLink 自身加锁的回调，
+    // 避免在 IO 线程执行期间改写会话回调。传输对象本身保留到订阅线程退出。
+    transport->SetConnectionStateCallback(nullptr);
+    transport->SetAlarmCallbacks({}, {});
+    transport->Stop();
   }
-  detachTransportCallbacks(transport.get());
-  LOG_INFO("IEC104 链路析构前已摘除传输层回调: conn_name={}", config.conn_name());
+  for (auto *thread : {&dcSubscribeThread, &dcTimeSyncThread, &dcCommandThread}) {
+    if (thread->joinable()) {
+      thread->join();
+    }
+  }
+  if (transport) {
+    LOG_INFO("IEC104 链路已回收订阅和传输线程: conn_name={}", config.conn_name());
+  }
 }
 
 LinkManager::SubscribeShutdown::~SubscribeShutdown() {

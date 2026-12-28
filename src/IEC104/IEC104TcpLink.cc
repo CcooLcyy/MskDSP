@@ -366,16 +366,9 @@ void TcpLink::SetAlarmCallbacks(AlarmRaisedCallback onRaised, StartDtCallback on
 void TcpLink::run(std::stop_token st) {
   ioStopToken_ = st;
   boost::asio::executor_work_guard<boost::asio::io_context::executor_type> guard(io_.get_executor());
-  std::stop_callback cb(st, [this]() {
-    boost::system::error_code ec;
-    if (acceptor_) {
-      acceptor_->close(ec);
-    }
-    if (reconnectTimer_) {
-      reconnectTimer_->cancel();
-    }
-    io_.stop();
-  });
+  // 停止回调可能在调用方线程执行。跨线程只停止事件循环，避免与监听或重连初始化并发；
+  // Stop 等待 IO 线程退出后统一释放监听器和定时器。
+  std::stop_callback cb(st, [this]() { io_.stop(); });
   if (st.stop_requested()) {
     return;
   }

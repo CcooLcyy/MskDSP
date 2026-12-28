@@ -291,6 +291,27 @@ TEST(IEC104TcpLinkTest, StopDtPausesInterruptionMonitoringAndLinkStopCancelsTime
   EXPECT_FALSE(alarms.WaitForRaised(1, 1100ms));
 }
 
+// 验证服务端刚启动即停止时释放监听端口，重启后同一端口仍能处理 STARTDT。
+TEST(IEC104TcpLinkTest, ImmediateStopReleasesListenerForRestart) {
+  const auto config = MakeServerConfig("");
+  const auto port = static_cast<uint16_t>(config.local().port());
+  IEC104::TcpLink link(config);
+  ASSERT_TRUE(link.Start().ok());
+  link.Stop();
+  ASSERT_FALSE(link.IsRunning());
+  {
+    // Start 也会清理旧监听器，须在再次启动前独立验证端口已经释放。
+    asio::io_context io;
+    tcp::acceptor probe(io, tcp::endpoint(asio::ip::address_v4::loopback(), port));
+    EXPECT_TRUE(probe.is_open());
+  }
+
+  ASSERT_TRUE(link.Start().ok());
+  auto client = ConnectLoopback(port);
+  SendStartDtAct(client.socket);
+  EXPECT_TRUE(ReadStartDtCon(client.socket));
+}
+
 // 验证服务端 TcpLink 在无会话、建立会话和对端断开时报告连接状态。
 TEST(IEC104TcpLinkTest, ServerConnectionStateTracksAcceptedSession) {
   auto config = MakeServerConfig("");

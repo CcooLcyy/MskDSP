@@ -1530,6 +1530,9 @@ bool WaitForSubscriptionCreated(const FakeDataCenterState& state, uint32_t connI
 // 下一轮 Read 入口才确认上一条业务处理结束，避免把出队、首次 SOE 或空闲 EOF 当成处理完成。
 class SubscriptionProgress {
 public:
+  // 在订阅线程中观察流结束时的资源状态，回调须在启动订阅前设置。
+  std::function<void()> onFinish;
+
   void Acknowledge() {
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -1565,7 +1568,13 @@ public:
 
   bool NextMessageSize(uint32_t* size) override { return reader_->NextMessageSize(size); }
   void WaitForInitialMetadata() override { reader_->WaitForInitialMetadata(); }
-  grpc::Status Finish() override { return reader_->Finish(); }
+  grpc::Status Finish() override {
+    auto status = reader_->Finish();
+    if (progress_->onFinish) {
+      progress_->onFinish();
+    }
+    return status;
+  }
 
 private:
   std::unique_ptr<grpc::ClientReaderInterface<DataCenterProto::PointUpdate>> reader_;
@@ -1847,6 +1856,40 @@ TEST(IEC104LinkManagerTest, SwitchesLiveModeWithoutResettingConnectionOrLosingHi
   EXPECT_EQ(info.config().communication_mode(), compatible);
   EXPECT_EQ(info.mode_status().counts_size(), 0);
   EXPECT_EQ(info.mode_status().last_auto_switch_unix_ms(), 0);
+}
+
+// 验证：管理器直接退出时，先结束正在读取的订阅，再释放 DataCenter 客户端。
+TEST(IEC104LinkManagerTest, DestructionFinishesSubscriptionBeforeReleasingDataCenterStub) {
+  ScopedTempDir dir;
+  FakeDataCenterState state;
+  auto progress = std::make_shared<SubscriptionProgress>();
+  auto stub = MakeProcessingAwareStub(&state, progress);
+  const std::weak_ptr<DataCenterProto::MockDataCenterServiceStub> lifetime = stub;
+  bool aliveAtFinish = false;
+  progress->onFinish = [&] { aliveAtFinish = !lifetime.expired(); };
+
+  IEC104Proto::LinkInfo info;
+  {
+    LinkManager mgr("IEC104", dir.path() / "config.db");
+    mgr.setDataCenterStub(std::move(stub));
+    constexpr auto name = "conn-shutdown";
+    ASSERT_TRUE(mgr.UpsertLink(MakeServerLinkReq(name, "127.0.0.1", AllocateFreeTcpPort()), &info).ok());
+    IEC104Proto::UpsertPointTableRequest table;
+    table.set_conn_name(name);
+    *table.add_points() = MakeBoolPoint("DI-1", 9);
+    ASSERT_TRUE(mgr.UpsertPointTable(table).ok());
+    ASSERT_TRUE(mgr.StartLink(name).ok());
+    ASSERT_TRUE(WaitForSubscriptionCreated(state, info.conn_id()));
+
+    // 等到下一次 Read，确保 Subscribe 已返回且测试未额外持有客户端，不显式停链。
+    state.DeliverUpdate(MakeSinglePointUpdate(info.conn_id(), "DI-1", true, 1000));
+    ASSERT_TRUE(progress->WaitForProcessed(1));
+    ASSERT_EQ(state.GetSubscriptionCount(info.conn_id()), 1u);
+  }
+
+  EXPECT_TRUE(aliveAtFinish);
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(state.GetSubscriptionCount(info.conn_id()), 0u);
 }
 
 // 验证：首条遥信只建立基线，轮询重复发布同值遥信时不产生 SOE。

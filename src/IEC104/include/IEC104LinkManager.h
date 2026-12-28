@@ -97,9 +97,7 @@ private:
 
   struct LinkRuntime {
     LinkRuntime() = default;
-    // 析构前必须先摘除传输层回调：连接状态回调会反向获取 LinkManager::mu_，
-    // 若析构发生在持锁期间（例如模块启动阶段重载配置时替换链路表），
-    // 会因同一线程重入非递归互斥量而死锁。
+    // 运行中的链路必须在 LinkManager::mu_ 外析构，订阅和传输线程退出时仍可能回查链路表。
     ~LinkRuntime();
     LinkRuntime(const LinkRuntime &) = delete;
     LinkRuntime &operator=(const LinkRuntime &) = delete;

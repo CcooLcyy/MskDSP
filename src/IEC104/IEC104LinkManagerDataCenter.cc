@@ -347,6 +347,10 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
       [this, connName, ctx, connId, tags, metaByTag, transport, replayGeneration,
        reports = link->singleReports](std::stop_token st) {
     std::stop_callback cb(st, [&ctx]() { ctx->TryCancel(); });
+    // 自动恢复后可能立即退出，尚未调度到的线程无需再创建订阅。
+    if (st.stop_requested()) {
+      return;
+    }
 
     auto reader = dataCenter_.Subscribe(ctx.get(), connId, tags, false);
     if (!reader) {
@@ -456,7 +460,7 @@ void LinkManager::startDataCenterSubscribeLocked(const std::string& connName, Li
                   finishStatus.error_message());
       std::lock_guard<std::mutex> lock(mu_);
       auto it = linksByName_.find(connName);
-      if (it != linksByName_.end()) {
+      if (it != linksByName_.end() && it->second.dcSubscribeContext == ctx) {
         it->second.lastError = finishStatus.error_message();
       }
     }
@@ -540,6 +544,9 @@ void LinkManager::startTimeSyncSubscribeLocked(const std::string& connName, Link
       IEC104LibInfo.LIB_NAME,
       [this, connName, ctx, connId, tags, transport](std::stop_token st) {
     std::stop_callback cb(st, [&ctx]() { ctx->TryCancel(); });
+    if (st.stop_requested()) {
+      return;
+    }
 
     auto reader = dataCenter_.Subscribe(ctx.get(), connId, tags, false);
     if (!reader) {
@@ -548,7 +555,7 @@ void LinkManager::startTimeSyncSubscribeLocked(const std::string& connName, Link
     }
 
     DataCenterProto::PointUpdate update;
-    while (reader->Read(&update)) {
+    while (!st.stop_requested() && reader->Read(&update)) {
       int64_t tsMs = update.ts_ms();
       if (tsMs <= 0) {
         switch (update.value().kind_case()) {
@@ -590,7 +597,7 @@ void LinkManager::startTimeSyncSubscribeLocked(const std::string& connName, Link
                   finishStatus.error_message());
       std::lock_guard<std::mutex> lock(mu_);
       auto it = linksByName_.find(connName);
-      if (it != linksByName_.end()) {
+      if (it != linksByName_.end() && it->second.dcTimeSyncContext == ctx) {
         it->second.lastError = finishStatus.error_message();
       }
     }
@@ -664,6 +671,9 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
       IEC104LibInfo.LIB_NAME,
       [this, connName, ctx, connId, tags, metaByTag, transport](std::stop_token st) {
     std::stop_callback cb(st, [&ctx]() { ctx->TryCancel(); });
+    if (st.stop_requested()) {
+      return;
+    }
 
     auto reader = dataCenter_.Subscribe(ctx.get(), connId, tags, false);
     if (!reader) {
@@ -672,7 +682,7 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
     }
 
     DataCenterProto::PointUpdate update;
-    while (reader->Read(&update)) {
+    while (!st.stop_requested() && reader->Read(&update)) {
       if (update.src_conn_id() == connId) {
         continue;
       }
@@ -738,7 +748,7 @@ void LinkManager::startCommandSubscribeLocked(const std::string& connName, LinkR
                   finishStatus.error_message());
       std::lock_guard<std::mutex> lock(mu_);
       auto it = linksByName_.find(connName);
-      if (it != linksByName_.end()) {
+      if (it != linksByName_.end() && it->second.dcCommandContext == ctx) {
         it->second.lastError = finishStatus.error_message();
       }
     }
