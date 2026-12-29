@@ -4,6 +4,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -120,10 +121,20 @@ protected:
     EXPECT_TRUE(status.ok()) << status.error_message();
     return result;
   }
-  void Result(const std::string &id, const std::string &expected) {
+  static void ReadyExtensions(const fs::path &dir) {
+    const auto path = dir / "vertical-backup.json";
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    Write(path, R"({"version":1,"captured_at":)" + std::to_string(now) +
+                R"(,"address_state":"missing","addresses":[],"device_state":"ready",)"
+                R"("tables":{"network":"","routes":"","tunnels":"","policies":""},"certificates":[]})");
+    fs::permissions(path, fs::perms::owner_write | fs::perms::owner_read);
+  }
+  void Result(const std::string &id, const std::string &expected, uint32_t expectedScope = 0) {
     std::string state, message;
-    ASSERT_TRUE(SnapshotStore(target).RestoreResult(id, &state, &message).ok());
+    uint32_t scope = 99;
+    ASSERT_TRUE(SnapshotStore(target).RestoreResult(id, &state, &message, &scope).ok());
     EXPECT_EQ(state, expected);
+    EXPECT_EQ(scope, expectedScope);
     EXPECT_FALSE(message.empty());
     EXPECT_EQ(message.find("target-secret"), std::string::npos);
   }
@@ -142,7 +153,7 @@ TEST_F(SnapshotTest, LiveAccessMustMatchTheCredentialOnDisk) {
   std::string state, message;
   EXPECT_EQ(live.Capture(&rejected).error_code(), grpc::StatusCode::ABORTED);
   EXPECT_EQ(live.Preview(before.payload, &plan).error_code(), grpc::StatusCode::ABORTED);
-  EXPECT_EQ(live.StageRestore(before.payload, before.sha256, false, "old").error_code(), grpc::StatusCode::ABORTED);
+  EXPECT_EQ(live.StageRestore(before.payload, before.sha256, RestoreScope::Legacy(false), "old").error_code(), grpc::StatusCode::ABORTED);
   EXPECT_EQ(live.RestoreResult("old", &state, &message).error_code(), grpc::StatusCode::ABORTED);
   EXPECT_FALSE(fs::exists(target / detail::kPrivateDirectory / detail::kPending));
 }
@@ -154,7 +165,7 @@ TEST_F(SnapshotTest, PublishedPendingSurvivesAnUncertainDirectorySync) {
   SnapshotStore store(target);
   bool published = false;
   failDirectoryAfterFile = detail::kPending;
-  EXPECT_FALSE(store.StageRestore(desired.payload, Capture(target).sha256, false, "pending-sync", &published).ok());
+  EXPECT_FALSE(store.StageRestore(desired.payload, Capture(target).sha256, RestoreScope::Legacy(false), "pending-sync", &published).ok());
   ASSERT_TRUE(published);
   Result("pending-sync", "pending");
   ASSERT_TRUE(store.RecoverPending().ok());
@@ -173,7 +184,7 @@ TEST_F(SnapshotTest, UncertainResultCommitNeverRollsBackAnAppliedReceipt) {
   for (bool lost : {true, false}) {
     const std::string id = lost ? "lost" : "retained";
     const auto name = detail::Digest(id) + ".result";
-    ASSERT_TRUE(store.StageRestore(desired.payload, original.sha256, false, id).ok());
+    ASSERT_TRUE(store.StageRestore(desired.payload, original.sha256, RestoreScope::Legacy(false), id).ok());
     failDirectoryAfterFile = name;
     ASSERT_FALSE(store.RecoverPending().ok());
     EXPECT_EQ(Capture(target).sha256, desired.sha256);
@@ -288,7 +299,7 @@ TEST_F(SnapshotTest, RoundTripsAllManagedSectionsAndRestoresMissingRows) {
   ASSERT_TRUE(store.Preview(full.payload, &plan).ok());
   EXPECT_EQ(plan.changes.size(), 18u);
   EXPECT_TRUE(plan.network_changed);  // 拨号差异独立展示，未勾选时不列作业务写入。
-  ASSERT_TRUE(store.StageRestore(full.payload, plan.current_sha256, true, "full").ok());
+  ASSERT_TRUE(store.StageRestore(full.payload, plan.current_sha256, RestoreScope::Legacy(true), "full").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("full", "applied");
   const auto restored = Capture(target);
@@ -299,7 +310,7 @@ TEST_F(SnapshotTest, RoundTripsAllManagedSectionsAndRestoresMissingRows) {
   AGCProto::GroupsConfig groups;
   ASSERT_TRUE(Load(target, "AGC", "groups", &groups));
   EXPECT_EQ(groups.ByteSizeLong(), 0u);
-  ASSERT_TRUE(store.StageRestore(blank.payload, restored.sha256, true, "empty").ok());
+  ASSERT_TRUE(store.StageRestore(blank.payload, restored.sha256, RestoreScope::Legacy(true), "empty").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("empty", "applied");
   EXPECT_FALSE(Load(target, "AGC", "groups", &groups));
@@ -319,7 +330,7 @@ TEST_F(SnapshotTest, RejectsCorruptionAndUnsafeInputs) {
   image.mutable_parts(1)->set_id(image.parts(0).id());
   EXPECT_FALSE(store.Preview(image.SerializeAsString(), &plan).ok());
   fs::remove(target / "platform_access.json");
-  EXPECT_FALSE(store.StageRestore(original.payload, Capture(target).sha256, false, "no-id").ok());
+  EXPECT_FALSE(store.StageRestore(original.payload, Capture(target).sha256, RestoreScope::Legacy(false), "no-id").ok());
   Mqtt(source, "test");
   Sql(source, "UPDATE config_blobs SET checksum='bad'");
   Snapshot result;
@@ -338,18 +349,18 @@ TEST_F(SnapshotTest, RechecksPreviewAndTargetOnRecovery) {
   ASSERT_TRUE(store.Preview(incoming.payload, &plan).ok());
   ASSERT_FALSE(plan.changes.empty());
   EXPECT_FALSE(plan.network_changed);
-  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, false, "switch").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, RestoreScope::Legacy(false), "switch").ok());
   Result("switch", "pending");
-  EXPECT_FALSE(store.StageRestore(incoming.payload, plan.current_sha256, false, "second").ok());
+  EXPECT_FALSE(store.StageRestore(incoming.payload, plan.current_sha256, RestoreScope::Legacy(false), "second").ok());
   Access(target, "target-device", "changed-token", 8);
   ASSERT_TRUE(SnapshotStore(target).RecoverPending().ok());
   Result("switch", "failed");
   EXPECT_EQ(Capture(target).sha256, plan.current_sha256);
-  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, false, "stale").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, RestoreScope::Legacy(false), "stale").ok());
   Mqtt(target, "newer");
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("stale", "failed");
-  EXPECT_FALSE(store.StageRestore(incoming.payload, plan.current_sha256, false, "again").ok());
+  EXPECT_FALSE(store.StageRestore(incoming.payload, plan.current_sha256, RestoreScope::Legacy(false), "again").ok());
   ModbusRTUProto::MqttConfig mqtt;
   ASSERT_TRUE(Load(target, "ModbusRTU", "mqtt", &mqtt));
   EXPECT_EQ(mqtt.host(), "newer");
@@ -357,7 +368,7 @@ TEST_F(SnapshotTest, RechecksPreviewAndTargetOnRecovery) {
   EXPECT_EQ(store.RestoreResult("unknown", &state, &message).error_code(), grpc::StatusCode::NOT_FOUND);
 }
 
-// 校验旧版普通网络内容仍可读取，且无论是否选择专网都不会写到新设备。
+// 校验旧版普通网络内容仍可读取，旧来源只允许恢复业务，不能把原网络字段写到新设备。
 TEST_F(SnapshotTest, LegacySnapshotNeverChangesOrdinaryAccess) {
   auto snapshot = Capture(source);
   wire::Image legacy;
@@ -376,10 +387,204 @@ TEST_F(SnapshotTest, LegacySnapshotNeverChangesOrdinaryAccess) {
   RestorePlan plan;
   ASSERT_TRUE(store.Preview(legacy.SerializeAsString(), &plan).ok());
   EXPECT_FALSE(plan.network_changed);
-  ASSERT_TRUE(store.StageRestore(legacy.SerializeAsString(), plan.current_sha256, true, "legacy").ok());
+  const auto bytes = legacy.SerializeAsString();
+  const auto digest = plan.current_sha256;
+  for (const auto mask : {0u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u}) {
+    EXPECT_FALSE(store.Preview(bytes, &plan, RestoreScope::Selected(mask)).ok());
+    EXPECT_FALSE(store.StageRestore(bytes, digest, RestoreScope::Selected(mask), "forbidden").ok());
+  }
+  EXPECT_FALSE(store.StageRestore(bytes, digest, RestoreScope::Legacy(true), "legacy-network").ok());
+  ASSERT_TRUE(store.Preview(bytes, &plan, RestoreScope::Selected(1)).ok());
+  ASSERT_TRUE(store.StageRestore(bytes, digest, RestoreScope::Selected(1), "scoped").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("scoped", "applied", 1);
+  ASSERT_TRUE(store.StageRestore(bytes, Capture(target).sha256, RestoreScope::Legacy(false), "legacy").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("legacy", "applied");
   EXPECT_EQ(settings, Read(target / "platform_access.json"));
+}
+
+class ScopedSnapshotTest : public SnapshotTest, public ::testing::WithParamInterface<uint32_t> {};
+
+// 七种组合全部从同一类完整快照预演，核对拨号、两个自启列表、业务记录、身份和原编号查询。
+TEST_P(ScopedSnapshotTest, RestoresOnlyTheSelectedDomains) {
+  const uint32_t mask = GetParam();
+  const auto scope = RestoreScope::Selected(mask);
+  const bool business = (mask & 1u) != 0;
+  const bool dispatch = (mask & 2u) != 0;
+  Mqtt(source, "source.example");
+  Mqtt(target, "own.example");
+  Dial(source, "source", 42);
+  Dial(target, "own", 7);
+  ReadyExtensions(source);
+  ReadyExtensions(target);
+  ModuleManagerProto::ModuleInfos from, own;
+  from.add_module_info()->set_module_name("AGC");
+  auto *cell = own.add_module_info();
+  cell->set_module_name("CellularDialer");
+  cell->set_lib_name("target-dialer");
+  auto *local = own.add_module_info();
+  local->set_module_name("AVC");
+  local->set_lib_name("target-library");
+  Save(source, "ModuleManager", "module_start_config", from);
+  Save(target, "ModuleManager", "module_start_config", own);
+  Write(source / "module_manager.jsonc", R"({"auto_start_modules":["AGC"]})");
+  Write(target / "module_manager.jsonc", R"({"local":true,"auto_start_modules":["CellularDialer","AVC"]})");
+  const auto access = Read(target / "platform_access.json");
+  const auto external = Read(target / "vertical-backup.json");
+  const auto before = Capture(target);
+  const auto incoming = Capture(source);
+  SnapshotStore store(target);
+  RestorePlan plan;
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+  EXPECT_EQ(plan.current_sha256, before.sha256);
+  EXPECT_EQ(plan.changes.size(), business ? 3u : 0u);
+  EXPECT_EQ(plan.dispatch_changes.size(), dispatch ? 3u : 0u);
+  EXPECT_EQ(plan.network_changed, dispatch);
+  EXPECT_EQ(Capture(target).payload, before.payload);
+  ASSERT_TRUE(store.StageRestore(incoming.payload, before.sha256, scope, "selected").ok());
+  EXPECT_EQ(Capture(target).payload, before.payload);
+  if (mask == 4) {
+    Result("selected", "authorized", mask);
+    EXPECT_FALSE(fs::exists(target / detail::kPrivateDirectory / detail::kPending));
+    EXPECT_FALSE(fs::exists(target / detail::kPrivateDirectory / detail::kUndo));
+  } else {
+    Result("selected", "pending", mask);
+    EXPECT_FALSE(store.StageRestore(incoming.payload, before.sha256, RestoreScope::Selected(4), "other").ok());
+    EXPECT_FALSE(store.StageRestore(incoming.payload, before.sha256, RestoreScope::Legacy(false), "selected").ok());
+  }
+  ASSERT_TRUE(SnapshotStore(target).RecoverPending().ok());
+  Result("selected", mask == 4 ? "authorized" : "applied", mask);
+  EXPECT_FALSE(store.StageRestore(incoming.payload, Capture(target).sha256, scope, "selected").ok());
+  EXPECT_EQ(Read(target / "platform_access.json"), access);
+  EXPECT_EQ(Read(target / "vertical-backup.json"), external);
+  ModbusRTUProto::MqttConfig mqtt;
+  ASSERT_TRUE(Load(target, "ModbusRTU", "mqtt", &mqtt));
+  EXPECT_EQ(mqtt.host(), business ? "source.example" : "own.example");
+  CellularDialerProto::DialerConfig dial;
+  ASSERT_TRUE(Load(target, "CellularDialer", "dialer", &dial));
+  EXPECT_EQ(dial.apn(), dispatch ? "source" : "own");
+  EXPECT_EQ(dial.revision(), dispatch ? 8u : 7u);
+  ModuleManagerProto::ModuleInfos restored;
+  ASSERT_TRUE(Load(target, "ModuleManager", "module_start_config", &restored));
+  ASSERT_EQ(restored.module_info_size(), dispatch ? 1 : 2);
+  if (!dispatch) EXPECT_EQ(restored.module_info(0).module_name(), "CellularDialer");
+  for (const auto &module : restored.module_info()) {
+    if (module.module_name() == "CellularDialer") {
+      EXPECT_FALSE(dispatch);
+      EXPECT_EQ(module.lib_name(), "target-dialer");
+    } else {
+      EXPECT_EQ(module.module_name(), business ? "AGC" : "AVC");
+      EXPECT_EQ(module.lib_name(), business ? "" : "target-library");
+    }
+  }
+  const auto startup = Read(target / "module_manager.jsonc");
+  EXPECT_NE(startup.find(R"("local":true)"), std::string::npos);
+  EXPECT_NE(startup.find(business ? "AGC" : "AVC"), std::string::npos);
+  EXPECT_EQ(startup.find(business ? "AVC" : "AGC"), std::string::npos);
+  EXPECT_EQ(startup.find("CellularDialer") == std::string::npos, dispatch);
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+  EXPECT_TRUE(plan.changes.empty());
+  EXPECT_TRUE(plan.dispatch_changes.empty());
+  EXPECT_FALSE(plan.network_changed);
+}
+
+INSTANTIATE_TEST_SUITE_P(IndependentSelection, ScopedSnapshotTest, ::testing::Range(1u, 8u));
+
+// 只改变蜂窝拨号位置时，单选保持目标顺序，合选两个范围时明确提示位置变化。
+TEST_F(SnapshotTest, OnlyCombinedSelectionReordersDialerAmongBusinessModules) {
+  ReadyExtensions(source);
+  ReadyExtensions(target);
+  for (const auto &dir : {source, target}) {
+    ModuleManagerProto::ModuleInfos modules;
+    modules.add_module_info()->set_module_name(dir == source ? "AGC" : "CellularDialer");
+    modules.add_module_info()->set_module_name(dir == source ? "CellularDialer" : "AGC");
+    Save(dir, "ModuleManager", "module_start_config", modules);
+  }
+  Write(source / "module_manager.jsonc", R"({"auto_start_modules":["AGC","CellularDialer"]})");
+  Write(target / "module_manager.jsonc", R"({"auto_start_modules":["CellularDialer","AGC"]})");
+  const auto incoming = Capture(source);
+  const auto before = Capture(target);
+  SnapshotStore store(target);
+  for (const auto mask : {1u, 2u, 3u}) {
+    const auto scope = RestoreScope::Selected(mask);
+    RestorePlan plan;
+    ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+    EXPECT_TRUE(plan.changes.empty());
+    EXPECT_EQ(plan.dispatch_changes.size(), mask == 3 ? 2u : 0u);
+    EXPECT_EQ(plan.network_changed, mask == 3);
+    ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, scope, std::to_string(mask)).ok());
+    ASSERT_TRUE(store.RecoverPending().ok());
+    EXPECT_EQ(Capture(target).payload, mask == 3 ? incoming.payload : before.payload);
+  }
+}
+
+// 缺少采集文件时仍能选择业务；不可用的专网或纵密范围在预演和确认都要拒绝。
+TEST_F(SnapshotTest, UnavailableExtensionsBlockOnlyTheRequestedDomain) {
+  Mqtt(source, "new.example");
+  Dial(source, "source", 2);
+  const auto incoming = Capture(source);
+  const auto before = Capture(target);
+  SnapshotStore store(target);
+  RestorePlan plan;
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, RestoreScope::Selected(1)).ok());
+  EXPECT_EQ(plan.changes.size(), 1u);
+  EXPECT_FALSE(plan.network_changed);
+  EXPECT_TRUE(plan.dispatch_changes.empty());
+  for (const auto mask : {2u, 3u, 4u, 5u, 6u, 7u}) {
+    const auto scope = RestoreScope::Selected(mask);
+    EXPECT_FALSE(store.Preview(incoming.payload, &plan, scope).ok());
+    EXPECT_FALSE(store.StageRestore(incoming.payload, before.sha256, scope, "incomplete").ok());
+  }
+  EXPECT_FALSE(fs::exists(target / detail::kPrivateDirectory));
+  EXPECT_EQ(Capture(target).payload, before.payload);
+}
+
+// 仅专网允许在保留原业务和额外字段的前提下新增蜂窝自启，不因未选择的业务差异改写文件。
+TEST_F(SnapshotTest, DispatchAddsOnlyItsTwoStartupEntries) {
+  ReadyExtensions(source);
+  ModuleManagerProto::ModuleInfos modules;
+  modules.add_module_info()->set_module_name("AGC");
+  modules.add_module_info()->set_module_name("CellularDialer");
+  Save(source, "ModuleManager", "module_start_config", modules);
+  Write(source / "module_manager.jsonc", R"({"auto_start_modules":["AGC","CellularDialer"]})");
+  Write(target / "module_manager.jsonc", R"({"local":true,"auto_start_modules":["AVC","LocalOnly","Calc"]})");
+  const auto incoming = Capture(source);
+  SnapshotStore store(target);
+  const auto scope = RestoreScope::Selected(2);
+  RestorePlan plan;
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+  EXPECT_TRUE(plan.changes.empty());
+  EXPECT_EQ(plan.dispatch_changes.size(), 2u);
+  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, scope, "add").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("add", "applied", 2);
+  ASSERT_TRUE(Load(target, "ModuleManager", "module_start_config", &modules));
+  ASSERT_EQ(modules.module_info_size(), 1);
+  EXPECT_EQ(modules.module_info(0).module_name(), "CellularDialer");
+  EXPECT_EQ(Read(target / "module_manager.jsonc"),
+            R"({"local":true,"auto_start_modules":["AVC","LocalOnly","Calc","CellularDialer"]})");
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+  EXPECT_FALSE(plan.network_changed);
+  EXPECT_TRUE(plan.dispatch_changes.empty());
+}
+
+// 仅纵密回执目录同步失败时原编号仍能核对已发布的授权，绝不创建待执行任务。
+TEST_F(SnapshotTest, VerticalReceiptIsQueryableAfterUncertainDirectorySync) {
+  ReadyExtensions(source);
+  ReadyExtensions(target);
+  const auto before = Capture(target);
+  const auto incoming = Capture(source);
+  const auto scope = RestoreScope::Selected(4);
+  failDirectoryAfterFile = detail::Digest("vertical") + ".result";
+  bool published = false;
+  EXPECT_FALSE(SnapshotStore(target).StageRestore(incoming.payload, before.sha256, scope, "vertical", &published).ok());
+  EXPECT_TRUE(published);
+  EXPECT_FALSE(fs::exists(target / "config.db"));
+  EXPECT_FALSE(fs::exists(target / detail::kPrivateDirectory / detail::kPending));
+  ASSERT_TRUE(SnapshotStore(target).RecoverPending().ok());
+  Result("vertical", "authorized", 4);
+  EXPECT_EQ(Capture(target).payload, before.payload);
 }
 
 // 验证未选择专网时保留拨号及自启，显式选择只改专网，不改普通外网、SSH 或平台身份。
@@ -396,7 +601,7 @@ TEST_F(SnapshotTest, KeepsLocalNetworkUnlessExplicitlySelected) {
   RestorePlan plan;
   ASSERT_TRUE(store.Preview(incoming.payload, &plan).ok());
   EXPECT_TRUE(plan.network_changed);
-  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, false, "business").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, RestoreScope::Legacy(false), "business").ok());
   EXPECT_EQ(Capture(target).sha256, plan.current_sha256);
   ASSERT_TRUE(SnapshotStore(target).RecoverPending().ok());
   Result("business", "applied");
@@ -411,7 +616,7 @@ TEST_F(SnapshotTest, KeepsLocalNetworkUnlessExplicitlySelected) {
   ASSERT_TRUE(store.Preview(incoming.payload, &plan).ok());
   EXPECT_TRUE(plan.network_changed);
   EXPECT_TRUE(plan.changes.empty());  // 仅剩拨号和对应自启区别。
-  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, true, "with-network").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, RestoreScope::Legacy(true), "with-network").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("with-network", "applied");
   ASSERT_TRUE(Load(target, "CellularDialer", "dialer", &dial));
@@ -461,7 +666,7 @@ TEST_F(SnapshotTest, RestoresOnlySupportedStartupModules) {
   image.mutable_parts(detail::Boot)->set_value(R"({"boot_config_mode":"UPPER","auto_start_modules":["UnknownPlugin"]})");
   RestorePlan plan;
   EXPECT_FALSE(store.Preview(image.SerializeAsString(), &plan).ok());
-  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, true, "startup").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, RestoreScope::Legacy(true), "startup").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("startup", "applied");
   EXPECT_EQ(Read(target / "configPusher/modbus_rtu.jsonc"), "invalid-old-template");
@@ -489,14 +694,14 @@ TEST_F(SnapshotTest, RestoresDatabaseWithoutInventingStartupModules) {
   RestorePlan plan;
   ASSERT_TRUE(store.Preview(incoming.payload, &plan).ok());
   EXPECT_TRUE(plan.network_changed);
-  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, false, "first-db").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, RestoreScope::Legacy(false), "first-db").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("first-db", "applied");
   EXPECT_FALSE(fs::exists(target / "module_manager.jsonc"));
   ModbusRTUProto::MqttConfig mqtt;
   ASSERT_TRUE(Load(target, "ModbusRTU", "mqtt", &mqtt));
   EXPECT_EQ(mqtt.host(), "fresh");
-  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, true, "own-network").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, RestoreScope::Legacy(true), "own-network").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("own-network", "applied");
   EXPECT_EQ(Capture(target).sha256, incoming.sha256);
@@ -526,7 +731,7 @@ TEST_F(SnapshotTest, RebindsLinksWithoutOverwritingLocalConnections) {
   Save(source, "ModbusTCP", "links", links);
   const auto incoming = Capture(source);
   SnapshotStore store(target);
-  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, false, "links").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, Capture(target).sha256, RestoreScope::Legacy(false), "links").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("links", "applied");
   ASSERT_TRUE(Load(target, "DataCenter", "state", &state));
@@ -581,7 +786,7 @@ TEST_F(SnapshotTest, ReplacesReplayGenerationOnlyForChangedLink) {
   points.add_point_tables()->set_conn_name("station-1");
   Save(source, "IEC104", "point_tables", points);
   SnapshotStore store(target);
-  ASSERT_TRUE(store.StageRestore(Capture(source).payload, Capture(target).sha256, false, "soe").ok());
+  ASSERT_TRUE(store.StageRestore(Capture(source).payload, Capture(target).sha256, RestoreScope::Legacy(false), "soe").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("soe", "applied");
   ASSERT_TRUE(Load(target, "IEC104", "links", &links));
@@ -602,7 +807,7 @@ TEST_F(SnapshotTest, InitializesAnEmptyDatabaseDuringRestore) {
   Sql(target, "BEGIN; ROLLBACK");
   SnapshotStore store(target);
   const auto expected = Capture(source);
-  ASSERT_TRUE(store.StageRestore(expected.payload, Capture(target).sha256, false, "empty-db").ok());
+  ASSERT_TRUE(store.StageRestore(expected.payload, Capture(target).sha256, RestoreScope::Legacy(false), "empty-db").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("empty-db", "applied");
   EXPECT_EQ(Capture(target).payload, expected.payload);
@@ -635,7 +840,7 @@ TEST_F(SnapshotTest, ResolvesLegacyControlVerificationByStableKey) {
   verify->set_poll_interval_ms(100);
   Save(source, "ControlOrchestrator", "sequences", commands);
   SnapshotStore store(target);
-  ASSERT_TRUE(store.StageRestore(Capture(source).payload, Capture(target).sha256, false, "sequence").ok());
+  ASSERT_TRUE(store.StageRestore(Capture(source).payload, Capture(target).sha256, RestoreScope::Legacy(false), "sequence").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("sequence", "applied");
   ASSERT_TRUE(Load(target, "ControlOrchestrator", "sequences", &commands));
@@ -669,6 +874,110 @@ TEST_F(SnapshotTest, RejectsBreakingProtectedRoutes) {
   RestorePlan plan;
   EXPECT_FALSE(store.Preview(Capture(source).payload, &plan).ok());
   EXPECT_EQ(Capture(target).payload, before.payload);
+  ReadyExtensions(source);
+  ReadyExtensions(target);
+  Dial(source, "private", 1);
+  const auto incoming = Capture(source);
+  EXPECT_FALSE(store.Preview(incoming.payload, &plan, RestoreScope::Selected(1)).ok());
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, RestoreScope::Selected(4)).ok());
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, RestoreScope::Selected(6)).ok());
+  EXPECT_TRUE(plan.changes.empty());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, RestoreScope::Selected(6), "isolated").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("isolated", "applied", 6);
+  DataCenterProto::DataCenterState kept;
+  ASSERT_TRUE(Load(target, "DataCenter", "state", &kept));
+  EXPECT_EQ(kept.SerializeAsString(), state.SerializeAsString());
+}
+
+// 旧任务的字段缺省沿用旧选择，显式无效或只有纵密的磁盘任务不得降级为业务恢复。
+TEST_F(SnapshotTest, RejectsInvalidPersistedMasksAndAcceptsOriginalPendingFormat) {
+  Mqtt(source, "new.example");
+  Mqtt(target, "old.example");
+  Dial(source, "new", 1);
+  Dial(target, "old", 1);
+  ReadyExtensions(source);
+  const auto desired = Capture(source);
+  const auto original = Capture(target);
+  SnapshotStore store(target);
+  wire::Pending task;
+  task.set_identity_digest(detail::ReadIdentity(target));
+  task.set_expected_digest(original.sha256);
+  task.set_payload(desired.payload);
+  for (const auto mask : {0u, 4u, 8u, 15u}) {
+    task.set_scope_mask(mask);
+    task.set_request_id("invalid-" + std::to_string(mask));
+    detail::WriteRecord(target, detail::kPending, task);
+    ASSERT_TRUE(store.RecoverPending().ok());
+    EXPECT_EQ(Capture(target).payload, original.payload);
+    EXPECT_FALSE(fs::exists(target / detail::kPrivateDirectory / detail::kPending));
+  }
+  task.set_request_id("mixed");
+  task.set_scope_mask(1);
+  task.set_include_network(true);
+  detail::WriteRecord(target, detail::kPending, task);
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("mixed", "failed", 1);
+  EXPECT_EQ(Capture(target).payload, original.payload);
+  task.clear_scope_mask();
+  task.set_request_id("previous");
+  detail::WriteRecord(target, detail::kPending, task);
+  Result("previous", "pending");
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("previous", "applied");
+  CellularDialerProto::DialerConfig dial;
+  ASSERT_TRUE(Load(target, "CellularDialer", "dialer", &dial));
+  EXPECT_EQ(dial.apn(), "new");
+  ModbusRTUProto::MqttConfig mqtt;
+  ASSERT_TRUE(Load(target, "ModbusRTU", "mqtt", &mqtt));
+  EXPECT_EQ(mqtt.host(), "new.example");
+}
+
+// 确认后目标变化和写入失败分别保留原范围，回滚不会替换目标业务。
+TEST_F(SnapshotTest, ScopedFailuresKeepTheMaskAndTheTargetBusiness) {
+  ReadyExtensions(source);
+  ReadyExtensions(target);
+  Mqtt(source, "source.example");
+  Mqtt(target, "own.example");
+  Dial(source, "source", 2);
+  Dial(target, "own", 3);
+  Write(source / "module_manager.jsonc", R"({"auto_start_modules":["CellularDialer"]})");
+  const auto desired = Capture(source);
+  SnapshotStore store(target);
+  const auto scope = RestoreScope::Selected(6);
+  ASSERT_TRUE(store.StageRestore(desired.payload, Capture(target).sha256, scope, "changed").ok());
+  Mqtt(target, "changed.example");
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("changed", "failed", 6);
+  const auto original = Capture(target);
+  ASSERT_TRUE(store.StageRestore(desired.payload, original.sha256, scope, "dispatch").ok());
+  Sql(target, "CREATE TRIGGER inject_failure BEFORE INSERT ON config_blobs BEGIN SELECT RAISE(FAIL,'injected'); END");
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("dispatch", "rolled_back", 6);
+  EXPECT_FALSE(fs::exists(target / "module_manager.jsonc"));
+  EXPECT_EQ(Capture(target).payload, original.payload);
+}
+
+// 掉电后优先根据回退记录恢复，回退失败和重试成功都必须带原范围。
+TEST_F(SnapshotTest, InterruptedRollbackKeepsItsScopeWithoutThePendingFile) {
+  ReadyExtensions(source);
+  Dial(source, "source", 2);
+  Dial(target, "own", 1);
+  const auto original = Capture(target);
+  SnapshotStore store(target);
+  ASSERT_TRUE(store.StageRestore(Capture(source).payload, original.sha256, RestoreScope::Selected(2), "undo").ok());
+  failDirectoryAfterFile = detail::Digest("undo") + ".result";
+  ASSERT_FALSE(store.RecoverPending().ok());
+  const auto journal = target / detail::kPrivateDirectory;
+  ASSERT_TRUE(fs::remove(journal / (detail::Digest("undo") + ".result")));
+  ASSERT_TRUE(fs::remove(journal / detail::kPending));
+  Sql(target, "CREATE TRIGGER block_undo BEFORE INSERT ON config_blobs BEGIN SELECT RAISE(FAIL,'blocked'); END");
+  EXPECT_FALSE(store.RecoverPending().ok());
+  Result("undo", "rollback_failed", 2);
+  Sql(target, "DROP TRIGGER block_undo");
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("undo", "rolled_back", 2);
+  EXPECT_EQ(Capture(target).payload, original.payload);
 }
 
 // 验证多次暂存同一请求不会重复写入，已完成请求再次提交不得重放。
@@ -677,8 +986,8 @@ TEST_F(SnapshotTest, DuplicateRequestAndCorruptedJournal) {
   SnapshotStore store(target);
   const auto incoming = Capture(source);
   const auto original = Capture(target);
-  ASSERT_TRUE(store.StageRestore(incoming.payload, original.sha256, false, "retry").ok());
-  ASSERT_TRUE(store.StageRestore(incoming.payload, original.sha256, false, "retry").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, original.sha256, RestoreScope::Legacy(false), "retry").ok());
+  ASSERT_TRUE(store.StageRestore(incoming.payload, original.sha256, RestoreScope::Legacy(false), "retry").ok());
   detail::PersistUndo(target, "retry", detail::ReadConfiguration(target));
   const auto journal = target / ".snapshot-restore/undo";
   const auto good = Read(journal);
@@ -694,7 +1003,7 @@ TEST_F(SnapshotTest, DuplicateRequestAndCorruptedJournal) {
   Write(journal, good);
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("retry", "rolled_back");
-  EXPECT_FALSE(store.StageRestore(incoming.payload, original.sha256, false, "retry").ok());
+  EXPECT_FALSE(store.StageRestore(incoming.payload, original.sha256, RestoreScope::Legacy(false), "retry").ok());
   EXPECT_EQ(Capture(target).payload, original.payload);
 }
 
@@ -706,7 +1015,7 @@ TEST_F(SnapshotTest, RestoresBeforeImageOnWriteFailure) {
   Write(target / "module_manager.jsonc", R"({"boot_config_mode":"UPPER","auto_start_modules":["AVC"]})");
   const auto before = Capture(target);
   SnapshotStore store(target);
-  ASSERT_TRUE(store.StageRestore(Capture(source).payload, before.sha256, false, "rollback").ok());
+  ASSERT_TRUE(store.StageRestore(Capture(source).payload, before.sha256, RestoreScope::Legacy(false), "rollback").ok());
   Sql(target, "CREATE TRIGGER inject_failure BEFORE INSERT ON config_blobs BEGIN SELECT RAISE(FAIL,'injected'); END");
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("rollback", "rolled_back");
@@ -722,7 +1031,7 @@ TEST_F(SnapshotTest, InterruptedTransactionRequiresVerifiedRollback) {
   Write(source / "module_manager.jsonc", R"({"auto_start_modules":["AGC"]})");
   const auto original = Capture(target);
   SnapshotStore store(target);
-  ASSERT_TRUE(store.StageRestore(Capture(source).payload, original.sha256, false, "crash").ok());
+  ASSERT_TRUE(store.StageRestore(Capture(source).payload, original.sha256, RestoreScope::Legacy(false), "crash").ok());
   const auto local = detail::ReadConfiguration(target);
   detail::PersistUndo(target, "crash", local);
   Mqtt(target, "partially-written");

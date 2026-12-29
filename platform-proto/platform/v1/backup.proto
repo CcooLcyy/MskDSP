@@ -105,7 +105,7 @@ message BackupFrame {
   bytes data = 2;
 }
 message BackupHeader {
-  string purpose = 1; // upload 或 restore
+  string purpose = 1; // upload、restore（旧请求）或 restore-scoped（显式范围）
   string device_id = 2; // 上传所属设备或恢复目标设备
   bytes nonce = 3;
   string sha256 = 4;
@@ -125,6 +125,9 @@ message RestoreSelection {
   string target_device_id = 3;
   string current_sha256 = 4;
   string request_id = 5;
+  // 业务 1、调度专网 2、纵密装置 4，按位或。显式值仅允许 1..7。
+  // 仅旧客户端缺省时按原语义包含业务，禁止把显式空选择当作缺省。
+  optional uint32 scope_mask = 6;
 }
 message RestorePreview {
   RestoreSelection selection = 1;
@@ -134,6 +137,10 @@ message RestorePreview {
   bool network_changed = 5;
   string address_state = 6;
   string device_state = 7;
+  // 下位机独立确认已识别的范围。仅透传 selection 不足以证明支持选择恢复。
+  uint32 accepted_scope_mask = 8;
+  // 新请求的 changes 只列业务差异，拨号及其自启项在此列出。
+  repeated string dispatch_changes = 9;
 }
 message RestoreSupplementRequest {
   RestoreSelection selection = 1;
@@ -163,4 +170,6 @@ message RestoreResult {
   string request_id = 2;
   string state = 3;
   string message = 4;
+  // 旧记录为零。仅纵密的 authorized 只代表已消费授权，装置写回另查。
+  uint32 scope_mask = 5;
 }

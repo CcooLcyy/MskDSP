@@ -206,9 +206,16 @@ void ReadRows(const fs::path &path, Image *raw, size_t *remaining) {
   Exec(db, "COMMIT");
 }
 
-void ReplaceRows(const fs::path &path, const Image &before, const Image &next) {
+// 两个范围共用的模块列表在合并阶段逐项处理。回滚也不覆盖未选范围的独立记录。
+bool SelectedRow(int slot, RestoreScope scope) {
+  if (slot == Modules) return true;
+  return slot == Dialer ? scope.dispatch() : scope.business();
+}
+
+void ReplaceRows(const fs::path &path, const Image &before, const Image &next, RestoreScope scope) {
   bool changed = false;
-  for (int slot = 0; slot < Access; ++slot) changed |= !Equal(before.parts(slot), next.parts(slot));
+  for (int slot = 0; slot < Access; ++slot)
+    changed |= SelectedRow(slot, scope) && !Equal(before.parts(slot), next.parts(slot));
   if (!changed) return;
   if (!Exists(path)) {
     Fd created(::open(path.c_str(), O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_EXCL, 0600));
@@ -227,7 +234,7 @@ void ReplaceRows(const fs::path &path, const Image &before, const Image &next) {
   for (int slot = 0; slot < Access; ++slot) {
     const auto &key = kKeys[slot];
     const auto &part = next.parts(slot);
-    if (Equal(before.parts(slot), part)) continue;
+    if (!SelectedRow(slot, scope) || Equal(before.parts(slot), part)) continue;
     if (part.has_value()) {
       auto stmt = Prepare(db, "INSERT INTO config_blobs(module_name,config_key,proto_type,schema_version,payload,checksum)"
                                " VALUES(?,?,?,1,?,?) ON CONFLICT(module_name,config_key) DO UPDATE SET"
@@ -294,7 +301,8 @@ Local ReadConfiguration(const fs::path &dir) {
   return local;
 }
 
-void ApplyConfiguration(const fs::path &dir, const Local &next) {
+void ApplyConfiguration(const fs::path &dir, const Local &next, RestoreScope scope) {
+  Require(scope.valid() && !scope.verticalOnly(), "恢复范围不允许落盘或回滚下位机配置");
   CheckLayout(next.raw);
   const auto database = dir / "config.db";
   if (Exists(database) && (Exists(database.string() + "-journal") || Exists(database.string() + "-wal"))) {
@@ -308,12 +316,13 @@ void ApplyConfiguration(const fs::path &dir, const Local &next) {
   const auto &startup = next.raw.parts(Boot);
   if (!Equal(startup, current.raw.parts(Boot)))
     Replace(dir / kStartupFile, startup.has_value() ? std::optional<std::string_view>(startup.value()) : std::nullopt);
-  ReplaceRows(database, current.raw, next.raw);
+  ReplaceRows(database, current.raw, next.raw, scope);
   const auto readback = ReadConfiguration(dir);
   Require(readback.identity == next.identity, "目标设备身份回读不一致", Code::DATA_LOSS);
   for (int slot = 0; slot < Count; ++slot) {
     if (slot == Access) continue;  // 旧版回退副本也不得恢复目标设备的普通联网设置。
-    Require(Equal(readback.raw.parts(slot), next.raw.parts(slot)), "持久化配置回读不一致", Code::DATA_LOSS);
+    const auto &expected = (slot == Boot || SelectedRow(slot, scope)) ? next.raw : current.raw;
+    Require(Equal(readback.raw.parts(slot), expected.parts(slot)), "持久化配置回读不一致", Code::DATA_LOSS);
   }
 }
 
@@ -342,10 +351,11 @@ void WriteRecord(const fs::path &dir, const std::string &name, const google::pro
 void RemoveRecord(const fs::path &dir, const std::string &name) {
   Replace(dir / kPrivateDirectory / name, std::nullopt);
 }
-void PersistUndo(const fs::path &dir, std::string_view id, const Local &before) {
+void PersistUndo(const fs::path &dir, std::string_view id, const Local &before, RestoreScope scope) {
   wire::Undo undo;
   undo.set_request_id(std::string(id));
   undo.set_identity_digest(before.identity);
+  if (scope.mask) undo.set_scope_mask(*scope.mask);
   *undo.mutable_original() = before.raw;
   WriteRecord(dir, kUndo, undo);
 }

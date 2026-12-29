@@ -98,8 +98,8 @@ inline std::string IdentityDigest(const std::string &id, const std::string &toke
 std::string ReadIdentity(const fs::path &dir);
 std::string Encode(const google::protobuf::Message &message);
 Local ReadConfiguration(const fs::path &dir);
-void ApplyConfiguration(const fs::path &dir, const Local &next);
-void PersistUndo(const fs::path &dir, std::string_view id, const Local &before);
+void ApplyConfiguration(const fs::path &dir, const Local &next, RestoreScope scope);
+void PersistUndo(const fs::path &dir, std::string_view id, const Local &before, RestoreScope scope = {});
 void EnsurePrivateDirectory(const fs::path &dir);
 std::optional<std::string> ReadRecord(const fs::path &dir, const std::string &name);
 void WriteRecord(const fs::path &dir, const std::string &name, const google::protobuf::Message &data,
@@ -108,10 +108,11 @@ void RemoveRecord(const fs::path &dir, const std::string &name);
 
 bool Included(std::string_view name);
 bool KeepLocalModule(std::string_view name, bool includeNetwork);
-bool NetworkSlot(int slot);
 void ProjectStartup(Part *startup);
 void MergeStartup(const Image &incoming, const Image &current, bool includeNetwork, Image *next);
-bool BootNetworkChanged(const Image &incoming, const Image &current);
+void MergeDialerEntries(const Image &incoming, const Image &current, Image *next);
+void DescribeDispatch(const Image &incoming, const Image &current, RestorePlan *plan);
+bool SameBusinessEntries(const Image &incoming, const Image &current, int slot);
 struct Vertical {
   std::string encoded;
   std::string addresses;
@@ -124,7 +125,7 @@ std::optional<std::string> ReadVerticalFile(const fs::path &dir, std::string *re
 Vertical DecodeVertical(std::string_view bytes);
 Image CaptureImage(const fs::path &dir, const Image &raw, Snapshot *metadata = nullptr);
 Image Project(const Image &raw, bool legacy = false);
-Image Decode(std::string_view payload);
-Image Merge(const Image &incoming, const Image &current, const Image &raw, bool includeNetwork);
+Image Decode(std::string_view payload, RestoreScope scope);
+Image Merge(const Image &incoming, const Image &current, const Image &raw, RestoreScope scope);
 void ValidateAccess(const wire::Access &access);
 }  // namespace mskdsp::backup::detail

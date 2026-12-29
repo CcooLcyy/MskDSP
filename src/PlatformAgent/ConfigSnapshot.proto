@@ -31,18 +31,23 @@ message Pending {
   string request_id = 1;
   string identity_digest = 2;
   string expected_digest = 3;
-  bool include_network = 4;
+  bool include_network = 4; // 仅无范围字段的旧任务使用。
   bytes payload = 5;
+  // 显式选择必须包含业务或调度专网。旧程序检测到未知字段也不能按旧业务任务执行。
+  optional uint32 scope_mask = 6;
 }
 
 message Undo {
   string request_id = 1;
   string identity_digest = 2;
   Image original = 3;
+  // 独立保存，待执行文件损坏或丢失时仍能按原范围回滚。
+  optional uint32 scope_mask = 4;
 }
 
 message Result {
   string request_id = 1;
   string state = 2;
   string message = 3;
+  uint32 scope_mask = 4; // 旧结果为 0，仅纵密授权的结果为 4。
 }

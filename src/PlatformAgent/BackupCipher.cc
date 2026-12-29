@@ -39,6 +39,12 @@ grpc::Status CipherFailure() {
 grpc::Status InvalidPackage() {
   return {grpc::StatusCode::DATA_LOSS, "恢复包不完整、已损坏或与目标设备不匹配"};
 }
+bool IsRestoreHeader(const rpc::BackupHeader &header) {
+  if (!header.has_restore()) return false;
+  const auto &selection = header.restore();
+  if (!selection.has_scope_mask()) return header.purpose() == "restore";
+  return header.purpose() == "restore-scoped" && RestoreScope::Selected(selection.scope_mask()).valid();
+}
 bool Mac(const void *key, int keySize, std::string_view data, Key *output) {
   unsigned int size = 0;
   return HMAC(EVP_sha256(), key, keySize, Data(data), data.size(), output->value.data(), &size) != nullptr &&
@@ -77,7 +83,7 @@ grpc::Status RandomChallenge(std::string *challenge) {
 grpc::Status WriteEncrypted(const BackupIdentity &id, const Snapshot &snapshot, rpc::BackupHeader header,
                             const FrameSink &send) {
   if (snapshot.payload.empty() || snapshot.payload.size() > kMaxSnapshotBytes ||
-      snapshot.sha256.size() != 64 || (header.purpose() != "upload" && header.purpose() != "restore"))
+      snapshot.sha256.size() != 64 || (header.purpose() == "upload" ? header.has_restore() : !IsRestoreHeader(header)))
     return {grpc::StatusCode::INVALID_ARGUMENT, "配置快照长度、摘要或传输用途无效"};
   Key key;
   std::array<Bytes, kNonce> nonce{};
@@ -125,8 +131,8 @@ grpc::Status ReadRestore(const BackupIdentity &id, const FrameSource &read,
   payload->clear();
   rpc::BackupFrame frame;
   if (!read(&frame) || frame.header().empty() || frame.header().size() > kHeaderBytes || !frame.data().empty() ||
-      !header->ParseFromString(frame.header()) || header->purpose() != "restore" ||
-      header->device_id() != id.device_id || !header->has_restore() ||
+      !header->ParseFromString(frame.header()) || !IsRestoreHeader(*header) ||
+      header->device_id() != id.device_id ||
       header->restore().target_device_id() != id.device_id || !header->base_id().empty() ||
       header->source_sn().empty() || header->source_sn().size() > 128 ||
       header->target_sn().empty() || header->target_sn().size() > 128 ||
@@ -137,7 +143,7 @@ grpc::Status ReadRestore(const BackupIdentity &id, const FrameSource &read,
   CipherPtr cipher(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
   int produced = 0;
   // 原始头可能有等价的多种线格式，认证前不重新序列化。
-  if (!Derive(id, "restore", &key) || !cipher ||
+  if (!Derive(id, header->purpose(), &key) || !cipher ||
       EVP_DecryptInit_ex(cipher.get(), EVP_aes_256_gcm(), nullptr, key.value.data(), Data(header->nonce())) != 1 ||
       EVP_DecryptUpdate(cipher.get(), nullptr, &produced, Data(frame.header()), static_cast<int>(frame.header().size())) != 1)
     return CipherFailure();

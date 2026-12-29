@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -37,19 +38,20 @@ namespace rpc = mskdsp::platform::remote::v1;
 namespace pa = mskdsp::platformagent;
 using Frames = std::vector<rpc::BackupFrame>;
 
-// 使用测试令牌模拟接收端，独立解封两路上传流，不将随机数或密文相等当作验收条件。
-void OpenUpload(const Frames &frames, rpc::BackupHeader *header, std::string *plain) {
+// 使用测试令牌模拟接收端，独立核对用途对应的密钥及明文，不比较随机数和密文本身。
+void OpenUpload(const Frames &frames, rpc::BackupHeader *header, std::string *plain,
+                const std::string &purpose = "upload") {
   ASSERT_GE(frames.size(), 2u);
   const auto &aad = frames.front().header();
   ASSERT_TRUE(header->ParseFromString(aad));
-  ASSERT_EQ(header->purpose(), "upload");
+  ASSERT_EQ(header->purpose(), purpose);
   ASSERT_EQ(header->nonce().size(), 12u);
   std::string body;
   for (size_t i = 1; i < frames.size(); ++i) body += frames[i].data();
   ASSERT_EQ(body.size(), header->byte_count() + 16);
   std::string verifier;
   ASSERT_TRUE(b::BackupDigest("test-token", &verifier).ok());
-  const auto label = "mskdsp/config-backup/v1/upload/" + header->device_id();
+  const auto label = "mskdsp/config-backup/v1/" + purpose + "/" + header->device_id();
   std::array<unsigned char, 32> key{};
   unsigned count = 0;
   const auto data = [](const std::string &s) { return reinterpret_cast<const unsigned char *>(s.data()); };
@@ -139,6 +141,44 @@ TEST(BackupCipher, AuthenticatesHeaderAndEveryChunkBeforeReturningPlaintext) {
   header.set_purpose("upload");
   ASSERT_TRUE(b::WriteEncrypted(identity, source, header, collect).ok());
   EXPECT_FALSE(Open(identity, frames, &plain).ok());
+}
+
+// 显式范围必须单独派生传输密钥，不接受旧用途、空选、未知位或省略范围的新版包。
+TEST(BackupCipher, ScopedPurposeRequiresAValidExplicitSelection) {
+  const b::BackupIdentity identity{"test-dsp", "test-token", true};
+  b::Snapshot source;
+  source.schema_version = 2;
+  source.payload = "snapshot";
+  ASSERT_TRUE(b::BackupDigest(source.payload, &source.sha256).ok());
+  rpc::BackupHeader header;
+  header.set_source_sn("001");
+  header.set_target_sn("002");
+  header.set_purpose("restore-scoped");
+  auto *selection = header.mutable_restore();
+  selection->set_target_device_id(identity.device_id);
+  Frames frames;
+  const auto collect = [&](const rpc::BackupFrame &frame) { frames.push_back(frame); return true; };
+  EXPECT_FALSE(b::WriteEncrypted(identity, source, header, collect).ok());
+  for (const auto invalid : {0u, 8u, 9u, 0xffffffffu}) {
+    selection->set_scope_mask(invalid);
+    EXPECT_FALSE(b::WriteEncrypted(identity, source, header, collect).ok());
+  }
+  selection->set_scope_mask(2);
+  header.set_purpose("restore");
+  EXPECT_FALSE(b::WriteEncrypted(identity, source, header, collect).ok());
+  EXPECT_TRUE(frames.empty());
+  header.set_purpose("restore-scoped");
+  ASSERT_TRUE(b::WriteEncrypted(identity, source, header, collect).ok());
+  std::string plain;
+  rpc::BackupHeader actual;
+  ASSERT_NO_FATAL_FAILURE(OpenUpload(frames, &actual, &plain, "restore-scoped"));
+  EXPECT_EQ(plain, source.payload);
+  ASSERT_TRUE(Open(identity, frames, &plain).ok());
+  EXPECT_EQ(plain, source.payload);
+  actual.mutable_restore()->clear_scope_mask();
+  frames.front().set_header(actual.SerializeAsString());
+  EXPECT_FALSE(Open(identity, frames, &plain).ok());
+  EXPECT_TRUE(plain.empty());
 }
 
 // 确认许可按原始序列化字节核对，设备或用途改变不能产生相同许可。
@@ -356,18 +396,25 @@ protected:
     lookup.set_request_id(confirmation.selection().request_id());
     return client->GetRestoreResult(&ctx, lookup, result);
   }
-  void PreviewReplacement(rpc::RestoreConfirmation *confirmation, bool probeWhileStreaming = false) {
+  void PreviewReplacement(rpc::RestoreConfirmation *confirmation, bool probeWhileStreaming = false,
+                          std::optional<uint32_t> scope = std::nullopt) {
+    if (scope) {
+      PublishVertical(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()), "ready");
+      std::ofstream(dir / "module_manager.jsonc") << R"({"auto_start_modules":["CellularDialer"]})";
+    }
     b::Snapshot source;
     ASSERT_TRUE(b::SnapshotStore(dir).Capture(&source).ok());
+    if (scope) std::ofstream(dir / "module_manager.jsonc") << R"({"auto_start_modules":[]})";
     ChangeConfig();
     rpc::BackupStatus current;
     ASSERT_TRUE(Probe(&current, true).ok());
     ASSERT_EQ(current.request_id().size(), 32U);
     rpc::BackupHeader header;
-    header.set_purpose("restore");
+    header.set_purpose(scope ? "restore-scoped" : "restore");
     header.set_source_sn("0001");
     header.set_target_sn("0002");
     auto *selection = header.mutable_restore();
+    if (scope) selection->set_scope_mask(*scope);
     selection->set_snapshot_id(std::string(32, 'f'));
     selection->set_source_device_id("old-dsp");
     selection->set_target_device_id(identity.device_id);
@@ -391,11 +438,18 @@ protected:
     ASSERT_TRUE(status.ok()) << status.error_message();
     EXPECT_EQ(preview.source_sn(), "0001");
     EXPECT_EQ(preview.target_sn(), "0002");
-    EXPECT_GT(preview.changes_size(), 0);
+    EXPECT_EQ(preview.selection().has_scope_mask(), scope.has_value());
+    EXPECT_EQ(preview.selection().scope_mask(), scope.value_or(0));
+    EXPECT_EQ(preview.accepted_scope_mask(), scope.value_or(0));
+    EXPECT_EQ(preview.changes_size(), (!scope || (*scope & 1u)) ? 1 : 0);
+    EXPECT_EQ(preview.dispatch_changes_size(), (scope && (*scope & 2u)) ? 1 : 0);
+    EXPECT_EQ(preview.network_changed(), scope && (*scope & 2u));
     *confirmation->mutable_selection() = preview.selection();
     confirmation->set_source_sn(preview.source_sn());
     confirmation->set_target_sn(preview.target_sn());
     confirmation->set_confirmed(true);
+    confirmation->set_include_dispatch(scope && (*scope & 2u));
+    confirmation->set_include_vertical(scope && (*scope & 4u));
   }
   const b::BackupIdentity identity{"test-dsp", "test-token", true};
   std::atomic_bool online{true}, ready{true};
@@ -657,12 +711,102 @@ TEST_F(BackupRelayTest, RequiresReplacementConfirmationAndSingleUsePermit) {
   const auto status = Apply(confirmation, &result);
   ASSERT_TRUE(status.ok()) << status.error_message();
   EXPECT_EQ(result.state(), "pending");
+  EXPECT_EQ(result.scope_mask(), 0u);
   EXPECT_EQ(restarts.load(), 1U);
   EXPECT_FALSE(Apply(confirmation, &result).ok());
   EXPECT_EQ(restarts.load(), 1U);
   ASSERT_TRUE(b::SnapshotStore(dir).RecoverPending().ok());
   ASSERT_TRUE(Lookup(confirmation, &result).ok());
   EXPECT_EQ(result.state(), "applied");
+  EXPECT_EQ(result.scope_mask(), 0u);
+}
+
+class ScopedRelayTest : public BackupRelayTest, public ::testing::WithParamInterface<uint32_t> {};
+
+// 直连下位机按显式范围预演及消费一次许可，仅纵密不重启，回执从原编号查回同一范围。
+TEST_P(ScopedRelayTest, PreviewAndReceiptConfirmTheSameSelection) {
+  online = false;
+  const auto mask = GetParam();
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation, false, mask));
+  rpc::RestoreResult result;
+  EXPECT_FALSE(Apply(confirmation, &result).ok());
+  confirmation.set_confirm_replacement(true);
+  auto wrong = confirmation;
+  wrong.mutable_selection()->clear_scope_mask();
+  EXPECT_FALSE(Apply(wrong, &result).ok());
+  wrong.mutable_selection()->set_scope_mask(mask ^ 1u);
+  EXPECT_FALSE(Apply(wrong, &result).ok());
+  wrong = confirmation;
+  wrong.set_include_dispatch(!confirmation.include_dispatch());
+  EXPECT_FALSE(Apply(wrong, &result).ok());
+  wrong = confirmation;
+  wrong.set_include_vertical(!confirmation.include_vertical());
+  EXPECT_FALSE(Apply(wrong, &result).ok());
+  EXPECT_EQ(restarts.load(), 0u);
+  EXPECT_EQ(Lookup(confirmation, &result).error_code(), grpc::StatusCode::NOT_FOUND);
+  ASSERT_TRUE(Apply(confirmation, &result).ok());
+  EXPECT_EQ(result.scope_mask(), mask);
+  EXPECT_EQ(result.state(), mask == 4 ? "authorized" : "pending");
+  EXPECT_EQ(restarts.load(), mask == 4 ? 0u : 1u);
+  EXPECT_FALSE(Apply(confirmation, &result).ok());
+  ASSERT_TRUE(Lookup(confirmation, &result).ok());
+  EXPECT_EQ(result.scope_mask(), mask);
+  EXPECT_EQ(result.state(), mask == 4 ? "authorized" : "pending");
+  ASSERT_TRUE(b::SnapshotStore(dir).RecoverPending().ok());
+  ASSERT_TRUE(Lookup(confirmation, &result).ok());
+  EXPECT_EQ(result.state(), mask == 4 ? "authorized" : "applied");
+  EXPECT_EQ(result.scope_mask(), mask);
+  EXPECT_EQ(restarts.load(), mask == 4 ? 0u : 1u);
+  if (mask == 4) {
+    rpc::BackupStatus current;
+    ASSERT_TRUE(Probe(&current, true).ok());
+    EXPECT_EQ(current.sha256(), confirmation.selection().current_sha256());
+    EXPECT_NE(current.request_id(), confirmation.selection().request_id());
+    ASSERT_TRUE(Lookup(confirmation, &result).ok());
+    EXPECT_EQ(result.state(), "authorized");
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(IndependentSelection, ScopedRelayTest, ::testing::Range(1u, 8u));
+
+// 仅纵密确认也必须核对目标摘要，已消费的旧许可不能重放，不能留下授权成功回执。
+TEST_F(BackupRelayTest, VerticalOnlyRejectsAChangedTarget) {
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation, false, 4));
+  confirmation.set_confirm_replacement(true);
+  ChangeConfig("changed.local");
+  rpc::RestoreResult result;
+  bool busy = false;
+  EXPECT_EQ(Apply(confirmation, &result, &busy).error_code(), grpc::StatusCode::ABORTED);
+  EXPECT_FALSE(busy);
+  ChangeConfig();
+  EXPECT_FALSE(Apply(confirmation, &result).ok());
+  EXPECT_EQ(Lookup(confirmation, &result).error_code(), grpc::StatusCode::NOT_FOUND);
+  EXPECT_EQ(restarts.load(), 0u);
+}
+
+// 同时确认同一份纵密许可时，后到的请求不能冒充可重试的忙碌，也不重复产生授权。
+TEST_F(BackupRelayTest, VerticalAuthorizationHasOneWinnerWithoutRestarting) {
+  rpc::RestoreConfirmation confirmation;
+  ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation, false, 4));
+  confirmation.set_confirm_replacement(true);
+  rpc::RestoreResult first, duplicate;
+  grpc::Status accepted;
+  bool busy = false;
+  std::unique_lock changing(access);
+  std::jthread applying([&] { accepted = Apply(confirmation, &first); });
+  ASSERT_TRUE(waitingForAccess.try_acquire_for(2s));
+  EXPECT_EQ(Apply(confirmation, &duplicate, &busy).error_code(), grpc::StatusCode::ALREADY_EXISTS);
+  EXPECT_FALSE(busy);
+  changing.unlock();
+  applying.join();
+  ASSERT_TRUE(accepted.ok()) << accepted.error_message();
+  EXPECT_EQ(first.state(), "authorized");
+  ASSERT_TRUE(Lookup(confirmation, &duplicate).ok());
+  EXPECT_EQ(duplicate.state(), "authorized");
+  EXPECT_EQ(duplicate.scope_mask(), 4u);
+  EXPECT_EQ(restarts.load(), 0u);
 }
 
 // 预演之后的新挑战淘汰旧许可，不能把旧来源或新摘要拼接进已有确认。

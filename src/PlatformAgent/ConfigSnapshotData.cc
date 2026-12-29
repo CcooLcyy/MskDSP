@@ -313,8 +313,15 @@ void ModuleList(Part *part, const Part *previous, bool network) {
   }
   if (previous) {
     const auto local = Parse<ModuleManagerProto::ModuleInfos>(previous->value());
-    for (const auto &module : local.module_info()) {
-      if (KeepLocalModule(module.module_name(), network)) *result.add_module_info() = module;
+    for (int i = 0; i < local.module_info_size(); ++i) {
+      const auto &module = local.module_info(i);
+      if (!KeepLocalModule(module.module_name(), network)) continue;
+      *result.add_module_info() = module;
+      // 仅恢复业务时，原蜂窝项的字段和位置均属于目标机。
+      if (!network && module.module_name() == "CellularDialer") {
+        auto *entries = result.mutable_module_info();
+        for (int j = entries->size() - 1; j > i; --j) entries->SwapElements(j, j - 1);
+      }
     }
   }
   if (!part->has_value() && !result.module_info_size()) part->clear_value();
@@ -415,8 +422,6 @@ void Translate(int slot, Part *part, Connections *registry, const Part *previous
 }
 }  // namespace
 
-bool NetworkSlot(int slot) { return slot == Dialer; }
-
 std::string Digest(std::string_view bytes) {
   unsigned char hash[SHA256_DIGEST_LENGTH];
   Require(SHA256(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size(), hash) != nullptr,
@@ -460,7 +465,8 @@ Image Project(const Image &raw, bool legacy) {
   return result;
 }
 
-Image Decode(std::string_view payload) {
+Image Decode(std::string_view payload, RestoreScope scope) {
+  Require(scope.valid(), "恢复范围为空、包含未知项或与旧设置冲突");
   Require(!payload.empty() && payload.size() <= kMaximumPayload, "配置快照为空或超过 64 MiB 上限");
   // 解析消息前检查固定分区数量，避免由大量空分区触发远超传输上限的对象分配。
   google::protobuf::io::CodedInputStream input(reinterpret_cast<const uint8_t *>(payload.data()), static_cast<int>(payload.size()));
@@ -479,8 +485,34 @@ Image Decode(std::string_view payload) {
   }
   Require(input.CurrentPosition() == static_cast<int>(payload.size()), "快照包含未授权的额外内容");
   auto image = Parse<Image>(payload);
+  CheckLayout(image);
+  if (version == 1) {
+    Require(!scope.dispatch() && !scope.vertical(), "旧版快照仅支持恢复业务配置", Code::FAILED_PRECONDITION);
+  } else {
+    const auto external = DecodeVertical(image.vertical_json());
+    Require(!image.parts(Access).has_value(), "新版快照禁止携带平台接入与普通外网设置");
+    if (scope.mask && scope.dispatch())
+      Require(external.addresses == "ready" || external.addresses == "missing",
+              "调度专网地址采集未完成", Code::FAILED_PRECONDITION);
+    if (scope.vertical())
+      Require(external.device == "ready", "纵密装置采集未完成", Code::FAILED_PRECONDITION);
+  }
+  // 未选业务时仍校验完整包结构和所选分区，禁止将来源的业务关联带入目标机。
+  if (!scope.business()) {
+    Require(Encode(image) == payload, "快照包含非规范编码");
+    if (scope.dispatch()) {
+      auto dial = image.parts(Dialer);
+      auto modules = image.parts(Modules);
+      auto startup = image.parts(Boot);
+      if (dial.has_value()) Dial(&dial, nullptr);
+      ModuleList(&modules, nullptr, true);
+      ProjectStartup(&startup);
+      Require(Equal(dial, image.parts(Dialer)) && Equal(modules, image.parts(Modules)) && Equal(startup, image.parts(Boot)),
+              "专网拨号或模块列表不符合快照格式");
+    }
+    return image;
+  }
   // 重新投影必须逐字节相等，禁止额外字段、未授权分区、非规范编码和可变状态进入写入阶段。
-  if (version == 2) (void)DecodeVertical(image.vertical_json());
   Require(Encode(Project(image, version == 1)) == payload, "快照包含不受支持的字段或非规范配置");
   ValidateTables<IEC104Proto::PointTablesConfig, IEC104::PointTable>(image.parts(IecPoints));
   ValidateTables<DLT645Proto::PointTablesConfig, DLT645::PointTable>(image.parts(DltPoints));
@@ -489,14 +521,25 @@ Image Decode(std::string_view payload) {
   return image;
 }
 
-Image Merge(const Image &incoming, const Image &current, const Image &raw, bool includeNetwork) {
+Image Merge(const Image &incoming, const Image &current, const Image &raw, RestoreScope scope) {
+  Require(scope.valid() && !scope.verticalOnly(), "恢复范围不允许写入下位机配置");
   Image result = raw;
+  if (!scope.business()) {
+    if (!Equal(incoming.parts(Dialer), current.parts(Dialer))) {
+      auto *dial = result.mutable_parts(Dialer);
+      *dial = incoming.parts(Dialer);
+      if (dial->has_value()) Dial(dial, &raw.parts(Dialer));
+    }
+    MergeDialerEntries(incoming, current, &result);
+    return result;
+  }
   Connections registry(Parse<dc::DataCenterState>(raw.parts(State).value()));
   if (!Equal(incoming.parts(State), current.parts(State)))
     MergeCenter(incoming.parts(State), result.mutable_parts(State), &registry);
   // 即使来源是旧版，平台接入、普通外网和 SSH 也始终沿用目标机文件。
   for (int slot = IecLinks; slot < Access; ++slot) {
-    if ((!includeNetwork && NetworkSlot(slot)) || Equal(incoming.parts(slot), current.parts(slot))) continue;
+    if (Equal(incoming.parts(slot), current.parts(slot))) continue;
+    if (!scope.dispatch() && (slot == Dialer || (slot == Modules && SameBusinessEntries(incoming, current, slot)))) continue;
     auto *part = result.mutable_parts(slot);
     *part = incoming.parts(slot);
     if (slot == Sequences) {
@@ -504,12 +547,12 @@ Image Merge(const Image &incoming, const Image &current, const Image &raw, bool 
       ResolveLegacySequences(&previous, raw.parts(State));
       SequenceList(part, &previous);
     } else {
-      Translate(slot, part, &registry, &raw.parts(slot), includeNetwork);
+      Translate(slot, part, &registry, &raw.parts(slot), scope.dispatch());
     }
   }
   if (!Equal(incoming.parts(IecLinks), current.parts(IecLinks)) ||
       !Equal(incoming.parts(IecPoints), current.parts(IecPoints))) SetReplayGenerations(raw, &result);
-  MergeStartup(incoming, current, includeNetwork, &result);
+  MergeStartup(incoming, current, scope.dispatch(), &result);
   return result;
 }
 }  // namespace mskdsp::backup::detail

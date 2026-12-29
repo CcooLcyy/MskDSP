@@ -57,21 +57,42 @@ void CheckId(std::string_view id) {
 
 std::string ResultName(std::string_view id) { return Digest(id) + ".result"; }
 
+RestoreScope PendingScope(const wire::Pending &task) {
+  if (!task.has_scope_mask()) return RestoreScope::Legacy(task.include_network());
+  const auto scope = RestoreScope::Selected(task.scope_mask());
+  Require(scope.valid() && !scope.verticalOnly() && !task.include_network(),
+          "待执行任务的恢复范围无效或与旧设置冲突", Code::DATA_LOSS);
+  return scope;
+}
+
+RestoreScope UndoScope(const wire::Undo &undo) {
+  // 旧回退记录只有完整原配置，无法推断原调度专网选项，沿用旧回退行为。
+  if (!undo.has_scope_mask()) return RestoreScope::Legacy(true);
+  const auto scope = RestoreScope::Selected(undo.scope_mask());
+  Require(scope.valid() && !scope.verticalOnly(), "回退记录的恢复范围无效", Code::DATA_LOSS);
+  return scope;
+}
+
 std::optional<wire::Result> LoadResult(const fs::path &dir, std::string_view id) {
   const auto record = ReadRecord(dir, ResultName(id));
   if (!record) return std::nullopt;
   auto result = Parse<wire::Result>(*record);
   Require(result.request_id() == id, "本机恢复结果标识不一致", Code::DATA_LOSS);
+  Require((!result.scope_mask() || RestoreScope::Selected(result.scope_mask()).valid()) &&
+              (result.state() != "authorized" || result.scope_mask() == RestoreScope::kVertical),
+          "本机恢复结果的范围无效", Code::DATA_LOSS);
   return result;
 }
 
-void SaveResult(const fs::path &dir, std::string_view id, const char *state, const char *message) {
+void SaveResult(const fs::path &dir, std::string_view id, uint32_t mask, const char *state, const char *message,
+                bool *published = nullptr) {
   wire::Result result;
   result.set_request_id(std::string(id));
+  result.set_scope_mask(mask);
   result.set_state(state);
   result.set_message(message);
-  WriteRecord(dir, ResultName(id), result);
-  LOG_INFO("设备配置恢复状态已保存，请求={}，状态={}", RequestTag(id), state);
+  WriteRecord(dir, ResultName(id), result, published);
+  LOG_INFO("设备配置恢复状态已保存，请求={}，范围={}，状态={}", RequestTag(id), mask, state);
 }
 
 // 结果先于清理持久化。即使清理中断，下次也以已确认的终态为准，绝不重放。
@@ -93,13 +114,13 @@ void Rollback(const fs::path &dir, const wire::Undo &undo) {
   try {
     CheckId(undo.request_id());
     LOG_WARNING("设备开始回滚并核对原有持久配置，请求={}", RequestTag(undo.request_id()));
-    ApplyConfiguration(dir, Local{undo.original(), undo.identity_digest()});
-    SaveResult(dir, undo.request_id(), "rolled_back", "恢复中断或回读异常，已回滚并核对原有持久配置。");
+    ApplyConfiguration(dir, Local{undo.original(), undo.identity_digest()}, UndoScope(undo));
+    SaveResult(dir, undo.request_id(), undo.scope_mask(), "rolled_back", "恢复中断或回读异常，已回滚并核对原有持久配置。");
     Cleanup(dir);
   } catch (...) {
     LOG_ERROR("配置恢复回滚未确认，保留本机回退记录并阻止业务模块启动，请求={}", RequestTag(undo.request_id()));
     try {
-      SaveResult(dir, undo.request_id(), "rollback_failed", "回滚未完成，已保留原配置，需检查本机配置目录后重试。");
+      SaveResult(dir, undo.request_id(), undo.scope_mask(), "rollback_failed", "回滚未完成，已保留原配置，需检查本机配置目录后重试。");
     } catch (...) {
       LOG_ERROR("无法保存回滚失败状态，保留原始回退记录");
     }
@@ -107,10 +128,14 @@ void Rollback(const fs::path &dir, const wire::Undo &undo) {
   }
 }
 
-void Reject(const fs::path &dir, std::string_view id, const char *message) {
+void Reject(const fs::path &dir, const wire::Pending &task, const char *message) {
   // 尚未写入任何配置，拒绝暂存请求不影响原业务。若磁盘本身不可用也不能重放无效包。
+  const auto &id = task.request_id();
   try {
-    if (!id.empty()) SaveResult(dir, id, "failed", message);
+    if (!id.empty()) {
+      const auto mask = RestoreScope::Selected(task.scope_mask()).valid() ? task.scope_mask() : 0u;
+      SaveResult(dir, id, mask, "failed", message);
+    }
   } catch (...) {
     LOG_ERROR("暂存恢复请求已拒绝，无法写入结果");
   }
@@ -125,19 +150,21 @@ void Recover(const fs::path &dir) {
     if (const auto bytes = ReadRecord(dir, kUndo)) {
       unfinished = Parse<wire::Undo>(*bytes);
       CheckId(unfinished->request_id());
+      (void)UndoScope(*unfinished);
       CheckLayout(unfinished->original());
     }
   } catch (...) {
     LOG_ERROR("配置回退记录不可用，无法确认现场配置完整性");
     try {
       if (const auto pending = ReadRecord(dir, kPending)) {
-        const auto id = Parse<wire::Pending>(*pending).request_id();
+        const auto task = Parse<wire::Pending>(*pending);
+        const auto &id = task.request_id();
         CheckId(id);
         if (Completed(dir, id)) {
           Cleanup(dir);
           return;
         }
-        SaveResult(dir, id, "rollback_failed", "本机回退记录损坏，无法确认恢复结果，请检查设备配置目录。");
+        SaveResult(dir, id, task.scope_mask(), "rollback_failed", "本机回退记录损坏，无法确认恢复结果，请检查设备配置目录。");
       }
     } catch (...) {
       LOG_ERROR("无法持久化回退记录损坏状态");
@@ -150,6 +177,7 @@ void Recover(const fs::path &dir) {
     return;
   }
   wire::Pending task;
+  RestoreScope scope;
   Local before, next;
   std::string expected;
   bool lostUndo = false;
@@ -158,7 +186,7 @@ void Recover(const fs::path &dir) {
     if (!bytes) return;
     task = Parse<wire::Pending>(*bytes);
     CheckId(task.request_id());
-    LOG_INFO("新进程开始复核已暂存的恢复任务，请求={}", RequestTag(task.request_id()));
+    LOG_INFO("新进程开始复核已暂存的恢复任务，请求={}，范围={}", RequestTag(task.request_id()), task.scope_mask());
     if (const auto result = LoadResult(dir, task.request_id())) {
       // 回退失败后的残留任务不能当成全新的请求，否则可能带着部分配置继续运行。
       lostUndo = result->state() == "rollback_failed";
@@ -169,28 +197,29 @@ void Recover(const fs::path &dir) {
       Cleanup(dir);
       return;
     }
+    scope = PendingScope(task);
     before = ReadConfiguration(dir);
     if (before.identity.empty() || before.identity != task.identity_digest()) {
-      Reject(dir, task.request_id(), "设备接入身份已变化，本次恢复未执行。");
+      Reject(dir, task, "设备接入身份已变化，本次恢复未执行。");
       return;
     }
     const auto current = CaptureImage(dir, before.raw);
     if (Digest(Encode(current)) != task.expected_digest()) {
-      Reject(dir, task.request_id(), "目标配置已变化，本次恢复未执行，请重新预演。");
+      Reject(dir, task, "目标配置已变化，本次恢复未执行，请重新预演。");
       return;
     }
     next.identity = before.identity;
-    next.raw = Merge(Decode(task.payload()), current, before.raw, task.include_network());
+    next.raw = Merge(Decode(task.payload(), scope), current, before.raw, scope);
     expected = Digest(Encode(Project(next.raw)));
-    PersistUndo(dir, task.request_id(), before);
+    PersistUndo(dir, task.request_id(), before, scope);
     LOG_INFO("已保存恢复前原始配置，准备写入配置，请求={}", RequestTag(task.request_id()));
   } catch (...) {
     if (lostUndo) throw;
-    Reject(dir, task.request_id(), "暂存内容、目标配置或本机回退记录校验失败，本次恢复未执行。");
+    Reject(dir, task, "暂存内容、目标配置或本机回退记录校验失败，本次恢复未执行。");
     return;
   }
   try {
-    ApplyConfiguration(dir, next);
+    ApplyConfiguration(dir, next, scope);
     const auto readback = ReadConfiguration(dir);
     Require(readback.identity == next.identity && Digest(Encode(Project(readback.raw))) == expected,
             "恢复后的快照摘要与预期不同", Code::DATA_LOSS);
@@ -199,6 +228,7 @@ void Recover(const fs::path &dir) {
     wire::Undo undo;
     undo.set_request_id(task.request_id());
     undo.set_identity_digest(before.identity);
+    if (scope.mask) undo.set_scope_mask(*scope.mask);
     *undo.mutable_original() = std::move(before.raw);
     Rollback(dir, undo);
     return;
@@ -206,7 +236,7 @@ void Recover(const fs::path &dir) {
   // 结果文件替换后，目录同步仍有可能失败。此时不能一边留下成功结果一边回滚。
   // 保留 undo 并停止启动，下次由持久化的结果记录决定完成或回退。
   LOG_INFO("恢复配置已落盘，回读身份和配置摘要一致，请求={}", RequestTag(task.request_id()));
-  SaveResult(dir, task.request_id(), "applied", "配置已落盘并回读一致，请核对业务运行和网络状态。");
+  SaveResult(dir, task.request_id(), task.scope_mask(), "applied", "所选下位机配置已落盘并回读一致，请核对业务运行和网络状态。");
   Cleanup(dir);
 }
 }  // namespace
@@ -240,18 +270,17 @@ grpc::Status SnapshotStore::Capture(Snapshot *out) const {
   });
 }
 
-grpc::Status SnapshotStore::Preview(std::string_view payload, RestorePlan *out) const {
+grpc::Status SnapshotStore::Preview(std::string_view payload, RestorePlan *out, RestoreScope scope) const {
   if (!out) return {grpc::StatusCode::INVALID_ARGUMENT, "未提供恢复预演输出参数"};
   *out = {};
   return Guard([&] {
     Exclusive lock(dir_);
-    const auto incoming = Decode(payload);
+    const auto incoming = Decode(payload, scope);
     const auto local = ReadConfiguration(dir_);
     CheckBinding(local.identity);
     const auto current = CaptureImage(dir_, local.raw);
-    // 主清单仅列实际会恢复的业务变化，拨号及其自启单独提示。合并时一并校验本机保留路由。
-    const auto business = Project(Merge(incoming, current, local.raw, false));
     RestorePlan plan;
+    plan.accepted_scope_mask = scope.mask.value_or(0);
     plan.schema_version = incoming.version();
     if (incoming.version() == 2) {
       const auto external = DecodeVertical(incoming.vertical_json());
@@ -259,26 +288,37 @@ grpc::Status SnapshotStore::Preview(std::string_view payload, RestorePlan *out) 
       plan.device_state = external.device;
     }
     plan.current_sha256 = Digest(Encode(current));
-    plan.network_changed = BootNetworkChanged(incoming, current) ||
-                           !Equal(incoming.parts(Dialer), current.parts(Dialer));
-    for (int slot = 0; slot < Count; ++slot) {
-      if (slot == Access || slot == Dialer) continue;
-      const auto &from = current.parts(slot);
-      const auto &to = business.parts(slot);
-      if (Equal(from, to)) continue;
-      const char *action = !to.has_value() ? "移除" : (!from.has_value() ? "新增" : "更新");
-      plan.changes.emplace_back(std::string(action) + kLabels[slot]);
+    if (!scope.mask || scope.dispatch()) {
+      DescribeDispatch(incoming, current, &plan);
+      // 旧预演未选择专网，仅提示可能的网络影响。
+      if (!scope.mask) plan.dispatch_changes.clear();
     }
-    LOG_INFO("设备配置恢复预演完成，变更项={}，涉及网络={}", plan.changes.size(), plan.network_changed);
+    if (!scope.verticalOnly()) {
+      const auto selected = Project(Merge(incoming, current, local.raw, scope));
+      if (scope.business()) {
+        for (int slot = 0; slot < Count; ++slot) {
+          if (slot == Access || slot == Dialer) continue;
+          const auto &from = current.parts(slot);
+          const auto &to = selected.parts(slot);
+          if (Equal(from, to)) continue;
+          if ((slot == Boot || slot == Modules) && SameBusinessEntries(selected, current, slot)) continue;
+          const char *action = !to.has_value() ? "移除" : (!from.has_value() ? "新增" : "更新");
+          plan.changes.emplace_back(std::string(action) + kLabels[slot]);
+        }
+      }
+    }
+    LOG_INFO("设备配置恢复预演完成，范围={}，业务变化={}，专网变化={}，涉及网络={}",
+             plan.accepted_scope_mask, plan.changes.size(), plan.dispatch_changes.size(), plan.network_changed);
     *out = std::move(plan);
   });
 }
 
 grpc::Status SnapshotStore::StageRestore(std::string_view payload, std::string_view expected_current_sha256,
-                                         bool include_network, std::string_view request_id, bool *published) const {
+                                         RestoreScope scope, std::string_view request_id, bool *published) const {
   if (published) *published = false;
   return Guard([&] {
     CheckId(request_id);
+    Require(scope.valid(), "恢复范围为空、包含未知项或与旧设置冲突");
     Exclusive lock(dir_);
     Require(!LoadResult(dir_, request_id), "该恢复请求已有结果，请按原标识查询", Code::ALREADY_EXISTS);
     Require(!ReadRecord(dir_, kUndo), "尚有配置恢复事务等待回滚", Code::FAILED_PRECONDITION);
@@ -287,24 +327,34 @@ grpc::Status SnapshotStore::StageRestore(std::string_view payload, std::string_v
     Require(!local.identity.empty(), "目标机未保存平台设备身份，不能暂存恢复请求", Code::FAILED_PRECONDITION);
     if (const auto bytes = ReadRecord(dir_, kPending)) {
       const auto other = Parse<wire::Pending>(*bytes);
-      Require(other.request_id() == request_id && other.payload() == payload && other.identity_digest() == local.identity &&
-                  other.expected_digest() == expected_current_sha256 && other.include_network() == include_network,
+      const auto existing = PendingScope(other);
+      Require(!scope.verticalOnly() && existing.mask == scope.mask && existing.dispatch() == scope.dispatch() &&
+                  other.request_id() == request_id && other.payload() == payload && other.identity_digest() == local.identity &&
+                  other.expected_digest() == expected_current_sha256,
               "已存在其他待执行的配置恢复请求", Code::ALREADY_EXISTS);
       if (published) *published = true;
       return;
     }
     const auto current = CaptureImage(dir_, local.raw);
     Require(expected_current_sha256 == Digest(Encode(current)), "目标配置与预演时不同，请重新预演", Code::ABORTED);
-    const auto incoming = Decode(payload);
-    (void)Project(Merge(incoming, current, local.raw, include_network));
+    const auto incoming = Decode(payload, scope);
+    if (scope.verticalOnly()) {
+      // 仅消费装置授权。写回和装置回读由上位机处理，绝不发布下位机待执行任务。
+      SaveResult(dir_, request_id, RestoreScope::kVertical, "authorized",
+                 "已确认纵密授权，下位机配置未改动，装置写入结果请单独核对。", published);
+      return;
+    }
+    (void)Project(Merge(incoming, current, local.raw, scope));
     wire::Pending task;
     task.set_request_id(std::string(request_id));
     task.set_identity_digest(local.identity);
     task.set_expected_digest(std::string(expected_current_sha256));
-    task.set_include_network(include_network);
+    if (scope.mask) task.set_scope_mask(*scope.mask);
+    else task.set_include_network(scope.dispatch());
     task.set_payload(payload.data(), payload.size());
     WriteRecord(dir_, kPending, task, published);
-    LOG_INFO("已暂存配置恢复请求，等待新进程复核，请求={}，包含网络={}", RequestTag(request_id), include_network);
+    LOG_INFO("已暂存配置恢复请求，等待新进程复核，请求={}，范围={}，业务={}，调度专网={}",
+             RequestTag(request_id), task.scope_mask(), scope.business(), scope.dispatch());
   });
 }
 
@@ -315,10 +365,12 @@ grpc::Status SnapshotStore::RecoverPending() const {
   });
 }
 
-grpc::Status SnapshotStore::RestoreResult(std::string_view request_id, std::string *state, std::string *message) const {
+grpc::Status SnapshotStore::RestoreResult(std::string_view request_id, std::string *state, std::string *message,
+                                          uint32_t *scope_mask) const {
   if (!state || !message) return {grpc::StatusCode::INVALID_ARGUMENT, "未提供恢复状态输出参数"};
   state->clear();
   message->clear();
+  if (scope_mask) *scope_mask = 0;
   return Guard([&] {
     CheckId(request_id);
     Exclusive lock(dir_);
@@ -326,12 +378,18 @@ grpc::Status SnapshotStore::RestoreResult(std::string_view request_id, std::stri
     if (const auto result = LoadResult(dir_, request_id)) {
       *state = result->state();
       *message = result->message();
+      if (scope_mask) *scope_mask = result->scope_mask();
       return;
     }
-    if (const auto bytes = ReadRecord(dir_, kPending); bytes && Parse<wire::Pending>(*bytes).request_id() == request_id) {
-      *state = "pending";
-      *message = "恢复请求已暂存，等待新进程处理。";
-      return;
+    if (const auto bytes = ReadRecord(dir_, kPending)) {
+      const auto task = Parse<wire::Pending>(*bytes);
+      if (task.request_id() == request_id) {
+        const auto scope = PendingScope(task);
+        *state = "pending";
+        *message = "恢复请求已暂存，等待新进程处理。";
+        if (scope_mask) *scope_mask = scope.mask.value_or(0);
+        return;
+      }
     }
     throw grpc::Status(Code::NOT_FOUND, "没有找到指定的配置恢复请求");
   });

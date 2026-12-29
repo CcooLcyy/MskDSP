@@ -45,16 +45,21 @@ void SaveStartup(Part *part, const Names &modules, json::object object = {}) {
   part->set_value(json::serialize(object));
 }
 
-bool HasDialer(const Image &image) {
-  const auto list = ModulesOf(Startup(image.parts(Boot)));
-  return std::find(list.begin(), list.end(), "CellularDialer") != list.end();
+Names StartupEntries(const Part &part, int slot) {
+  if (slot == Boot) return ModulesOf(Startup(part));
+  Names names;
+  const auto modules = Parse<ModuleManagerProto::ModuleInfos>(part.value());
+  for (const auto &module : modules.module_info()) names.push_back(module.module_name());
+  return names;
 }
 
-bool RemembersDialer(const Part &part) {
-  const auto modules = Parse<ModuleManagerProto::ModuleInfos>(part.value());
-  for (const auto &module : modules.module_info())
-    if (module.module_name() == "CellularDialer") return true;
-  return false;
+std::vector<size_t> DialerPositions(const Image &image, int slot) {
+  const auto entries = StartupEntries(image.parts(slot), slot);
+  std::vector<size_t> positions;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i] == "CellularDialer") positions.push_back(i);
+  }
+  return positions;
 }
 }  // namespace
 
@@ -69,9 +74,68 @@ bool KeepLocalModule(std::string_view name, bool includeNetwork) {
   return name != "ConfigPusher" && (!Included(name) || (!includeNetwork && name == "CellularDialer"));
 }
 
-bool BootNetworkChanged(const Image &incoming, const Image &current) {
-  return HasDialer(incoming) != HasDialer(current) ||
-         RemembersDialer(incoming.parts(Modules)) != RemembersDialer(current.parts(Modules));
+// 只比较已投影的两个列表，避免把蜂窝模块的增删或相对位置计为业务变化。
+bool SameBusinessEntries(const Image &incoming, const Image &current, int slot) {
+  const auto entries = [slot](const Part &part) {
+    auto names = StartupEntries(part, slot);
+    std::erase(names, "CellularDialer");
+    return names;
+  };
+  const auto &a = incoming.parts(slot);
+  const auto &b = current.parts(slot);
+  if (slot == Modules && a.value().empty() && b.value().empty()) return a.has_value() == b.has_value();
+  return entries(a) == entries(b);
+}
+
+void DescribeDispatch(const Image &incoming, const Image &current, RestorePlan *plan) {
+  const auto &from = current.parts(Dialer);
+  const auto &to = incoming.parts(Dialer);
+  if (!Equal(from, to)) {
+    const char *action = !to.has_value() ? "移除" : (!from.has_value() ? "新增" : "更新");
+    plan->dispatch_changes.emplace_back(std::string(action) + "蜂窝拨号配置");
+  }
+  for (const auto slot : {Modules, Boot}) {
+    const auto before = DialerPositions(current, slot);
+    const auto after = DialerPositions(incoming, slot);
+    const std::string label = slot == Modules ? "上位机记忆的模块列表" : "模块自启列表";
+    if (before.empty() != after.empty()) {
+      plan->dispatch_changes.emplace_back(label + (after.empty() ? "中移除蜂窝拨号" : "中新增蜂窝拨号"));
+    } else if ((plan->accepted_scope_mask & RestoreScope::kBusiness) && before != after) {
+      plan->dispatch_changes.emplace_back(label + "中调整蜂窝拨号位置");
+    }
+  }
+  plan->network_changed = !plan->dispatch_changes.empty();
+}
+
+// 未选业务时只增删蜂窝拨号项。目标业务顺序、模块附加字段、非受管条目和其他本地设置都保留。
+void MergeDialerEntries(const Image &incoming, const Image &current, Image *next) {
+  const bool remember = !DialerPositions(incoming, Modules).empty();
+  const bool remembered = !DialerPositions(current, Modules).empty();
+  if (remember != remembered) {
+    auto *part = next->mutable_parts(Modules);
+    const auto original = Parse<ModuleManagerProto::ModuleInfos>(part->value());
+    ModuleManagerProto::ModuleInfos result;
+    for (const auto &module : original.module_info()) {
+      if (module.module_name() != "CellularDialer") *result.add_module_info() = module;
+    }
+    if (remember) result.add_module_info()->set_module_name("CellularDialer");
+    part->set_value(Encode(result));
+  }
+  const bool start = !DialerPositions(incoming, Boot).empty();
+  const bool started = !DialerPositions(current, Boot).empty();
+  if (start == started) return;
+  auto *part = next->mutable_parts(Boot);
+  auto local = Startup(*part);
+  json::array names;
+  if (const auto *list = local.if_contains("auto_start_modules")) {
+    for (const auto &item : list->as_array()) {
+      if (!item.is_string() || item.as_string() != "CellularDialer") names.push_back(item);
+    }
+  }
+  if (start) names.emplace_back("CellularDialer");
+  if (!part->has_value()) local["boot_config_mode"] = "UPPER";
+  local["auto_start_modules"] = std::move(names);
+  part->set_value(json::serialize(local));
 }
 
 void ProjectStartup(Part *startup) {
