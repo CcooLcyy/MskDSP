@@ -19,6 +19,16 @@ name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["COMMAND_LOG"], "a") as log:
     log.write(json.dumps([name] + args) + "\n")
+# 两个替身互等就绪标记，只有归档和测试真正重叠才会继续，不根据运行时长推断并发。
+if "PROBE_REAL_TAR" in os.environ and (name == "ctest" or name == "tar" and "-czf" in args):
+    import time
+    Path(name + ".ready").touch()
+    peer = Path("tar.ready" if name == "ctest" else "ctest.ready")
+    deadline = time.monotonic() + 10
+    while not peer.exists():
+        if time.monotonic() >= deadline:
+            sys.exit("符号归档与 CTest 没有并行")
+        time.sleep(0.02)
 if name == "uname":
     print(os.environ.get("TOOL_ARCH", "aarch64" if os.environ["ARCH"] == "arm64" else "x86_64"))
 elif name in ("cc", "c++", "gcc-14", "g++-14", "aarch64-linux-gnu-gcc-14", "aarch64-linux-gnu-g++-14"):
@@ -43,6 +53,10 @@ elif name == "git" and "cat-file" in args and "-e" in args:
     sys.exit(1 if os.environ.get("MISSING_BASELINE") == "1" else 0)
 elif name == "git" and "rev-parse" in args:
     print(json.load(open("vcpkg-configuration.json"))["default-registry"]["baseline"])
+elif name == "ccache" and "--show-stats" in args:
+    sys.exit(int(os.environ.get("STATS_FAILURE", "0")))
+elif name == "cmake" and "--build" in args:
+    sys.exit(int(os.environ.get("BUILD_FAILURE", "0")))
 elif name == "cmake" and "--install" in args:
     for child in ("module", "lib", "conf"):
         Path("package", child).mkdir(parents=True, exist_ok=True)
@@ -84,6 +98,11 @@ elif name == "cmake" and "-B" in args:
 elif name == "ctest":
     Path(args[args.index("--output-junit") + 1]).write_text('<testsuites tests="2"/>')
     sys.exit(int(os.environ.get("TEST_FAILURE", "0")))
+elif name == "tar":
+    if "-tzf" in args and os.environ.get("SYMBOL_VERIFY_FAILURE") == "1":
+        sys.exit(27)
+    tar = os.environ["PROBE_REAL_TAR"]
+    os.execv(tar, [tar, *args])
 elif name == "docker" and args[0] == "build":
     Path("docker-image-tag").write_text(args[args.index("--tag") + 1])
 elif name == "buildctl" or name == "docker" and args[0] == "save":
@@ -195,8 +214,21 @@ class BuildLowerTest(unittest.TestCase):
             environment[key] = base64.b64encode(b"secret-test-certificate").decode()
         for key in ("LOWER_CACHE_ROOT", "LOWER_CACHE_MOUNT", "EXPECT_CACHE_SENTINEL",
                     "CMAKE_BUILD_PARALLEL_LEVEL", "VCPKG_MAX_CONCURRENCY", "CCACHE_MAXSIZE", "CFLAGS", "CXXFLAGS",
-                    "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "LOWER_PACKAGE_BACKEND"):
+                    "PROBE_REAL_TAR", "SYMBOL_VERIFY_FAILURE", "BUILD_FAILURE", "STATS_FAILURE",
+                    "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "LOWER_PACKAGE_BACKEND", "LOWER_PARALLEL_SYMBOL_ARCHIVE"):
             environment.pop(key, None)
+        return root, environment
+
+    def prepare_hosted(self, arch):
+        root, environment = self.prepare(arch)
+        environment.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted", GITHUB_SERVER_URL="https://github.com",
+                           GITHUB_REPOSITORY="CcooLcyy/MskDSP", GITHUB_REF="refs/heads/master",
+                           GITHUB_REF_NAME="master", GITHUB_REF_TYPE="branch", GITHUB_REF_PROTECTED="true",
+                           GITHUB_SHA="a" * 40, GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="100",
+                           GITHUB_RUN_NUMBER="7", GITHUB_RUN_ATTEMPT="1", GITHUB_JOB="native-build",
+                           LOWER_JOB_ARCH=arch, LOWER_JOB_PHASE="build", LOWER_PACKAGE_BACKEND="local-docker")
+        for key in ("BUILDKIT_HOST", "BUILDKIT_CA_B64", "BUILDKIT_CERT_B64", "BUILDKIT_KEY_B64"):
+            environment.pop(key)
         return root, environment
 
     def run_phase(self, root, environment, phase):
@@ -240,6 +272,19 @@ class BuildLowerTest(unittest.TestCase):
                 self.assertEqual(cache["CCACHE_MAXSIZE"], expected)
                 self.assertEqual(cache["CCACHE_BASEDIR"], str(root))
                 self.assertEqual(cache["CCACHE_COMPILERCHECK"], "content")
+
+    # 编译成功和失败均尝试记录统计，统计命令本身失败不得覆盖编译状态。
+    def test_hosted_cache_stats_preserve_build_status(self):
+        for status in (0, 17):
+            with self.subTest(status=status):
+                root, environment = self.prepare_hosted("x64")
+                environment.update(BUILD_FAILURE=str(status), STATS_FAILURE="8")
+                result = self.run_phase(root, environment, "build")
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                commands = self.commands(root)
+                build = next(i for i, cmd in enumerate(commands) if cmd[:2] == ["cmake", "--build"])
+                self.assertGreater(commands.index(["ccache", "--show-stats"]), build)
+                self.assertEqual(any(cmd[:2] == ["cmake", "--install"] for cmd in commands), status == 0)
 
     def test_debug_prefix_is_stable_across_pipeline_roots_without_dropping_user_flags(self):
         # 真实命中另用编译器探针验收，此处验证两种架构的调试路径映射及参数传递。
@@ -539,6 +584,7 @@ class BuildLowerTest(unittest.TestCase):
                     self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
                     configure = next(command for command in self.commands(root) if command[0] == "cmake" and "-B" in command)
                     self.assertIn("-DMSKDSP_BUILD_TESTS=ON", configure)
+                    self.assertNotIn("-DMSKDSP_PRIORITIZE_LONG_TESTS=ON", configure)
                     triplet = arch + "-linux-dynamic"
                     self.assertIn("-DVCPKG_HOST_TRIPLET=" + triplet, configure)
                     self.assertIn("-DVCPKG_TARGET_TRIPLET=" + triplet, configure)
@@ -570,21 +616,62 @@ class BuildLowerTest(unittest.TestCase):
             self.assertNotEqual(tested.returncode, 0)
         self.assertFalse(any(command[0] == "ctest" for command in self.commands(root)))
 
+    # 并发归档和完整测试都必须收尾，任一失败都不能提前清理，双失败记录两边的真实退出码。
+    def test_hosted_parallel_symbols_and_ctest_both_gate_delivery(self):
+        for arch, archive_status, test_status in (("x64", 0, 0), ("arm64", 0, 8), ("x64", 27, 0), ("arm64", 27, 8)):
+            with self.subTest(arch=arch, archive_status=archive_status, test_status=test_status):
+                root, environment = self.prepare_hosted(arch)
+                environment.update(LOWER_PARALLEL_SYMBOL_ARCHIVE="1", PROBE_REAL_TAR=shutil.which("tar"),
+                                   SYMBOL_VERIFY_FAILURE="1" if archive_status else "0", TEST_FAILURE=str(test_status))
+                shutil.copy(root / "bin/ctest", root / "bin/tar")
+                built = self.run_phase(root, environment, "build")
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                self.assertFalse((root / "symbols").exists())
+                self.assertFalse((root / "ctest.ready").exists())
+                configure = next(cmd for cmd in self.commands(root) if cmd[:2] == ["cmake", "-S"])
+                self.assertIn("-DMSKDSP_PRIORITIZE_LONG_TESTS=ON", configure)
+                tested = self.run_phase(root, environment, "test")
+                self.assertEqual(tested.returncode, test_status or archive_status, tested.stdout + tested.stderr)
+                self.assertIn(f"CTest={test_status}，符号归档={archive_status}", tested.stdout)
+                self.assertTrue((root / "logs" / arch / "ctest.xml").is_file())
+                self.assertEqual((root / "package/temporary_test").exists(), bool(archive_status or test_status))
+                self.assertFalse((root / f"build-{arch}/Testing").is_symlink())
+                self.assertFalse((root / f"build-{arch}/test_env").is_symlink())
+                if archive_status:
+                    self.assertFalse((root / "symbols" / arch / "SHA256SUMS").exists())
+                else:
+                    self.assert_symbol_archive(root, arch)
+
+    # 测试准备失败不能继续执行 CTest，也必须等待另一侧归档并保留已生成的符号。
+    def test_hosted_protocol_failure_still_keeps_symbols(self):
+        root, environment = self.prepare_hosted("arm64")
+        environment["LOWER_PARALLEL_SYMBOL_ARCHIVE"] = "1"
+        built = self.run_phase(root, environment, "build")
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        tested = self.run_phase(root, environment | {"FAIL_SUBMODULE_STAGE": "update"}, "test")
+        self.assertNotEqual(tested.returncode, 0)
+        self.assertIn("protobuf 子模块更新提交失败", tested.stdout + tested.stderr)
+        self.assertFalse(any(cmd[0] == "ctest" for cmd in self.commands(root)))
+        self.assert_symbol_archive(root, "arm64")
+
+    # 编译已经推迟归档时，测试阶段丢失开关不能导致遗漏符号校验。
+    def test_hosted_test_rejects_lost_archive_setting(self):
+        root, environment = self.prepare_hosted("x64")
+        built = self.run_phase(root, environment | {"LOWER_PARALLEL_SYMBOL_ARCHIVE": "1"}, "build")
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        tested = self.run_phase(root, environment, "test")
+        self.assertNotEqual(tested.returncode, 0)
+        self.assertFalse(any(cmd[0] == "ctest" for cmd in self.commands(root)))
+        self.assertTrue((root / "package/temporary_test").is_file())
+
     # 托管执行器使用本架构 Docker 制包，不读取内网 BuildKit 证书。
     def test_hosted_local_docker_packages_both_native_architectures(self):
         for arch in ("x64", "arm64"):
             with self.subTest(arch=arch):
-                root, environment = self.prepare(arch)
-                environment.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted", GITHUB_SERVER_URL="https://github.com",
-                                   GITHUB_REPOSITORY="CcooLcyy/MskDSP", GITHUB_REF="refs/heads/master",
-                                   GITHUB_REF_NAME="master", GITHUB_REF_TYPE="branch", GITHUB_REF_PROTECTED="true",
-                                   GITHUB_SHA="a" * 40, GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="100",
-                                   GITHUB_RUN_NUMBER="7", GITHUB_RUN_ATTEMPT="1", GITHUB_JOB="native-build",
-                                   LOWER_JOB_ARCH=arch, LOWER_JOB_PHASE="build", LOWER_PACKAGE_BACKEND="local-docker")
-                for key in ("BUILDKIT_HOST", "BUILDKIT_CA_B64", "BUILDKIT_CERT_B64", "BUILDKIT_KEY_B64"):
-                    environment.pop(key)
+                root, environment = self.prepare_hosted(arch)
                 built = self.run_phase(root, environment, "build")
                 self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                self.assert_symbol_archive(root, arch)
                 tested = self.run_phase(root, environment | {"LOWER_JOB_PHASE": "test"}, "test")
                 self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
                 packaged = self.run_phase(root, environment | {"LOWER_JOB_PHASE": "package"}, "package")

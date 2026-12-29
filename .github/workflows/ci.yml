@@ -38,6 +38,7 @@ jobs:
       ARCH: ${{ matrix.arch }}
       LOWER_JOB_ARCH: ${{ matrix.arch }}
       LOWER_JOB_PHASE: build
+      LOWER_PARALLEL_SYMBOL_ARCHIVE: '1'
     steps:
       - name: 拉取来源提交
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -46,14 +47,47 @@ jobs:
           fetch-depth: 0
       - name: 准备原生工具链和磁盘空间
         run: bash script/github/prepare_hosted.sh
-      - name: 恢复独立架构缓存
+      - name: 确定工具链、依赖基线和编译输入
+        id: cache_scope
+        run: |
+          set -euo pipefail
+          # git ls-tree 同时覆盖未初始化的协议子模块指针，不因单纯更新文档而重存编译缓存。
+          compiler="$(gcc-14 -dumpfullversion)"
+          sources="$(git ls-tree HEAD -- CMakeLists.txt VERSION cmake 3rdlibs src test protobuf platform-proto script/gitlab/build_lower.sh | git hash-object --stdin)"
+          echo "scope=v2-$ARCH-gcc$compiler-${{ hashFiles('vcpkg-configuration.json', 'cmake/vcpkg-triplets/**') }}" >> "$GITHUB_OUTPUT"
+          echo "sources=$sources" >> "$GITHUB_OUTPUT"
+      - name: 恢复 vcpkg 下载缓存
+        id: downloads
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .cache/vcpkg/${{ matrix.arch }}/downloads
+          key: lower-downloads-${{ steps.cache_scope.outputs.scope }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: lower-downloads-${{ steps.cache_scope.outputs.scope }}-
+      - name: 恢复 vcpkg 二进制缓存
+        id: archives
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .cache/vcpkg/${{ matrix.arch }}/archives
+          key: lower-archives-${{ steps.cache_scope.outputs.scope }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: lower-archives-${{ steps.cache_scope.outputs.scope }}-
+      - name: 恢复编译缓存
+        id: ccache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .cache/ccache/${{ matrix.arch }}
+          key: lower-ccache-${{ steps.cache_scope.outputs.scope }}-${{ hashFiles('vcpkg.json') }}-${{ steps.cache_scope.outputs.sources }}
+          restore-keys: lower-ccache-${{ steps.cache_scope.outputs.scope }}-
+      # v5 完全未命中时输出为空，前缀命中为字符串 false。不要用旧缓存覆盖已恢复的目录。
+      - name: 首次拆分时复用同架构同清单的旧缓存
+        id: legacy
+        if: steps.downloads.outputs.cache-hit == '' && steps.archives.outputs.cache-hit == '' && steps.ccache.outputs.cache-hit == ''
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             .cache/vcpkg/${{ matrix.arch }}/downloads
             .cache/vcpkg/${{ matrix.arch }}/archives
             .cache/ccache/${{ matrix.arch }}
-          key: lower-native-${{ matrix.arch }}-gcc14-v1-${{ hashFiles('vcpkg*.json', 'cmake/vcpkg-triplets/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: lower-native-${{ matrix.arch }}-gcc14-v1-${{ hashFiles('vcpkg*.json', 'cmake/vcpkg-triplets/**') }}-migration
           restore-keys: |
             lower-native-${{ matrix.arch }}-gcc14-v1-${{ hashFiles('vcpkg*.json', 'cmake/vcpkg-triplets/**') }}-
       - name: 编译当前原生架构
@@ -83,6 +117,7 @@ jobs:
             logs/${{ matrix.arch }}/
             build-${{ matrix.arch }}/Testing/
             symbols/${{ matrix.arch }}/
+          compression-level: 0
           retention-days: 30
 
   checks:

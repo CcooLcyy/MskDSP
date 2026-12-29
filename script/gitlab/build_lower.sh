@@ -17,6 +17,16 @@ case "${MODE}:${ARCH}" in
   build:x64|build:arm64|test:x64|test:arm64|cross-build:arm64|package:arm64|package:x64) ;;
   *) fail '用法：build_lower.sh build arm64|x64 | test arm64|x64 | cross-build arm64 | package arm64|x64' ;;
 esac
+# 只有托管原生构建在同一工作区连续执行编译、测试，其他入口仍在编译阶段归档。
+HOSTED_NATIVE=0
+PARALLEL_SYMBOL_ARCHIVE=0
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted \
+      && ( "${MODE}" == build || "${MODE}" == test ) ]]; then
+  HOSTED_NATIVE=1
+  if [[ "${LOWER_PARALLEL_SYMBOL_ARCHIVE:-}" == 1 ]]; then
+    PARALLEL_SYMBOL_ARCHIVE=1
+  fi
+fi
 HOST_TRIPLET="${TRIPLET}"
 CACHE_ARCH="${ARCH}"
 TARGET_CC=gcc-14
@@ -165,6 +175,29 @@ run_complete_ctest() {
   )
 }
 
+run_native_checks() {
+  if [[ "${PARALLEL_SYMBOL_ARCHIVE}" == 0 ]]; then
+    fetch_protobuf
+    run_complete_ctest
+    return
+  fi
+
+  local symbol_pid test_pid symbol_status=0 test_status=0
+  log "${ARCH} 并行执行独立符号归档和完整 CTest"
+  # 两个子进程各自保留严格失败处理。只在 wait 处收集状态，等待归档校验和测试目录恢复都结束。
+  archive_debug_symbols &
+  symbol_pid=$!
+  (fetch_protobuf; run_complete_ctest) &
+  test_pid=$!
+  wait "${test_pid}" || test_status=$?
+  wait "${symbol_pid}" || symbol_status=$?
+  log "${ARCH} 并行任务退出码：测试准备及 CTest=${test_status}，符号归档=${symbol_status}"
+  if (( test_status != 0 )); then
+    return "${test_status}"
+  fi
+  return "${symbol_status}"
+}
+
 configure_local_registry() {
   local baseline="$1"
   # 核对浅克隆中的基线目录；实际所选版本的树仍由 vcpkg 严格解析，不能因无关旧端口缺树拒绝。
@@ -292,6 +325,9 @@ build_package() {
     # 托管主机空间有限，逐端口清理中间构建树；保留下载、二进制缓存和已安装测试依赖。
     extra_arguments+=("-DVCPKG_INSTALL_OPTIONS=--clean-buildtrees-after-build;--clean-packages-after-build")
   fi
+  if [[ "${HOSTED_NATIVE}" == 1 ]]; then
+    extra_arguments+=("-DMSKDSP_PRIORITIZE_LONG_TESTS=ON")
+  fi
   if [[ "${MODE}" == cross-build ]]; then
     extra_arguments+=("-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${ROOT}/cmake/toolchains/aarch64-linux-gcc14.cmake")
   fi
@@ -311,21 +347,37 @@ build_package() {
     "${extra_arguments[@]}"
   ccache --zero-stats
   log "编译 ${ARCH}，并行度 ${CMAKE_BUILD_PARALLEL_LEVEL}"
-  cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}"
+  local build_status=0
+  cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" || build_status=$?
+  if [[ "${HOSTED_NATIVE}" == 1 ]]; then
+    log "${ARCH} 本轮编译缓存统计"
+    ccache --show-stats || log "警告：无法读取 ${ARCH} 编译缓存统计"
+  fi
+  if (( build_status != 0 )); then
+    return "${build_status}"
+  fi
   cmake --install "${BUILD_DIR}"
-  archive_debug_symbols
+  if [[ "${PARALLEL_SYMBOL_ARCHIVE}" == 0 ]]; then
+    archive_debug_symbols
+  fi
   if [[ "${MODE}" == cross-build ]]; then
     finish_package
     log 'ARM64 交叉编译、安装及独立调试符号归档完成，打包等待 x64 完整测试通过'
   else
-    python3 - "${ROOT}" "${RELEASE_DIR}/build_context.json" "${TRIPLET}" "${HOST_TRIPLET}" <<'PY'
+    python3 - "${ROOT}" "${RELEASE_DIR}/build_context.json" "${TRIPLET}" "${HOST_TRIPLET}" "${PARALLEL_SYMBOL_ARCHIVE}" <<'PY'
 import json
 from pathlib import Path
 import sys
-Path(sys.argv[2]).write_text(json.dumps({"project_dir": sys.argv[1], "target_triplet": sys.argv[3],
-                                      "host_triplet": sys.argv[4]}) + "\n", encoding="utf-8")
+context = {"project_dir": sys.argv[1], "target_triplet": sys.argv[3], "host_triplet": sys.argv[4]}
+if sys.argv[5] == "1":
+    context["parallel_symbol_archive"] = True
+Path(sys.argv[2]).write_text(json.dumps(context) + "\n", encoding="utf-8")
 PY
-    log "${ARCH} 原生编译、安装及独立符号归档完成，保留依赖等待完整 CTest"
+    if [[ "${PARALLEL_SYMBOL_ARCHIVE}" == 1 ]]; then
+      log "${ARCH} 原生编译与安装完成，独立符号将在测试阶段归档"
+    else
+      log "${ARCH} 原生编译、安装及独立符号归档完成，保留依赖等待完整 CTest"
+    fi
   fi
 }
 
@@ -336,7 +388,7 @@ test_native() {
   esac
   [[ -f "${BUILD_DIR}/CTestTestfile.cmake" && -f package/MskDSP && -f "${RELEASE_DIR}/build_context.json" ]] \
     || fail '缺少完整原生构建目录或测试产物'
-  python3 - "${ROOT}" "${RELEASE_DIR}" "${ARCH}" "${TRIPLET}" "${HOST_TRIPLET}" <<'PY'
+  python3 - "${ROOT}" "${RELEASE_DIR}" "${ARCH}" "${TRIPLET}" "${HOST_TRIPLET}" "${PARALLEL_SYMBOL_ARCHIVE}" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -350,12 +402,14 @@ package_identity(identity, os.environ)
 if identity.get("platform") != "linux-" + sys.argv[3]:
     raise SystemExit("原生测试构建产物架构不一致")
 context = json.loads((release / "build_context.json").read_text(encoding="utf-8"))
-if context != {"project_dir": sys.argv[1], "target_triplet": sys.argv[4], "host_triplet": sys.argv[5]}:
-    raise SystemExit("原生测试路径或构建来源不一致，拒绝执行其他构建的测试")
+expected = {"project_dir": sys.argv[1], "target_triplet": sys.argv[4], "host_triplet": sys.argv[5]}
+if sys.argv[6] == "1":
+    expected["parallel_symbol_archive"] = True
+if context != expected:
+    raise SystemExit("原生测试路径、构建来源或符号归档设置不一致，拒绝执行测试")
 print("已核对原生构建身份与测试绝对路径：" + sys.argv[3])
 PY
-  fetch_protobuf
-  run_complete_ctest
+  run_native_checks
   finish_package
   log "${ARCH} 完整 CTest 成功，保留原构建身份并完成交付目录清理"
 }

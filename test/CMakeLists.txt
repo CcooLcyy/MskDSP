@@ -1720,6 +1720,17 @@ target_link_libraries(avcControl_test PRIVATE
 
 mskdsp_add_isolated_test(avcControl_test)
 
+# 托管原生构建按历史耗时（秒）优先调度长测试，保持测试集合、并发数和超时不变。
+if(MSKDSP_PRIORITIZE_LONG_TESTS)
+  message(STATUS "启用 CTest 长测试优先调度")
+  set_tests_properties(agcGroupManager_test PROPERTIES COST 63)
+  set_tests_properties(modbusRtuLinkManager_test PROPERTIES COST 44)
+  set_tests_properties(iec104TcpSession_test PROPERTIES COST 38)
+  set_tests_properties(dlt645LinkManager_test PROPERTIES COST 27)
+  set_tests_properties(platformAgentLiveness_test PROPERTIES COST 25)
+  set_tests_properties(avcGroupManager_test PROPERTIES COST 23)
+endif()
+
 set(MSKDSP_TEST_TARGETS
   moduleManager_test
   moduleInterface_test
