@@ -23,6 +23,7 @@
 #include <boost/system/error_code.hpp>
 
 #include "IEC104CommunicationMode.hpp"
+#include "IEC104T1Recovery.hpp"
 #include "IEC104TcpLink.h"
 
 namespace IEC104 {
@@ -126,6 +127,10 @@ private:
   boost::asio::steady_timer t2Timer_;
   boost::asio::steady_timer t3Timer_;
   boost::asio::steady_timer pointFlushTimer_;
+  // 已到期且进入执行队列的回调无法靠取消定时器撤回，使用代次隔离。
+  uint64_t t1TimerGeneration_ = 0;
+  uint64_t t3TimerGeneration_ = 0;
+  T1Recovery t1Recovery_;
 
   IEC104Proto::LinkConfig config_;
   bool isClient_;
@@ -148,19 +153,27 @@ private:
   bool closing_ = false;
   bool ackPending_ = false;
   bool autoInterrogationSent_ = false;
-  bool testFramePending_ = false;
+  // 仅已写出的测试请求可以证明对方在最近一帧 I 帧之后仍有响应。
+  enum class TestFrameState { Idle, Queued, Written };
+  TestFrameState testFrame_ = TestFrameState::Idle;
+  bool testCoversWindow_ = false;
   IEC104Proto::ConnectionState connectionState_ = IEC104Proto::CONNECTION_STATE_DISCONNECTED;
 
   std::deque<std::vector<uint8_t>> writeQueue_;
+  enum class PointSource { Live, Snapshot, UntimedSnapshot };
   struct PendingAsdu {
     std::vector<uint8_t> bytes;
     std::optional<uint64_t> soeEventSequence;
-    bool highPriority = false;
+    bool ordinaryTelemetry = false;
+  };
+  struct SentIFrame {
+    std::optional<uint64_t> soeEventSequence;
+    bool ordinaryTelemetry;
   };
 
   std::deque<PendingAsdu> pendingControlAsdu_;
   std::deque<PendingAsdu> pendingAsdu_;
-  std::deque<std::optional<uint64_t>> sentIFrameSoeSequences_;
+  std::deque<SentIFrame> sentIFrames_;
   bool writing_ = false;
 
   PointValueCallback onPointValue_;
@@ -220,7 +233,8 @@ private:
 
   void enqueueAsdu(std::vector<uint8_t> asdu,
                    std::optional<uint64_t> soeEventSequence = std::nullopt,
-                   std::optional<bool> highPriority = std::nullopt);
+                   std::optional<bool> highPriority = std::nullopt,
+                   bool ordinaryTelemetry = false);
   void enqueueSoe(const SoeEvent& event);
   void loadSoeReplay();
   void enqueuePointValue(const PointValue& value, uint8_t cause);
@@ -228,11 +242,12 @@ private:
   void flushPoint(const boost::system::error_code& ec);
   void drainPointQueue();
   void clearPointQueue();
-  void enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t cause, std::optional<bool> withTimeOverride = std::nullopt);
+  void enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t cause, PointSource source = PointSource::Snapshot);
   void trySendPending();
-  void sendIFrame(PendingAsdu asdu);
+  void sendIFrame(const PendingAsdu &asdu);
   void sendSFrame();
   void sendUFrame(UFrameType type);
+  void sendTestFrame();
   void enqueueWrite(std::vector<uint8_t> frame);
   void doWrite();
 
@@ -280,7 +295,6 @@ private:
   static bool decodeCp56Time2a(const uint8_t* data, size_t size, int64_t* outMs);
 
   static FrameType frameType(const std::vector<uint8_t>& apdu);
-  static uint16_t seqDistance(uint16_t from, uint16_t to);
   static Apci parseApci(const IEC104Proto::APCIParameters& in);
 
   void handleAck(uint16_t remoteAckSeq, bool canRestoreTolerance);
@@ -303,8 +317,11 @@ private:
   void onT0Timeout(const boost::system::error_code& ec);
 
   void startT1();
+  void armT1At(T1Recovery::Clock::time_point deadline);
   void stopT1();
   void onT1Timeout(const boost::system::error_code& ec);
+  void finishT1Probe();
+  void failT1Recovery(const char *reason);
 
   void startT2();
   void stopT2();

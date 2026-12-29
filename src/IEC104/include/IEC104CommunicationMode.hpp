@@ -27,9 +27,12 @@ public:
     if (retired_) {
       return previous;
     }
-    // 人工切回原配置也必须立即退出自动兼容。传输层的容错资格不随切换改变。
+    // 人工切回原配置也必须立即退出自动兼容。切换不补回越界 S 帧的容错机会。
     configured_ = mode;
     if (status_.has_active_mode()) {
+      if (status_.active_mode() == IEC104Proto::COMMUNICATION_MODE_COMPATIBLE && mode != status_.active_mode()) {
+        ++compatibilityEpoch_;
+      }
       status_.set_active_mode(mode);
       status_.set_automatic(false);
     }
@@ -94,6 +97,36 @@ private:
           std::chrono::system_clock::now().time_since_epoch()).count());
       status_.set_last_auto_switch_reason(reason);
     }
+    return CompatibilityUse{switched, status_.last_auto_switch_unix_ms(), countUseLocked(reason)};
+  }
+
+  bool compatibleLocked(uint64_t generation) const {
+    return !retired_ && generation == generation_ && status_.has_active_mode() &&
+           status_.active_mode() == IEC104Proto::COMMUNICATION_MODE_COMPATIBLE;
+  }
+
+  // T1 本身不能触发自动切换。探测和追加只在同一会话的连续兼容期间有效。
+  std::optional<uint64_t> beginT1Probe(uint64_t generation) {
+    std::lock_guard lock(mu_);
+    if (!compatibleLocked(generation)) {
+      return std::nullopt;
+    }
+    countUseLocked("T1 超时探测");
+    return compatibilityEpoch_;
+  }
+
+  bool allowT1Extension(uint64_t generation, uint64_t epoch, bool recordOpening = false) {
+    std::lock_guard lock(mu_);
+    if (!compatibleLocked(generation) || epoch != compatibilityEpoch_) {
+      return false;
+    }
+    if (recordOpening) {
+      countUseLocked("T1 满窗追加遥测");
+    }
+    return true;
+  }
+
+  uint64_t countUseLocked(const char *reason) {
     IEC104Proto::CompatibilityCount *count = nullptr;
     for (auto &item : *status_.mutable_counts()) {
       if (item.reason() == reason) {
@@ -108,13 +141,14 @@ private:
     if (count->count() < std::numeric_limits<uint64_t>::max()) {
       count->set_count(count->count() + 1);
     }
-    return CompatibilityUse{switched, status_.last_auto_switch_unix_ms(), count->count()};
+    return count->count();
   }
 
   mutable std::mutex mu_;
   IEC104Proto::CommunicationMode configured_;
   IEC104Proto::CommunicationModeStatus status_;
   uint64_t generation_ = 0;
+  uint64_t compatibilityEpoch_ = 0;
   bool retired_ = false;
 };
 

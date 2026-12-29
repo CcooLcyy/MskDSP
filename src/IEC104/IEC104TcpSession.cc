@@ -176,10 +176,12 @@ void TcpSession::Start(boost::asio::ip::tcp::socket socket) {
   sendUnacked_ = 0;
   ignoredOutOfRangeSFrame_ = false;
   recvSinceLastAck_ = 0;
-  testFramePending_ = false;
+  testFrame_ = TestFrameState::Idle;
+  testCoversWindow_ = false;
+  t1Recovery_.reset();
   pendingControlAsdu_.clear();
   pendingAsdu_.clear();
-  sentIFrameSoeSequences_.clear();
+  sentIFrames_.clear();
   soeReplayLoaded_ = false;
   soeSeenSequences_.clear();
   soeSeenSequenceOrder_.clear();
@@ -214,7 +216,8 @@ void TcpSession::Stop() {
   auto onClosed = onClosed_;
   boost::asio::post(io_, [self = shared_from_this(), onClosed = std::move(onClosed)]() mutable {
     self->t0Timer_.cancel();
-    self->t1Timer_.cancel();
+    self->stopT1();
+    self->t1Recovery_.reset();
     self->t2Timer_.cancel();
     self->t3Timer_.cancel();
     self->pointFlushTimer_.cancel();
@@ -232,7 +235,7 @@ void TcpSession::Stop() {
     }
     self->pendingControlAsdu_.clear();
     self->pendingAsdu_.clear();
-    self->sentIFrameSoeSequences_.clear();
+    self->sentIFrames_.clear();
     self->soeReplayLoaded_ = false;
     self->soeSeenSequences_.clear();
     self->soeSeenSequenceOrder_.clear();
@@ -240,7 +243,8 @@ void TcpSession::Stop() {
     self->pointPending_.clear();
     self->pointFlushScheduled_ = false;
     self->clearRemoteControlState();
-    self->testFramePending_ = false;
+    self->testFrame_ = TestFrameState::Idle;
+    self->testCoversWindow_ = false;
     self->setConnectionState(IEC104Proto::CONNECTION_STATE_DISCONNECTED);
     if (onClosed) {
       onClosed();
@@ -312,7 +316,7 @@ bool TcpSession::SendPointValuesWithoutTime(std::vector<PointValue> values, uint
       return;
     }
     LOG_INFO("IEC104 提交不带时标点值快照: conn_name={}, 点数={}, cause={}", self->config_.conn_name(), values.size(), cause);
-    self->enqueuePointValuesBatch(std::move(values), cause, false);
+    self->enqueuePointValuesBatch(std::move(values), cause, PointSource::UntimedSnapshot);
   });
   return true;
 }
@@ -507,7 +511,7 @@ void TcpSession::drainPointQueue() {
 
   for (auto &pair : byKey) {
     const uint8_t cause = static_cast<uint8_t>(pair.first & 0xFF);
-    enqueuePointValuesBatch(std::move(pair.second), cause);
+    enqueuePointValuesBatch(std::move(pair.second), cause, PointSource::Live);
   }
 }
 
@@ -518,7 +522,7 @@ void TcpSession::clearPointQueue() {
   pointFlushTimer_.cancel();
 }
 
-void TcpSession::enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t cause, std::optional<bool> withTimeOverride) {
+void TcpSession::enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t cause, PointSource source) {
   if (values.empty()) {
     return;
   }
@@ -541,8 +545,8 @@ void TcpSession::enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t
   if (!floatValues.empty() && !singleValues.empty()) {
     LOG_DEBUG("IEC104 混合点类型拆分组包: conn_name={}, 浮点点数={}, 单点点数={}, cause={}",
               config_.conn_name(), floatValues.size(), singleValues.size(), cause);
-    enqueuePointValuesBatch(std::move(floatValues), cause, withTimeOverride);
-    enqueuePointValuesBatch(std::move(singleValues), cause, withTimeOverride);
+    enqueuePointValuesBatch(std::move(floatValues), cause, source);
+    enqueuePointValuesBatch(std::move(singleValues), cause, source);
     return;
   }
   if (!floatValues.empty()) {
@@ -559,7 +563,9 @@ void TcpSession::enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t
     return a.ioa < b.ioa;
   });
 
-  const bool withTime = withTimeOverride.value_or(pointWithTime_);
+  const bool withTime = source != PointSource::UntimedSnapshot && pointWithTime_;
+  // 激活快照也可能使用自发原因，必须同时核实来源。只有普通遥测的两种组包格式会传入此标记。
+  const bool ordinaryTelemetry = source == PointSource::Live && cause == kCotSpontaneous && !isMasterStation();
   uint32_t sq0ObjectSize = 0;
   uint32_t sq1ObjectSize = 0;
   if (type == IEC104Proto::POINT_TYPE_FLOAT) {
@@ -582,14 +588,14 @@ void TcpSession::enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t
   std::vector<PointValue> sq0Buffer;
   sq0Buffer.reserve(std::min(values.size(), maxSq0));
 
-  auto flushSq0 = [this, &sq0Buffer, maxSq0, cause, type, withTime]() {
+  auto flushSq0 = [this, &sq0Buffer, maxSq0, cause, type, withTime, ordinaryTelemetry]() {
     size_t offset = 0;
     while (offset < sq0Buffer.size()) {
       const size_t count = std::min(maxSq0, sq0Buffer.size() - offset);
       if (type == IEC104Proto::POINT_TYPE_FLOAT) {
         auto asdu = buildMeasuredValueAsduSq0(sq0Buffer, offset, count, cause, withTime);
         if (!asdu.empty()) {
-          enqueueAsdu(std::move(asdu));
+          enqueueAsdu(std::move(asdu), std::nullopt, std::nullopt, ordinaryTelemetry);
         } else {
           LOG_WARNING("IEC104 构造遥测报文失败: conn_name={}, count={}", config_.conn_name(), count);
         }
@@ -621,7 +627,7 @@ void TcpSession::enqueuePointValuesBatch(std::vector<PointValue> values, uint8_t
         if (type == IEC104Proto::POINT_TYPE_FLOAT) {
           auto asdu = buildMeasuredValueAsduSq1(values, i + offset, count, cause, withTime);
           if (!asdu.empty()) {
-            enqueueAsdu(std::move(asdu));
+            enqueueAsdu(std::move(asdu), std::nullopt, std::nullopt, ordinaryTelemetry);
           } else {
             LOG_WARNING("IEC104 构造遥测报文失败: conn_name={}, count={}", config_.conn_name(), count);
           }
@@ -651,6 +657,9 @@ void TcpSession::handleRead() {
   auto self = shared_from_this();
   boost::asio::async_read_until(
       socket_, buffer_, MatchIEC104{}, [self](const boost::system::error_code &ec, std::size_t length) {
+        if (self->closing_) {
+          return;
+        }
         if (ec) {
           LOG_WARNING("IEC104 读取失败: conn_name={}, 错误={}", self->config_.conn_name(), ec.message());
           self->Stop();
@@ -658,7 +667,7 @@ void TcpSession::handleRead() {
         }
         // 未等待测试确认时，任意合法报文都说明连接仍有活动；等待 TESTFR_CON
         // 期间保持当前 t3 计时，避免没有测试确认的半开连接被误判为在线。
-        if (!self->testFramePending_) {
+        if (self->testFrame_ == TestFrameState::Idle) {
           self->restartT3();
         }
 
@@ -674,7 +683,9 @@ void TcpSession::handleRead() {
                                        std::span<const uint8_t>(start, apdu.end()));
         }
         self->handleFrame(apdu);
-        self->handleRead();
+        if (!self->closing_) {
+          self->handleRead();
+        }
       });
 }
 
@@ -821,7 +832,28 @@ void TcpSession::handleUFrame(const std::vector<uint8_t> &apdu) {
     break;
   case UFrameType::TESTFR_CON:
     LOG_DEBUG("IEC104 接收 TESTFR_CON: conn_name={}", config_.conn_name());
-    testFramePending_ = false;
+    // 不能让旧应答清掉仍在排队的请求，否则 T1 可能重复排入探测，混淆两次写完成。
+    if (testFrame_ == TestFrameState::Queued) {
+      LOG_DEBUG("IEC104 测试请求尚未写完，忽略提前到达的测试确认: conn_name={}", config_.conn_name());
+      break;
+    }
+    if (t1Recovery_.phase() == T1Recovery::Phase::Probe) {
+      const auto now = T1Recovery::Clock::now();
+      if (testFrame_ != TestFrameState::Written || apdu.size() != 6 || apdu[1] != 4 || apdu[3] != 0 ||
+          apdu[4] != 0 || apdu[5] != 0 || now >= t3Timer_.expiry()) {
+        LOG_WARNING("IEC104 T1 探测忽略无效或过期测试确认: conn_name={}", config_.conn_name());
+        break;
+      }
+      if (testCoversWindow_ && t1Recovery_.confirmProbe(now)) {
+        LOG_INFO("IEC104 T1 探测收到测试确认，继续等待累计确认: conn_name={}, 最旧={}, 未确认={}",
+                 config_.conn_name(), sendAckedSeq_, sendUnacked_);
+      } else if (!testCoversWindow_) {
+        LOG_WARNING("IEC104 T1 复用的测试请求早于当前窗口，测试确认不授予额外额度: conn_name={}, 未确认={}",
+                    config_.conn_name(), sendUnacked_);
+      }
+    }
+    testFrame_ = TestFrameState::Idle;
+    testCoversWindow_ = false;
     restartT3();
     break;
   }
@@ -1369,13 +1401,14 @@ void TcpSession::handleTimeSyncCommand(const std::vector<uint8_t> &asdu) {
 
 void TcpSession::enqueueAsdu(std::vector<uint8_t> asdu,
                              std::optional<uint64_t> soeEventSequence,
-                             std::optional<bool> highPriority) {
+                             std::optional<bool> highPriority,
+                             bool ordinaryTelemetry) {
   if (closing_) {
     return;
   }
   const bool isHighPriority = highPriority.value_or(isControlAsdu(asdu));
   auto &pendingQueue = isHighPriority ? pendingControlAsdu_ : pendingAsdu_;
-  pendingQueue.push_back(PendingAsdu{std::move(asdu), soeEventSequence, isHighPriority});
+  pendingQueue.push_back(PendingAsdu{std::move(asdu), soeEventSequence, ordinaryTelemetry});
   LOG_DEBUG("IEC104 ASDU 入队: conn_name={}, 类型={}, 控制队列={}, 普通队列={}, 激活={}",
             config_.conn_name(), isHighPriority ? "控制" : "普通",
             pendingControlAsdu_.size(), pendingAsdu_.size(), dataTransferActive_);
@@ -1457,31 +1490,25 @@ void TcpSession::trySendPending() {
   if (closing_ || !dataTransferActive_) {
     return;
   }
-  while (sendUnacked_ < apci_.k && (!pendingControlAsdu_.empty() || !pendingAsdu_.empty())) {
+  while (!pendingControlAsdu_.empty() || !pendingAsdu_.empty()) {
     auto &pendingQueue = pendingControlAsdu_.empty() ? pendingAsdu_ : pendingControlAsdu_;
-    auto asdu = std::move(pendingQueue.front());
+    const auto &asdu = pendingQueue.front();
+    // 只检查原优先级下的队首。探测和排空期间暂停新 I 帧，不能绕开受阻的控制或事件。
+    if (t1Recovery_.phase() == T1Recovery::Phase::Idle) {
+      if (sendUnacked_ >= apci_.k) {
+        return;
+      }
+    } else if (writing_ || !asdu.ordinaryTelemetry ||
+               !t1Recovery_.canSendExtra(T1Recovery::Clock::now(), sendUnacked_) ||
+               !modes_->allowT1Extension(modeGeneration_, t1Recovery_.modeEpoch())) {
+      return;
+    }
+    sendIFrame(asdu);
     pendingQueue.pop_front();
-    sendIFrame(std::move(asdu));
   }
 }
 
-void TcpSession::sendIFrame(PendingAsdu asdu) {
-  if (closing_) {
-    return;
-  }
-  if (!dataTransferActive_) {
-    LOG_WARNING("IEC104 非激活状态发送 I 帧: conn_name={}", config_.conn_name());
-    auto &pendingQueue = asdu.highPriority ? pendingControlAsdu_ : pendingAsdu_;
-    pendingQueue.emplace_front(std::move(asdu));
-    return;
-  }
-  if (sendUnacked_ >= apci_.k) {
-    LOG_DEBUG("IEC104 发送窗口已满，ASDU 入队: conn_name={}, k={}, 未确认={}", config_.conn_name(), apci_.k, sendUnacked_);
-    auto &pendingQueue = asdu.highPriority ? pendingControlAsdu_ : pendingAsdu_;
-    pendingQueue.emplace_front(std::move(asdu));
-    return;
-  }
-
+void TcpSession::sendIFrame(const PendingAsdu &asdu) {
   std::vector<uint8_t> apdu;
   apdu.resize(6);
   apdu[0] = kApduStart;
@@ -1491,7 +1518,8 @@ void TcpSession::sendIFrame(PendingAsdu asdu) {
   apdu.insert(apdu.end(), asdu.bytes.begin(), asdu.bytes.end());
   LOG_DEBUG("IEC104 发送 I 帧: conn_name={}, ns={}, nr={}, 未确认={}", config_.conn_name(), sendSeq_, recvSeqExpected_, sendUnacked_ + 1);
   LOG_INFO("IEC104 报文发送: conn_name={}, 角色={}, 长度={}, 数据={}", config_.conn_name(), isClient_ ? "客户端" : "服务端", apdu.size(), bytesToHex(apdu));
-  sentIFrameSoeSequences_.push_back(asdu.soeEventSequence);
+  sentIFrames_.push_back({asdu.soeEventSequence, asdu.ordinaryTelemetry});
+  testCoversWindow_ = false;
   sendSeq_ = static_cast<uint16_t>((sendSeq_ + 1) % 32768);
   sendUnacked_++;
   if (ackPending_) {
@@ -1499,7 +1527,14 @@ void TcpSession::sendIFrame(PendingAsdu asdu) {
     recvSinceLastAck_ = 0;
     stopT2();
   }
-  startT1();
+  // 追加遥测不重置固定截止时间。
+  if (t1Recovery_.phase() == T1Recovery::Phase::Idle) {
+    if (sendUnacked_ == apci_.k) {
+      LOG_DEBUG("IEC104 发送窗口已满，等待累计确认: conn_name={}, 最旧={}, 下一发送序号={}, k={}",
+                config_.conn_name(), sendAckedSeq_, sendSeq_, apci_.k);
+    }
+    startT1();
+  }
   enqueueWrite(std::move(apdu));
 }
 
@@ -1585,15 +1620,31 @@ void TcpSession::doWrite() {
           self->Stop();
           return;
         }
+        const auto &frame = self->writeQueue_.front();
         if (self->frameCapture_) {
-          self->frameCapture_->Publish(IEC104Proto::FRAME_EVENT_KIND_TX, self->writeQueue_.front());
+          self->frameCapture_->Publish(IEC104Proto::FRAME_EVENT_KIND_TX, frame);
         }
+        if (self->testFrame_ == TestFrameState::Queued && frame[2] == static_cast<uint8_t>(UFrameType::TESTFR_ACT)) {
+          self->testFrame_ = TestFrameState::Written;
+        }
+        // 追加期间一次仅写一帧 I 帧。若写回调前确认已推进，额外额度已撤销。
+        const bool wroteExtra = self->t1Recovery_.phase() == T1Recovery::Phase::Extra && frameType(frame) == FrameType::I;
         self->writeQueue_.pop_front();
         if (self->closing_) {
           self->writeQueue_.clear();
           return;
         }
+        if (wroteExtra) {
+          if (self->t1Recovery_.exhausted(self->sendUnacked_)) {
+            self->failT1Recovery("额外窗口已满，累计确认仍未推进");
+            return;
+          }
+          self->armT1At(self->t1Recovery_.afterExtraWrite(T1Recovery::Clock::now()));
+        }
         self->doWrite();
+        if (!self->writing_ && self->t1Recovery_.phase() == T1Recovery::Phase::Extra) {
+          self->trySendPending();
+        }
       });
 }
 
@@ -1998,10 +2049,6 @@ bool TcpSession::decodeCp56Time2a(const uint8_t *data, size_t size, int64_t *out
   return true;
 }
 
-uint16_t TcpSession::seqDistance(uint16_t from, uint16_t to) {
-  return static_cast<uint16_t>((to + 32768 - from) % 32768);
-}
-
 void TcpSession::handleAck(uint16_t remoteAckSeq, bool canRestoreTolerance) {
   if (sendUnacked_ == 0) {
     if (remoteAckSeq != sendAckedSeq_) {
@@ -2014,16 +2061,24 @@ void TcpSession::handleAck(uint16_t remoteAckSeq, bool canRestoreTolerance) {
   if (diff == 0) {
     return;
   }
+  if (t1Recovery_.finalExpired(T1Recovery::Clock::now())) {
+    failT1Recovery("累计确认到达时已超过最终期限");
+    return;
+  }
   if (diff > sendUnacked_) {
     LOG_ERROR("IEC104 确认序号越界: conn_name={}, 确认号={}, 最旧={}, 未确认={}", config_.conn_name(), remoteAckSeq, sendAckedSeq_, sendUnacked_);
     Stop();
     return;
   }
-  if (diff > sentIFrameSoeSequences_.size()) {
+  if (t1Recovery_.phase() != T1Recovery::Phase::Idle && !canRestoreTolerance) {
+    failT1Recovery("确认控制域无效");
+    return;
+  }
+  if (diff > sentIFrames_.size()) {
     LOG_ERROR("IEC104 发送确认映射不一致: conn_name={}, 确认帧数={}, 映射帧数={}",
               config_.conn_name(),
               diff,
-              sentIFrameSoeSequences_.size());
+              sentIFrames_.size());
     Stop();
     return;
   }
@@ -2031,14 +2086,21 @@ void TcpSession::handleAck(uint16_t remoteAckSeq, bool canRestoreTolerance) {
   std::vector<uint64_t> acknowledgedSoeSequences;
   acknowledgedSoeSequences.reserve(diff);
   for (uint16_t i = 0; i < diff; ++i) {
-    const auto eventSequence = sentIFrameSoeSequences_.front();
-    sentIFrameSoeSequences_.pop_front();
+    const auto eventSequence = sentIFrames_.front().soeEventSequence;
+    sentIFrames_.pop_front();
     if (eventSequence.has_value()) {
       acknowledgedSoeSequences.push_back(*eventSequence);
     }
   }
   sendAckedSeq_ = remoteAckSeq;
   sendUnacked_ -= diff;
+  if (t1Recovery_.phase() != T1Recovery::Phase::Idle) {
+    const auto phase = t1Recovery_.phase();
+    const char *stage = phase == T1Recovery::Phase::Probe ? "探测" : phase == T1Recovery::Phase::Extra ? "额外窗口" : "排空";
+    t1Recovery_.acknowledge(sendUnacked_, apci_.k);
+    LOG_INFO("IEC104 兼容模式 T1 累计确认恢复: conn_name={}, 阶段={}, 确认号={}, 本次确认={}, 剩余={}, 继续等待排空={}",
+             config_.conn_name(), stage, remoteAckSeq, diff, sendUnacked_, t1Recovery_.phase() == T1Recovery::Phase::Draining);
+  }
   if (ignoredOutOfRangeSFrame_ && canRestoreTolerance) {
     ignoredOutOfRangeSFrame_ = false;
     LOG_INFO("IEC104 兼容模式累计确认恢复: conn_name={}, 确认号={}, 本次确认={}, 剩余={}",
@@ -2089,6 +2151,9 @@ void TcpSession::setDataTransferActive(bool active, const char *reason) {
 
   LOG_INFO("IEC104 数据传输已停止: conn_name={}, 原因={}", config_.conn_name(), reason);
   stopT1();
+  t1Recovery_.reset();
+  // STOPDT 撤销之前的探测资格，保留独立的 T3 请求及原截止时间。
+  testCoversWindow_ = false;
   stopT2();
   ackPending_ = false;
   recvSinceLastAck_ = 0;
@@ -2097,7 +2162,7 @@ void TcpSession::setDataTransferActive(bool active, const char *reason) {
   sendAckedSeq_ = sendSeq_;
   pendingControlAsdu_.clear();
   pendingAsdu_.clear();
-  sentIFrameSoeSequences_.clear();
+  sentIFrames_.clear();
   soeReplayLoaded_ = false;
   soeSeenSequences_.clear();
   soeSeenSequenceOrder_.clear();
@@ -2242,24 +2307,95 @@ void TcpSession::startT1() {
   if (apci_.t1 <= 0 || sendUnacked_ == 0) {
     return;
   }
-  t1Timer_.expires_after(std::chrono::seconds(apci_.t1));
-  auto self = shared_from_this();
-  t1Timer_.async_wait([self](const boost::system::error_code &ec) { self->onT1Timeout(ec); });
+  armT1At(T1Recovery::Clock::now() + std::chrono::seconds(apci_.t1));
   LOG_DEBUG("IEC104 启动 t1: conn_name={}, t1={}, 未确认={}", config_.conn_name(), apci_.t1, sendUnacked_);
 }
 
+void TcpSession::armT1At(T1Recovery::Clock::time_point deadline) {
+  t1Timer_.expires_at(deadline);
+  const auto generation = ++t1TimerGeneration_;
+  t1Timer_.async_wait([self = shared_from_this(), generation](const boost::system::error_code &ec) {
+    if (generation == self->t1TimerGeneration_) {
+      self->onT1Timeout(ec);
+    }
+  });
+}
+
 void TcpSession::stopT1() {
+  ++t1TimerGeneration_;
   t1Timer_.cancel();
 }
 
 void TcpSession::onT1Timeout(const boost::system::error_code &ec) {
-  if (ec) {
+  if (ec || closing_ || !dataTransferActive_ || sendUnacked_ == 0) {
     return;
   }
-  if (closing_ || sendUnacked_ == 0) {
+  switch (t1Recovery_.phase()) {
+  case T1Recovery::Phase::Probe:
+    finishT1Probe();
+    return;
+  case T1Recovery::Phase::Extra:
+    if (t1Recovery_.finalExpired(T1Recovery::Clock::now())) {
+      failT1Recovery("额外窗口等待到期，累计确认仍未推进");
+      return;
+    }
+    // 复用 T1 定时器按间隔放行。即使没有待发数据，也要等到原定的最终期限。
+    armT1At(t1Recovery_.deadline());
+    trySendPending();
+    return;
+  case T1Recovery::Phase::Draining:
+    failT1Recovery("部分确认后等待排空超时");
+    return;
+  case T1Recovery::Phase::Idle:
+    break;
+  }
+
+  const auto epoch = modes_->beginT1Probe(modeGeneration_);
+  if (!epoch) {
+    LOG_WARNING("IEC104 t1 超时: conn_name={}, t1={}, 未确认={}", config_.conn_name(), apci_.t1, sendUnacked_);
+    Stop();
     return;
   }
-  LOG_WARNING("IEC104 t1 超时: conn_name={}, t1={}, 未确认={}", config_.conn_name(), apci_.t1, sendUnacked_);
+  const auto now = T1Recovery::Clock::now();
+  t1Recovery_.begin(now, std::chrono::seconds(apci_.t1), *epoch);
+  LOG_WARNING("IEC104 兼容模式 T1 超时探测: conn_name={}, 最旧={}, 未确认={}, k={}, 复用测试请求={}, 等待毫秒={}",
+              config_.conn_name(), sendAckedSeq_, sendUnacked_, apci_.k, testFrame_ != TestFrameState::Idle,
+              std::chrono::duration_cast<std::chrono::milliseconds>(t1Recovery_.deadline() - now).count());
+  if (testFrame_ == TestFrameState::Idle) {
+    sendTestFrame();
+  }
+  armT1At(t1Recovery_.deadline());
+}
+
+void TcpSession::finishT1Probe() {
+  const bool telemetryOnly = sentIFrames_.size() == sendUnacked_ &&
+                             std::all_of(sentIFrames_.begin(), sentIFrames_.end(),
+                                         [](const SentIFrame &frame) { return frame.ordinaryTelemetry; });
+  if (!t1Recovery_.openWindow(T1Recovery::Clock::now(), apci_.k, sendUnacked_, telemetryOnly)) {
+    if (!t1Recovery_.confirmed()) {
+      failT1Recovery("未收到覆盖当前窗口的有效测试确认");
+    } else if (sendUnacked_ != apci_.k) {
+      failT1Recovery("原窗口未满");
+    } else if (!telemetryOnly) {
+      failT1Recovery("原窗口包含非普通遥测");
+    } else {
+      failT1Recovery("序号空间不足或最终期限已到");
+    }
+    return;
+  }
+  if (!modes_->allowT1Extension(modeGeneration_, t1Recovery_.modeEpoch(), true)) {
+    failT1Recovery("会话或兼容模式已变更");
+    return;
+  }
+  LOG_WARNING("IEC104 兼容模式 T1 满窗追加遥测，已开放一次额度并保留原确认基线: conn_name={}, 最旧={}, 下一发送序号={}, 未确认={}, 追加上限={}, 最长期限秒={}",
+              config_.conn_name(), sendAckedSeq_, sendSeq_, sendUnacked_, apci_.k, apci_.t1);
+  armT1At(t1Recovery_.deadline());
+  trySendPending();
+}
+
+void TcpSession::failT1Recovery(const char *reason) {
+  LOG_WARNING("IEC104 兼容模式 T1 恢复失败，关闭会话: conn_name={}, 原因={}, 最旧={}, 下一发送序号={}, 未确认={}, k={}",
+              config_.conn_name(), reason, sendAckedSeq_, sendSeq_, sendUnacked_, apci_.k);
   Stop();
 }
 
@@ -2313,8 +2449,19 @@ TcpSession::Apci TcpSession::parseApci(const IEC104Proto::APCIParameters &in) {
 
 void TcpSession::restartT3() {
   t3Timer_.expires_after(std::chrono::seconds(apci_.t3));
-  auto self = shared_from_this();
-  t3Timer_.async_wait([self](const boost::system::error_code &ec) { self->onT3Timeout(ec); });
+  const auto generation = ++t3TimerGeneration_;
+  t3Timer_.async_wait([self = shared_from_this(), generation](const boost::system::error_code &ec) {
+    if (generation == self->t3TimerGeneration_) {
+      self->onT3Timeout(ec);
+    }
+  });
+}
+
+void TcpSession::sendTestFrame() {
+  testFrame_ = TestFrameState::Queued;
+  testCoversWindow_ = true;
+  sendUFrame(UFrameType::TESTFR_ACT);
+  restartT3();
 }
 
 void TcpSession::onT3Timeout(const boost::system::error_code &ec) {
@@ -2325,14 +2472,15 @@ void TcpSession::onT3Timeout(const boost::system::error_code &ec) {
     return;
   }
   if (dataTransferActive_) {
-    if (testFramePending_) {
-      LOG_WARNING("IEC104 t3 测试确认超时，判定 TCP 会话断开: conn_name={}, t3={}", config_.conn_name(), apci_.t3);
+    if (testFrame_ != TestFrameState::Idle) {
+      LOG_WARNING("IEC104 t3 测试确认超时，判定 TCP 会话断开: conn_name={}, t3={}, 未确认={}, T1 恢复中={}",
+                  config_.conn_name(), apci_.t3, sendUnacked_, t1Recovery_.phase() != T1Recovery::Phase::Idle);
       Stop();
       return;
     }
     LOG_DEBUG("IEC104 t3 超时: conn_name={}, t3={}", config_.conn_name(), apci_.t3);
-    testFramePending_ = true;
-    sendUFrame(UFrameType::TESTFR_ACT);
+    sendTestFrame();
+    return;
   }
   restartT3();
 }

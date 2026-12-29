@@ -1496,6 +1496,7 @@ mskdsp_add_isolated_test(modbusTcpEnum_test)
 
 add_executable(iec104TcpSession_test
   iec104_tcp_session_test.cc
+  iec104_t1_recovery_test.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104FrameCapture.cc
   ${CMAKE_SOURCE_DIR}/src/IEC104/IEC104TcpSession.cc
 )

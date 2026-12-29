@@ -348,9 +348,9 @@ struct AckSession {
   std::jthread worker;
 
   explicit AckSession(IEC104Proto::CommunicationMode mode, int t1 = 10,
-                      std::shared_ptr<IEC104::CommunicationModeState> sharedModes = {}) :
+                      std::shared_ptr<IEC104::CommunicationModeState> sharedModes = {}, int t3 = 15) :
     modes(sharedModes ? std::move(sharedModes) : std::make_shared<IEC104::CommunicationModeState>(mode)) {
-    auto config = MakeConfig("确认序号校验", IEC104Proto::ROLE_SERVER, 5, t1, 5, 15, 8);
+    auto config = MakeConfig("确认序号校验", IEC104Proto::ROLE_SERVER, 5, t1, 5, t3, 8);
     config.mutable_apci()->set_k(2);
     config.set_communication_mode(mode);
     session = std::make_shared<IEC104::TcpSession>(io, config, false, nullptr, modes);
@@ -388,6 +388,50 @@ struct AckSession {
     ASSERT_EQ(Read(), BuildUFrame(kUTestFrCon));
   }
 
+  void QueueTelemetry(uint32_t ioa) {
+    IEC104::PointValue point{};
+    point.ioa = ioa;
+    point.type = IEC104Proto::POINT_TYPE_FLOAT;
+    point.doubleValue = ioa;
+    session->SendPointValue(point, kCotSpontaneous);
+  }
+
+  void ExpectTelemetry(uint16_t sendSeq, uint32_t ioa) {
+    const auto frame = Read();
+    ASSERT_EQ(frame.size(), 20u);
+    ASSERT_EQ(FrameTypeOf(frame), FrameType::I);
+    EXPECT_EQ(ParseSeq(frame, 2), sendSeq);
+    EXPECT_EQ(frame[6], kTypeIdMeasuredValueShort);
+    EXPECT_EQ(frame[8], kCotSpontaneous);
+    EXPECT_EQ(static_cast<uint32_t>(frame[12]) | (static_cast<uint32_t>(frame[13]) << 8) |
+                  (static_cast<uint32_t>(frame[14]) << 16),
+              ioa);
+  }
+
+  // 逐帧读完再投递下一点，避免同一合包周期内的两个点只占一个窗口位置。
+  void FillTelemetryWindow() {
+    QueueTelemetry(1);
+    ASSERT_NO_FATAL_FAILURE(ExpectTelemetry(0, 1));
+    QueueTelemetry(2);
+    ASSERT_NO_FATAL_FAILURE(ExpectTelemetry(1, 2));
+  }
+
+  void ConfirmT1Probe() {
+    ASSERT_EQ(Read(), BuildUFrame(kUTestFrAct));
+    Send(BuildUFrame(kUTestFrCon));
+  }
+
+  void ExpectT1Counts(bool extended) {
+    const auto status = modes->Snapshot();
+    ASSERT_EQ(status.counts_size(), extended ? 2 : 1);
+    EXPECT_EQ(status.counts(0).reason(), "T1 超时探测");
+    EXPECT_EQ(status.counts(0).count(), 1u);
+    if (extended) {
+      EXPECT_EQ(status.counts(1).reason(), "T1 满窗追加遥测");
+      EXPECT_EQ(status.counts(1).count(), 1u);
+    }
+  }
+
   void QueueSoe(uint64_t id) {
     IEC104::SoeEvent event;
     event.eventSequence = id;
@@ -411,10 +455,21 @@ struct AckSession {
     return acknowledged;
   }
 
-  void ExpectClosed(const std::vector<uint64_t>& expectedAcknowledged = {}) {
-    ASSERT_EQ(closed.get_future().wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  void ExpectClosed(const std::vector<uint64_t>& expectedAcknowledged = {},
+                    std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
+    ASSERT_EQ(closed.get_future().wait_for(timeout), std::future_status::ready);
     EXPECT_EQ(commands.load(), 0);
     EXPECT_EQ(Acknowledged(), expectedAcknowledged);
+  }
+
+  // 关闭回调本身不能说明线上没有遗漏的探测或越窗发送的数据。
+  void ExpectClosedWithoutMoreFrames(std::chrono::milliseconds timeout) {
+    ASSERT_NO_FATAL_FAILURE(ExpectClosed({}, timeout));
+    ASSERT_TRUE(WaitReadable(sockets.peer_socket, std::chrono::seconds(1)));
+    std::array<uint8_t, 1> byte{};
+    boost::system::error_code ec;
+    EXPECT_EQ(sockets.peer_socket.read_some(boost::asio::buffer(byte), ec), 0u);
+    EXPECT_EQ(ec, boost::asio::error::eof);
   }
 };
 }  // 命名空间结束
@@ -740,7 +795,7 @@ TEST(IEC104TcpSessionTest, RestartUsesOnlyHistoricalModeFields) {
   EXPECT_EQ(ended.counts(0).count(), 4u);
 }
 
-// 验证自动或人工兼容忽略越界确认后，未获有效确认仍由 T1 到期断开。
+// 验证自动或人工兼容忽略越界确认后，未满窗仍会执行一次 T1 探测，无应答时关闭。
 TEST(IEC104TcpSessionTest, IgnoredInvalidAckDoesNotPreventT1Timeout) {
   for (const auto mode : {IEC104Proto::COMMUNICATION_MODE_STANDARD, IEC104Proto::COMMUNICATION_MODE_COMPATIBLE}) {
     SCOPED_TRACE(static_cast<int>(mode));
@@ -750,9 +805,255 @@ TEST(IEC104TcpSessionTest, IgnoredInvalidAckDoesNotPreventT1Timeout) {
     ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
     link.Send(BuildSFrame(8463));
     ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+    ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrAct));
+    const auto probing = link.modes->Snapshot();
+    EXPECT_EQ(probing.active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+    EXPECT_EQ(probing.automatic(), mode == IEC104Proto::COMMUNICATION_MODE_STANDARD);
+    ASSERT_EQ(probing.counts_size(), 2);
+    EXPECT_EQ(probing.counts(0).reason(), "S 帧确认号越界");
+    EXPECT_EQ(probing.counts(1).reason(), "T1 超时探测");
+    EXPECT_EQ(probing.counts(1).count(), 1u);
     ASSERT_NO_FATAL_FAILURE(link.ExpectClosed());
     EXPECT_FALSE(link.modes->Snapshot().has_active_mode());
   }
+}
+
+// 验证标准模式满窗后仍由首次 T1 直接关闭，不探测、不追加、不自动切换。
+TEST(IEC104TcpSessionTest, StandardFullWindowClosesOnT1WithoutProbe) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_STANDARD, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::seconds(2)));
+  const auto status = link.modes->Snapshot();
+  EXPECT_EQ(status.counts_size(), 0);
+  EXPECT_EQ(status.last_auto_switch_unix_ms(), 0);
+}
+
+// 验证旧测试应答、重复确认和对方发来的测试请求都不能替代本次探测应答。
+TEST(IEC104TcpSessionTest, T1ProbeRequiresMatchingTestConfirmation) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.Send(BuildUFrame(kUTestFrCon));
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueTelemetry(3);
+  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrAct));
+  auto malformed = BuildUFrame(kUTestFrCon);
+  malformed[5] = 1;
+  link.Send(malformed);
+  link.Send(BuildSFrame(0));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(900)));
+  link.ExpectT1Counts(false);
+}
+
+// 验证正常窗口和探测等待期均不提前扩窗，第二个窗口的最后一帧完整写出后立即关闭。
+TEST(IEC104TcpSessionTest, T1ExtendsTelemetryOnceAndWritesLastFrameBeforeClose) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueTelemetry(3);
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(500)));
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(200)));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectT1Counts(false));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(2, 3));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectT1Counts(true));
+  link.QueueTelemetry(4);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(3, 4));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(700)));
+  link.ExpectT1Counts(true);
+}
+
+// 验证积压两帧时留出回包时间，部分确认收回额外额度，降到 K 以下才补发，后续事件按实际序号确认。
+TEST(IEC104TcpSessionTest, PartialAckAfterT1ExtensionRestoresOrdinaryWindow) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  link.QueueTelemetry(4);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(2, 3));
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(100)));
+  link.Send(BuildSFrame(1));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(150)));
+  link.Send(BuildIFrame(0, 2, {0xFF, 1, 0, 0, 0, 0}));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(3, 4));
+  link.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  link.Send(BuildSFrame(3));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(4));
+  link.Send(BuildSFrame(4));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  EXPECT_TRUE(link.Acknowledged().empty());
+  link.Send(BuildSFrame(5));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+  link.ExpectT1Counts(true);
+}
+
+// 验证优先队列中的总召确认不能使用额外窗口，也不允许已排队的遥测抢先发送。
+TEST(IEC104TcpSessionTest, T1ExtensionPreservesControlPriority) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  link.Send(BuildIFrame(0, 0, BuildInterrogationAsdu(kCotActivation, kQoiStation)));
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(700)));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectT1Counts(true));
+  link.Send(BuildSFrame(2));
+  const auto confirmation = link.Read();
+  ASSERT_GT(confirmation.size(), 8u);
+  EXPECT_EQ(ParseSeq(confirmation, 2), 2u);
+  EXPECT_EQ(confirmation[6], kTypeIdInterrogationCmd);
+  EXPECT_EQ(confirmation[8], kCotActivationCon);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(3, 3));
+}
+
+// 验证快照与普通遥测即使类型及传送原因相同，也不能混在首批中获得追加额度。
+TEST(IEC104TcpSessionTest, T1RejectsSpontaneousFloatSnapshotInOriginalWindow) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueTelemetry(1);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(0, 1));
+  IEC104::PointValue point{};
+  point.ioa = 2;
+  point.type = IEC104Proto::POINT_TYPE_FLOAT;
+  ASSERT_TRUE(link.session->SendPointValuesWithoutTime({point}, kCotSpontaneous, true));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(1, 2));
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(900)));
+  link.ExpectT1Counts(false);
+}
+
+// 验证额外窗口不能越过队首事件取后方遥测，收到迟到确认后按原顺序发送。
+TEST(IEC104TcpSessionTest, T1ExtensionCannotBypassQueuedSoe) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueSoe(101);
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(700)));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectT1Counts(true));
+  EXPECT_TRUE(link.Acknowledged().empty());
+  link.Send(BuildSFrame(1));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(2));
+  link.Send(BuildSFrame(3));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(3, 3));
+  EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+}
+
+// 验证首批包含未确认事件时，即使测试应答正常也不能扩窗或误报事件已确认。
+TEST(IEC104TcpSessionTest, T1MixedWindowCannotExtendAfterTestConfirmation) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(101);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+  link.QueueTelemetry(2);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(1, 2));
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(900)));
+  link.ExpectT1Counts(false);
+}
+
+// 验证额外窗口只发送真实待发数据，后半程才到的遥测与心跳都不能重新计满一个 T1。
+TEST(IEC104TcpSessionTest, LateTelemetryAndHeartbeatDoNotExtendT1Deadline) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  // 探测等待半秒、额外窗口一秒，在额外窗口中段才投递第一帧。
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(1000)));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectT1Counts(true));
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(2, 3));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(800)));
+  link.ExpectT1Counts(true);
+}
+
+// 验证探测应答已处理后，连续切回标准再转兼容也不能沿用这次探测的扩窗资格。
+TEST(IEC104TcpSessionTest, SwitchingModesInvalidatesConfirmedT1Probe) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ConfirmT1Probe());
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  const auto beforeStandard = link.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  EXPECT_EQ(beforeStandard.active_mode(), IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  const auto beforeCompatible = link.modes->ApplyConfiguredMode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
+  EXPECT_EQ(beforeCompatible.active_mode(), IEC104Proto::COMMUNICATION_MODE_STANDARD);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(900)));
+  link.ExpectT1Counts(false);
+}
+
+// 验证探测期间迟到的累计确认直接恢复传输，无需等待测试应答或探测截止时间。
+TEST(IEC104TcpSessionTest, LateAckDuringT1ProbeResumesSoeWithoutTestConfirmation) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.QueueSoe(101);
+  link.QueueSoe(102);
+  link.QueueSoe(103);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(0));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(1));
+  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrAct));
+  link.Send(BuildSFrame(1));
+  ASSERT_NO_FATAL_FAILURE(link.ExpectSoe(2));
+  EXPECT_EQ(link.Acknowledged(), std::vector<uint64_t>{101});
+  link.Send(BuildSFrame(3));
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(700)));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  EXPECT_EQ(link.Acknowledged(), (std::vector<uint64_t>{101, 102, 103}));
+  link.ExpectT1Counts(false);
+}
+
+// 验证停止传输后旧探测和旧 T1 不会扩窗或关闭新一轮，原有测试确认仍可正常应答。
+TEST(IEC104TcpSessionTest, StopDtInvalidatesT1ProbeAndItsTimer) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrAct));
+  link.Send(BuildUFrame(0x13));
+  ASSERT_EQ(link.Read(), BuildUFrame(0x23));
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  link.Send(BuildUFrame(kUTestFrCon));
+  link.QueueTelemetry(3);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectTelemetry(2, 3));
+  ASSERT_FALSE(WaitReadable(link.sockets.peer_socket, std::chrono::milliseconds(650)));
+  link.Send(BuildSFrame(3));
+  ASSERT_NO_FATAL_FAILURE(link.CheckAlive());
+  link.ExpectT1Counts(false);
+}
+
+// 验证标准模式停止并恢复传输不会延期原有心跳，也不会在原请求仍待确认时重发。
+TEST(IEC104TcpSessionTest, StopDtDoesNotRenewPendingStandardHeartbeat) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_STANDARD, 10, {}, 1);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_EQ(link.Read(), BuildUFrame(kUTestFrAct));
+  link.Send(BuildUFrame(0x13));
+  ASSERT_EQ(link.Read(), BuildUFrame(0x23));
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(1600)));
+  EXPECT_EQ(link.modes->Snapshot().counts_size(), 0);
+}
+
+// 验证第 2 秒的 T3 请求在第 3 秒被 T1 复用，第 4 秒仍按原测试期限关闭且不重复发请求。
+TEST(IEC104TcpSessionTest, T1ReusesOutstandingT3ProbeAndOriginalDeadline) {
+  AckSession link(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE, 3, {}, 2);
+  ASSERT_NO_FATAL_FAILURE(link.Activate());
+  ASSERT_NO_FATAL_FAILURE(link.FillTelemetryWindow());
+  link.QueueTelemetry(3);
+  ASSERT_EQ(ReadApduWithTimeout(link.sockets.peer_socket, std::chrono::seconds(3), "等待空闲测试请求"),
+            BuildUFrame(kUTestFrAct));
+  EXPECT_EQ(link.modes->Snapshot().counts_size(), 0);
+  ASSERT_NO_FATAL_FAILURE(link.ExpectClosedWithoutMoreFrames(std::chrono::milliseconds(2350)));
+  link.ExpectT1Counts(false);
 }
 
 // 验证 TCP 会话建立和停止时都会回调独立的连接状态。
