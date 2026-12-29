@@ -159,7 +159,7 @@ TEST(BackupCipher, ScopedPurposeRequiresAValidExplicitSelection) {
   Frames frames;
   const auto collect = [&](const rpc::BackupFrame &frame) { frames.push_back(frame); return true; };
   EXPECT_FALSE(b::WriteEncrypted(identity, source, header, collect).ok());
-  for (const auto invalid : {0u, 8u, 9u, 0xffffffffu}) {
+  for (const auto invalid : {0u, 8u, 18u, 4097u, 8209u, 10241u, 16385u, 0xffffffffu}) {
     selection->set_scope_mask(invalid);
     EXPECT_FALSE(b::WriteEncrypted(identity, source, header, collect).ok());
   }
@@ -397,7 +397,8 @@ protected:
     return client->GetRestoreResult(&ctx, lookup, result);
   }
   void PreviewReplacement(rpc::RestoreConfirmation *confirmation, bool probeWhileStreaming = false,
-                          std::optional<uint32_t> scope = std::nullopt) {
+                          std::optional<uint32_t> scope = std::nullopt,
+                          std::optional<std::string> expectedConflict = std::nullopt) {
     if (scope) {
       PublishVertical(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()), "ready");
       std::ofstream(dir / "module_manager.jsonc") << R"({"auto_start_modules":["CellularDialer"]})";
@@ -435,6 +436,23 @@ protected:
     }).ok());
     ASSERT_TRUE(writer->WritesDone());
     const auto status = writer->Finish();
+    if (expectedConflict) {
+      ASSERT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+      EXPECT_EQ(status.error_message(), "恢复配置存在引用冲突");
+      const auto &metadata = ctx.GetServerTrailingMetadata();
+      const auto key = "x-mskdsp-restore-conflict-bin";
+      if (expectedConflict->empty()) {
+        EXPECT_EQ(metadata.count(key), 0u);
+      } else {
+        ASSERT_EQ(metadata.count(key), 1u);
+        const auto entry = metadata.find(key);
+        const std::string message(entry->second.data(), entry->second.size());
+        EXPECT_TRUE(message.starts_with("恢复冲突："));
+        EXPECT_NE(message.find(*expectedConflict), std::string::npos);
+      }
+      EXPECT_FALSE(preview.has_selection());
+      return;
+    }
     ASSERT_TRUE(status.ok()) << status.error_message();
     EXPECT_EQ(preview.source_sn(), "0001");
     EXPECT_EQ(preview.target_sn(), "0002");
@@ -737,6 +755,12 @@ TEST_P(ScopedRelayTest, PreviewAndReceiptConfirmTheSameSelection) {
   EXPECT_FALSE(Apply(wrong, &result).ok());
   wrong.mutable_selection()->set_scope_mask(mask ^ 1u);
   EXPECT_FALSE(Apply(wrong, &result).ok());
+  if (mask > 7) {
+    for (const auto changed : {mask & 7u, mask ^ 4096u, mask ^ 8u}) {
+      wrong.mutable_selection()->set_scope_mask(changed);
+      EXPECT_FALSE(Apply(wrong, &result).ok());
+    }
+  }
   wrong = confirmation;
   wrong.set_include_dispatch(!confirmation.include_dispatch());
   EXPECT_FALSE(Apply(wrong, &result).ok());
@@ -769,6 +793,27 @@ TEST_P(ScopedRelayTest, PreviewAndReceiptConfirmTheSameSelection) {
 }
 
 INSTANTIATE_TEST_SUITE_P(IndependentSelection, ScopedRelayTest, ::testing::Range(1u, 8u));
+INSTANTIATE_TEST_SUITE_P(BusinessDetails, ScopedRelayTest, ::testing::Values(17u, 4089u, 10385u, 16383u));
+
+// 仅分项预演通过专用元数据返回可显示的冲突。旧请求、超长和控制字符不得泄漏原始明细。
+TEST_F(BackupRelayTest, BoundsBusinessConflictDetailsAndRejectsBeforeApply) {
+  rpc::RestoreConfirmation confirmation;
+  for (const auto &name : {std::string("meter"), std::string("meter\n1"), std::string(1100, 'x')}) {
+    ModbusRTUProto::PointTablesConfig tables;
+    auto *table = tables.add_point_tables();
+    table->set_conn_name(name);
+    auto *point = table->add_points();
+    point->set_tag("__communication_state");
+    point->set_function(ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS);
+    point->set_type(ModbusRTUProto::DATA_TYPE_UINT16);
+    ASSERT_TRUE(mskdsp::ConfigDatabase(dir / "config.db").SaveBlob("ModbusRTU", "point_tables",
+                tables.GetTypeName(), tables.SerializeAsString()).ok());
+    const std::string expected = name == "meter" ? "ModbusRTU/meter/__communication_state" : "";
+    ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation, false, 17u, expected));
+    ASSERT_NO_FATAL_FAILURE(PreviewReplacement(&confirmation, false, 1u, std::string{}));
+  }
+  EXPECT_EQ(restarts.load(), 0u);
+}
 
 // 仅纵密确认也必须核对目标摘要，已消费的旧许可不能重放，不能留下授权成功回执。
 TEST_F(BackupRelayTest, VerticalOnlyRejectsAChangedTarget) {

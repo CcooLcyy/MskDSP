@@ -26,6 +26,7 @@
 #include "ModbusRTUPointTable.h"
 #include "ModbusTCP.pb.h"
 #include "ModuleManager.pb.h"
+#include "mskdsp/CommunicationState.hpp"
 #include "mskdsp/ModbusTemplateBindings.hpp"
 
 namespace mskdsp::backup::detail {
@@ -79,9 +80,11 @@ void CheckState(const dc::DataCenterState &source, const Connections &registry) 
   for (const auto &route : source.routes().routes()) {
     for (const auto *endpoint : {&route.src(), &route.dst()}) {
       const auto key = Stable(*endpoint);
-      Require(!endpoint->tag().empty() && registry.ids.contains(key) &&
-                  (!tags.contains(key) || tags.at(key).contains(endpoint->tag())),
-              "合并后的路由缺少对应连接或标签，请核对目标机保留的路由", Code::FAILED_PRECONDITION);
+      if (endpoint->tag().empty() || !registry.ids.contains(key) ||
+          (tags.contains(key) && !tags.at(key).contains(endpoint->tag()))) {
+        throw grpc::Status(Code::FAILED_PRECONDITION, "恢复冲突：" + key.first + "/" + key.second + "/" +
+                           endpoint->tag() + " 缺少路由所需的连接或标签，请核对业务点表和数据路由");
+      }
     }
   }
 }
@@ -149,6 +152,64 @@ void MergeCenter(const Part &source, Part *target, Connections *registry) {
   CheckState(result, Connections(result));
   if (!source.has_value() && !result.connections().conns_size()) target->clear_value();
   else target->set_value(Encode(result));
+}
+
+// 两份快照的临时编号随目录排序变化。先按稳定主键比较，再仅对有差异的部分分配本机编号。
+dc::DataCenterState SelectedCenter(const Part &part, RestoreScope scope) {
+  const auto state = Parse<dc::DataCenterState>(part.value());
+  dc::DataCenterState selected;
+  for (const auto &item : state.connections().conns()) {
+    if (!scope.selects(item.module_name())) continue;
+    auto *conn = selected.mutable_connections()->add_conns();
+    conn->set_module_name(item.module_name());
+    conn->set_conn_name(item.conn_name());
+  }
+  for (const auto &table : state.conn_tags().conn_tags())
+    if (scope.selects(table.module_name())) *selected.mutable_conn_tags()->add_conn_tags() = table;
+  for (const auto &route : state.routes().routes())
+    if (SelectRoute(scope, route.src().module_name(), route.dst().module_name()))
+      *selected.mutable_routes()->add_routes() = route;
+  return selected;
+}
+
+bool SameDirectory(const dc::DataCenterState &a, const dc::DataCenterState &b) {
+  return Encode(a.connections()) == Encode(b.connections()) && Encode(a.conn_tags()) == Encode(b.conn_tags());
+}
+
+void MergeSelectedCenter(const Part &source, const Part &current, Part *target, Connections *registry, RestoreScope scope) {
+  const auto desired = SelectedCenter(source, scope);
+  const auto before = SelectedCenter(current, scope);
+  const bool directoryChanged = !SameDirectory(desired, before);
+  const bool routesChanged = Encode(desired.routes()) != Encode(before.routes());
+  if (!directoryChanged && !routesChanged) return;
+  auto result = Parse<dc::DataCenterState>(target->value());
+  result.set_schema_version(1);
+  if (directoryChanged) {
+    const auto removeSelected = [&](auto *items) {
+      items->erase(std::remove_if(items->begin(), items->end(), [&](const auto &item) {
+        return scope.selects(item.module_name());
+      }), items->end());
+    };
+    removeSelected(result.mutable_connections()->mutable_conns());
+    removeSelected(result.mutable_conn_tags()->mutable_conn_tags());
+    for (const auto &entry : desired.connections().conns()) {
+      auto *conn = result.mutable_connections()->add_conns();
+      *conn = entry;
+      conn->set_conn_id(registry->Resolve(Stable(entry)));
+    }
+    Require(registry->next <= std::numeric_limits<uint32_t>::max(), "数据中心连接编号超出范围");
+    result.mutable_connections()->set_next_conn_id(static_cast<uint32_t>(registry->next));
+    for (const auto &table : desired.conn_tags().conn_tags()) *result.mutable_conn_tags()->add_conn_tags() = table;
+  }
+  if (routesChanged) {
+    auto *routes = result.mutable_routes()->mutable_routes();
+    routes->erase(std::remove_if(routes->begin(), routes->end(), [&](const auto &route) {
+      return SelectRoute(scope, route.src().module_name(), route.dst().module_name());
+    }), routes->end());
+    for (const auto &route : desired.routes().routes()) *routes->Add() = route;
+  }
+  CheckState(result, Connections(result));
+  target->set_value(Encode(result));
 }
 
 void CheckIecLink(const IEC104Proto::LinkConfig &config) {
@@ -262,6 +323,13 @@ void ValidateTables(const Part &source) {
   if (!source.has_value()) return;
   const auto data = Parse<T>(source.value());
   for (const auto &table : data.point_tables()) {
+    if constexpr (std::is_same_v<T, ModbusRTUProto::PointTablesConfig>) {
+      for (const auto &point : table.points()) {
+        if (point.tag() == communication::kStateTag)
+          throw grpc::Status(Code::FAILED_PRECONDITION, "恢复冲突：ModbusRTU/" + table.conn_name() + "/" +
+                             point.tag() + " 普通点占用通信状态标签");
+      }
+    }
     Checker checker;
     if constexpr (std::is_same_v<T, DLT645Proto::PointTablesConfig>) {
       Require(checker.Upsert(table.points(), table.blocks(), true).ok(), "DLT645 点表或数据块无效");
@@ -514,11 +582,39 @@ Image Decode(std::string_view payload, RestoreScope scope) {
   }
   // 重新投影必须逐字节相等，禁止额外字段、未授权分区、非规范编码和可变状态进入写入阶段。
   Require(Encode(Project(image, version == 1)) == payload, "快照包含不受支持的字段或非规范配置");
-  ValidateTables<IEC104Proto::PointTablesConfig, IEC104::PointTable>(image.parts(IecPoints));
-  ValidateTables<DLT645Proto::PointTablesConfig, DLT645::PointTable>(image.parts(DltPoints));
-  ValidateTables<ModbusRTUProto::PointTablesConfig, ModbusRTU::PointTable>(image.parts(RtuPoints));
-  ValidateTables<ModbusTCPProto::PointTablesConfig, ModbusRTU::PointTable>(image.parts(TcpPoints));
+  if (scope.selects("IEC104")) ValidateTables<IEC104Proto::PointTablesConfig, IEC104::PointTable>(image.parts(IecPoints));
+  if (scope.selects("DLT645")) ValidateTables<DLT645Proto::PointTablesConfig, DLT645::PointTable>(image.parts(DltPoints));
+  if (scope.selects("ModbusRTU")) ValidateTables<ModbusRTUProto::PointTablesConfig, ModbusRTU::PointTable>(image.parts(RtuPoints));
+  if (scope.selects("ModbusTCP")) ValidateTables<ModbusTCPProto::PointTablesConfig, ModbusRTU::PointTable>(image.parts(TcpPoints));
   return image;
+}
+
+static bool LinkSlot(int slot) {
+  return slot == IecLinks || slot == RtuLinks || slot == TcpLinks || slot == DltLinks;
+}
+
+bool SameBusinessPart(int slot, const Part &a, const Part &b) {
+  if (Equal(a, b)) return true;
+  if (!a.has_value() || !b.has_value() || !LinkSlot(slot)) return false;
+  // 忽略其他模块增删连接造成的快照临时编号变化，比较本模块自己的排序和配置。
+  const auto normalized = [slot](Part part) {
+    Connections registry;
+    Translate(slot, &part, &registry);
+    return part;
+  };
+  return Equal(normalized(a), normalized(b));
+}
+
+void DescribeSelectedCenter(const Part &before, const Part &after, RestorePlan *plan) {
+  const auto scope = RestoreScope::Selected(plan->accepted_scope_mask);
+  const auto from = SelectedCenter(before, scope);
+  const auto to = SelectedCenter(after, scope);
+  if (!SameDirectory(from, to)) plan->changes.emplace_back("更新所选模块的连接和标签目录");
+  if (Encode(from.routes()) != Encode(to.routes())) {
+    const std::string label = scope.relatedRoutes() ? "更新与所选业务相关的数据路由" : "更新全部受管数据路由";
+    plan->changes.emplace_back(label + "（" + std::to_string(from.routes().routes_size()) + " 条变为 " +
+                               std::to_string(to.routes().routes_size()) + " 条）");
+  }
 }
 
 Image Merge(const Image &incoming, const Image &current, const Image &raw, RestoreScope scope) {
@@ -534,11 +630,26 @@ Image Merge(const Image &incoming, const Image &current, const Image &raw, Resto
     return result;
   }
   Connections registry(Parse<dc::DataCenterState>(raw.parts(State).value()));
-  if (!Equal(incoming.parts(State), current.parts(State)))
-    MergeCenter(incoming.parts(State), result.mutable_parts(State), &registry);
+  const auto firstNewId = registry.next;
+  if (!Equal(incoming.parts(State), current.parts(State))) {
+    if (scope.detailed())
+      MergeSelectedCenter(incoming.parts(State), current.parts(State), result.mutable_parts(State), &registry, scope);
+    else
+      MergeCenter(incoming.parts(State), result.mutable_parts(State), &registry);
+  }
+  // 旧链路可能先于连接目录落盘。补齐目录时即使参数相同，也要把链路绑定到新分配的本机编号。
+  std::set<std::string_view> rebind;
+  if (scope.detailed() && registry.next != firstNewId) {
+    for (const auto &[key, id] : registry.ids)
+      if (id >= firstNewId) rebind.insert(key.first);
+  }
   // 即使来源是旧版，平台接入、普通外网和 SSH 也始终沿用目标机文件。
   for (int slot = IecLinks; slot < Access; ++slot) {
-    if (Equal(incoming.parts(slot), current.parts(slot))) continue;
+    if (scope.detailed() && slot != Dialer && !scope.selects(kKeys[slot].module)) continue;
+    const bool bind = LinkSlot(slot) && rebind.contains(kKeys[slot].module);
+    const bool same = scope.detailed() ? SameBusinessPart(slot, incoming.parts(slot), current.parts(slot))
+                                       : Equal(incoming.parts(slot), current.parts(slot));
+    if (!bind && same) continue;
     if (!scope.dispatch() && (slot == Dialer || (slot == Modules && SameBusinessEntries(incoming, current, slot)))) continue;
     auto *part = result.mutable_parts(slot);
     *part = incoming.parts(slot);
@@ -550,9 +661,14 @@ Image Merge(const Image &incoming, const Image &current, const Image &raw, Resto
       Translate(slot, part, &registry, &raw.parts(slot), scope.dispatch());
     }
   }
-  if (!Equal(incoming.parts(IecLinks), current.parts(IecLinks)) ||
-      !Equal(incoming.parts(IecPoints), current.parts(IecPoints))) SetReplayGenerations(raw, &result);
-  MergeStartup(incoming, current, scope.dispatch(), &result);
+  if (!Equal(raw.parts(IecLinks), result.parts(IecLinks)) ||
+      !Equal(raw.parts(IecPoints), result.parts(IecPoints))) SetReplayGenerations(raw, &result);
+  if (scope.detailed()) {
+    MergeSelectedStartup(incoming, current, &result, scope);
+    ValidateSelectedReferences(raw, result, scope);
+  } else {
+    MergeStartup(incoming, current, scope.dispatch(), &result);
+  }
   return result;
 }
 }  // namespace mskdsp::backup::detail

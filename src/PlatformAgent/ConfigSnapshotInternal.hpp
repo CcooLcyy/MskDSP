@@ -98,8 +98,9 @@ inline std::string IdentityDigest(const std::string &id, const std::string &toke
 std::string ReadIdentity(const fs::path &dir);
 std::string Encode(const google::protobuf::Message &message);
 Local ReadConfiguration(const fs::path &dir);
-void ApplyConfiguration(const fs::path &dir, const Local &next, RestoreScope scope);
-void PersistUndo(const fs::path &dir, std::string_view id, const Local &before, RestoreScope scope = {});
+void ApplyConfiguration(const fs::path &dir, Local next, RestoreScope scope, const wire::Undo *undo = nullptr);
+wire::Undo PersistUndo(const fs::path &dir, std::string_view id, Local before, RestoreScope scope = {},
+                       const Local *next = nullptr);
 void EnsurePrivateDirectory(const fs::path &dir);
 std::optional<std::string> ReadRecord(const fs::path &dir, const std::string &name);
 void WriteRecord(const fs::path &dir, const std::string &name, const google::protobuf::Message &data,
@@ -107,12 +108,20 @@ void WriteRecord(const fs::path &dir, const std::string &name, const google::pro
 void RemoveRecord(const fs::path &dir, const std::string &name);
 
 bool Included(std::string_view name);
+inline bool SelectRoute(RestoreScope scope, std::string_view from, std::string_view to) {
+  return scope.routes() && Included(from) && Included(to) &&
+         (!scope.relatedRoutes() || scope.selects(from) || scope.selects(to));
+}
 bool KeepLocalModule(std::string_view name, bool includeNetwork);
 void ProjectStartup(Part *startup);
 void MergeStartup(const Image &incoming, const Image &current, bool includeNetwork, Image *next);
 void MergeDialerEntries(const Image &incoming, const Image &current, Image *next);
 void DescribeDispatch(const Image &incoming, const Image &current, RestorePlan *plan);
 bool SameBusinessEntries(const Image &incoming, const Image &current, int slot);
+void MergeSelectedStartup(const Image &incoming, const Image &current, Image *next, RestoreScope scope);
+void ValidateSelectedReferences(const Image &before, const Image &merged, RestoreScope scope);
+void DescribeSelectedCenter(const Part &before, const Part &after, RestorePlan *plan);
+bool SameBusinessPart(int slot, const Part &a, const Part &b);
 struct Vertical {
   std::string encoded;
   std::string addresses;

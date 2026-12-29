@@ -43,6 +43,8 @@ message Undo {
   Image original = 3;
   // 独立保存，待执行文件损坏或丢失时仍能按原范围回滚。
   optional uint32 scope_mask = 4;
+  // 业务分项恢复专用，按原始分区顺序记录写入后的摘要。空字符串表示本次不写该分区。
+  repeated string written_sha256 = 5;
 }
 
 message Result {

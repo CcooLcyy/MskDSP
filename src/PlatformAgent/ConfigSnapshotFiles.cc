@@ -208,8 +208,10 @@ void ReadRows(const fs::path &path, Image *raw, size_t *remaining) {
 
 // 两个范围共用的模块列表在合并阶段逐项处理。回滚也不覆盖未选范围的独立记录。
 bool SelectedRow(int slot, RestoreScope scope) {
-  if (slot == Modules) return true;
-  return slot == Dialer ? scope.dispatch() : scope.business();
+  if (slot == Modules || slot == Boot) return scope.startup() || scope.dispatch();
+  if (slot == Dialer) return scope.dispatch();
+  if (slot == State) return scope.business();
+  return scope.selects(kKeys[slot].module);
 }
 
 void ReplaceRows(const fs::path &path, const Image &before, const Image &next, RestoreScope scope) {
@@ -301,7 +303,7 @@ Local ReadConfiguration(const fs::path &dir) {
   return local;
 }
 
-void ApplyConfiguration(const fs::path &dir, const Local &next, RestoreScope scope) {
+void ApplyConfiguration(const fs::path &dir, Local next, RestoreScope scope, const wire::Undo *undo) {
   Require(scope.valid() && !scope.verticalOnly(), "恢复范围不允许落盘或回滚下位机配置");
   CheckLayout(next.raw);
   const auto database = dir / "config.db";
@@ -313,15 +315,27 @@ void ApplyConfiguration(const fs::path &dir, const Local &next, RestoreScope sco
   }
   const auto current = ReadConfiguration(dir);
   Require(!next.identity.empty() && current.identity == next.identity, "目标设备接入身份已变化", Code::ABORTED);
+  if (undo && scope.detailed()) {
+    // 共享目录和自启列表可能完全没有写入。先核对全部分区，防止用回退副本覆盖中断后的其他变更。
+    Require(undo->written_sha256_size() == Count, "分项回退记录缺少写入摘要", Code::DATA_LOSS);
+    for (int slot = 0; slot < Count; ++slot) {
+      if (slot == Access || !SelectedRow(slot, scope)) continue;
+      const auto &actual = current.raw.parts(slot);
+      if (Equal(actual, next.raw.parts(slot))) continue;
+      const auto &expected = undo->written_sha256(slot);
+      if (expected.empty()) *next.raw.mutable_parts(slot) = actual;
+      else Require(Digest(Encode(actual)) == expected, "待回退配置在恢复中断后发生变化", Code::ABORTED);
+    }
+  }
   const auto &startup = next.raw.parts(Boot);
-  if (!Equal(startup, current.raw.parts(Boot)))
+  if (SelectedRow(Boot, scope) && !Equal(startup, current.raw.parts(Boot)))
     Replace(dir / kStartupFile, startup.has_value() ? std::optional<std::string_view>(startup.value()) : std::nullopt);
   ReplaceRows(database, current.raw, next.raw, scope);
   const auto readback = ReadConfiguration(dir);
   Require(readback.identity == next.identity, "目标设备身份回读不一致", Code::DATA_LOSS);
   for (int slot = 0; slot < Count; ++slot) {
     if (slot == Access) continue;  // 旧版回退副本也不得恢复目标设备的普通联网设置。
-    const auto &expected = (slot == Boot || SelectedRow(slot, scope)) ? next.raw : current.raw;
+    const auto &expected = SelectedRow(slot, scope) ? next.raw : current.raw;
     Require(Equal(readback.raw.parts(slot), expected.parts(slot)), "持久化配置回读不一致", Code::DATA_LOSS);
   }
 }
@@ -351,12 +365,20 @@ void WriteRecord(const fs::path &dir, const std::string &name, const google::pro
 void RemoveRecord(const fs::path &dir, const std::string &name) {
   Replace(dir / kPrivateDirectory / name, std::nullopt);
 }
-void PersistUndo(const fs::path &dir, std::string_view id, const Local &before, RestoreScope scope) {
+wire::Undo PersistUndo(const fs::path &dir, std::string_view id, Local before, RestoreScope scope, const Local *next) {
   wire::Undo undo;
   undo.set_request_id(std::string(id));
   undo.set_identity_digest(before.identity);
   if (scope.mask) undo.set_scope_mask(*scope.mask);
-  *undo.mutable_original() = before.raw;
+  if (scope.detailed()) {
+    Require(next != nullptr, "分项恢复缺少预期配置", Code::INTERNAL);
+    for (int slot = 0; slot < Count; ++slot) {
+      const auto &part = next->raw.parts(slot);
+      undo.add_written_sha256(Equal(before.raw.parts(slot), part) ? std::string{} : Digest(Encode(part)));
+    }
+  }
+  *undo.mutable_original() = std::move(before.raw);
   WriteRecord(dir, kUndo, undo);
+  return undo;
 }
 }  // namespace mskdsp::backup::detail

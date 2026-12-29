@@ -67,9 +67,13 @@ RestoreScope PendingScope(const wire::Pending &task) {
 
 RestoreScope UndoScope(const wire::Undo &undo) {
   // 旧回退记录只有完整原配置，无法推断原调度专网选项，沿用旧回退行为。
-  if (!undo.has_scope_mask()) return RestoreScope::Legacy(true);
+  if (!undo.has_scope_mask()) {
+    Require(!undo.written_sha256_size(), "分项回退记录缺少恢复范围", Code::DATA_LOSS);
+    return RestoreScope::Legacy(true);
+  }
   const auto scope = RestoreScope::Selected(undo.scope_mask());
   Require(scope.valid() && !scope.verticalOnly(), "回退记录的恢复范围无效", Code::DATA_LOSS);
+  Require(undo.written_sha256_size() == (scope.detailed() ? Count : 0), "回退记录与恢复范围不一致", Code::DATA_LOSS);
   return scope;
 }
 
@@ -114,7 +118,7 @@ void Rollback(const fs::path &dir, const wire::Undo &undo) {
   try {
     CheckId(undo.request_id());
     LOG_WARNING("设备开始回滚并核对原有持久配置，请求={}", RequestTag(undo.request_id()));
-    ApplyConfiguration(dir, Local{undo.original(), undo.identity_digest()}, UndoScope(undo));
+    ApplyConfiguration(dir, Local{undo.original(), undo.identity_digest()}, UndoScope(undo), &undo);
     SaveResult(dir, undo.request_id(), undo.scope_mask(), "rolled_back", "恢复中断或回读异常，已回滚并核对原有持久配置。");
     Cleanup(dir);
   } catch (...) {
@@ -211,7 +215,7 @@ void Recover(const fs::path &dir) {
     next.identity = before.identity;
     next.raw = Merge(Decode(task.payload(), scope), current, before.raw, scope);
     expected = Digest(Encode(Project(next.raw)));
-    PersistUndo(dir, task.request_id(), before, scope);
+    unfinished = PersistUndo(dir, task.request_id(), std::move(before), scope, &next);
     LOG_INFO("已保存恢复前原始配置，准备写入配置，请求={}", RequestTag(task.request_id()));
   } catch (...) {
     if (lostUndo) throw;
@@ -219,18 +223,13 @@ void Recover(const fs::path &dir) {
     return;
   }
   try {
-    ApplyConfiguration(dir, next, scope);
+    ApplyConfiguration(dir, std::move(next), scope);
     const auto readback = ReadConfiguration(dir);
-    Require(readback.identity == next.identity && Digest(Encode(Project(readback.raw))) == expected,
+    Require(readback.identity == unfinished->identity_digest() && Digest(Encode(Project(readback.raw))) == expected,
             "恢复后的快照摘要与预期不同", Code::DATA_LOSS);
   } catch (...) {
     LOG_WARNING("配置写入或回读校验未完成，开始恢复原有持久配置，请求={}", RequestTag(task.request_id()));
-    wire::Undo undo;
-    undo.set_request_id(task.request_id());
-    undo.set_identity_digest(before.identity);
-    if (scope.mask) undo.set_scope_mask(*scope.mask);
-    *undo.mutable_original() = std::move(before.raw);
-    Rollback(dir, undo);
+    Rollback(dir, *unfinished);
     return;
   }
   // 结果文件替换后，目录同步仍有可能失败。此时不能一边留下成功结果一边回滚。
@@ -301,6 +300,17 @@ grpc::Status SnapshotStore::Preview(std::string_view payload, RestorePlan *out, 
           const auto &from = current.parts(slot);
           const auto &to = selected.parts(slot);
           if (Equal(from, to)) continue;
+          if (scope.detailed()) {
+            if (slot == State) {
+              DescribeSelectedCenter(from, to, &plan);
+              continue;
+            }
+            if (slot == Boot || slot == Modules) {
+              if (!scope.startup()) continue;
+            } else if (!scope.selects(kKeys[slot].module) || SameBusinessPart(slot, from, to)) {
+              continue;
+            }
+          }
           if ((slot == Boot || slot == Modules) && SameBusinessEntries(selected, current, slot)) continue;
           const char *action = !to.has_value() ? "移除" : (!from.has_value() ? "新增" : "更新");
           plan.changes.emplace_back(std::string(action) + kLabels[slot]);

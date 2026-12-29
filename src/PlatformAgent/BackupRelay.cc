@@ -12,6 +12,9 @@ namespace mskdsp::backup {
 grpc::Status Rejected(std::string_view stage, std::string_view id, grpc::Status status) {
   LOG_WARNING("设备配置请求未完成，阶段={}，请求={}，状态码={}", stage, RequestTag(id),
               static_cast<int>(status.error_code()));
+  // 连接名和点名只通过分项预演校验过的专用元数据返回，不放入通用状态文本。
+  if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION && status.error_message().starts_with("恢复冲突："))
+    return {grpc::StatusCode::FAILED_PRECONDITION, "恢复配置存在引用冲突"};
   return status;
 }
 

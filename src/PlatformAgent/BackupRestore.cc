@@ -77,7 +77,17 @@ grpc::Status BackupRelay::PreviewRestore(grpc::ServerContext *context, grpc::Ser
   RestorePlan plan;
   const auto scope = SelectionScope(selection);
   status = store_.ForDevice(identity.device_id, identity.token).Preview(payload, &plan, scope);
-  if (!status.ok()) return Rejected("预演本机配置校验", id, status);
+  if (!status.ok()) {
+    // 只将面向运维人员的引用冲突交给上位机。其他内部错误和长文本沿用原有分类提示。
+    const auto &message = status.error_message();
+    if (scope.detailed() && status.error_code() == grpc::StatusCode::FAILED_PRECONDITION &&
+        message.starts_with("恢复冲突：") && message.size() <= 1024 &&
+        std::none_of(message.begin(), message.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
+      context->AddTrailingMetadata("x-mskdsp-restore-conflict-bin", message);
+      return Rejected("预演业务引用校验", id, status);
+    }
+    return Rejected("预演本机配置校验", id, status);
+  }
   if (plan.accepted_scope_mask != selection.scope_mask() || plan.schema_version != header.schema_version() ||
       plan.address_state != header.address_state() ||
       plan.device_state != header.device_state())

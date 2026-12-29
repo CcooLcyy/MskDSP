@@ -100,7 +100,8 @@ void DescribeDispatch(const Image &incoming, const Image &current, RestorePlan *
     const std::string label = slot == Modules ? "上位机记忆的模块列表" : "模块自启列表";
     if (before.empty() != after.empty()) {
       plan->dispatch_changes.emplace_back(label + (after.empty() ? "中移除蜂窝拨号" : "中新增蜂窝拨号"));
-    } else if ((plan->accepted_scope_mask & RestoreScope::kBusiness) && before != after) {
+    } else if (plan->accepted_scope_mask <= RestoreScope::kDomains &&
+               (plan->accepted_scope_mask & RestoreScope::kBusiness) && before != after) {
       plan->dispatch_changes.emplace_back(label + "中调整蜂窝拨号位置");
     }
   }
@@ -136,6 +137,52 @@ void MergeDialerEntries(const Image &incoming, const Image &current, Image *next
   if (!part->has_value()) local["boot_config_mode"] = "UPPER";
   local["auto_start_modules"] = std::move(names);
   part->set_value(json::serialize(local));
+}
+
+// 仅替换所选名称在两个列表中的位置。未选项从本机原始记录复制，保留顺序和附加字段。
+// 业务明细不控制蜂窝拨号，后者只按专网选择独立增删。
+void MergeSelectedStartup(const Image &incoming, const Image &current, Image *next, RestoreScope scope) {
+  const auto selected = [scope](std::string_view name) {
+    return name == "DataCenter" ? scope.routes() : scope.selects(name);
+  };
+  const auto names = [&](const Image &image, int slot) {
+    auto entries = StartupEntries(image.parts(slot), slot);
+    std::erase_if(entries, [&](const auto &name) { return !selected(name); });
+    return entries;
+  };
+  if (scope.startup()) {
+    for (int slot : {Modules, Boot}) {
+      const auto desired = names(incoming, slot);
+      if (desired == names(current, slot)) continue;
+      auto *part = next->mutable_parts(slot);
+      size_t index = 0;
+      if (slot == Modules) {
+        const auto original = Parse<ModuleManagerProto::ModuleInfos>(part->value());
+        ModuleManagerProto::ModuleInfos result;
+        for (const auto &entry : original.module_info()) {
+          if (!selected(entry.module_name())) *result.add_module_info() = entry;
+          else if (index < desired.size()) result.add_module_info()->set_module_name(desired[index++]);
+        }
+        while (index < desired.size()) result.add_module_info()->set_module_name(desired[index++]);
+        if (result.module_info_size() == 0 && !incoming.parts(slot).has_value()) part->clear_value();
+        else part->set_value(Encode(result));
+      } else {
+        auto local = Startup(*part);
+        json::array result;
+        if (const auto *list = local.if_contains("auto_start_modules")) {
+          for (const auto &entry : list->as_array()) {
+            if (!entry.is_string() || !selected(std::string_view(entry.as_string()))) result.push_back(entry);
+            else if (index < desired.size()) result.emplace_back(desired[index++]);
+          }
+        }
+        while (index < desired.size()) result.emplace_back(desired[index++]);
+        local["boot_config_mode"] = "UPPER";
+        local["auto_start_modules"] = std::move(result);
+        part->set_value(json::serialize(local));
+      }
+    }
+  }
+  if (scope.dispatch()) MergeDialerEntries(incoming, current, next);
 }
 
 void ProjectStartup(Part *startup) {

@@ -52,7 +52,7 @@ target_link_libraries(platformAccess_test PRIVATE platformAgent GTest::gtest_mai
 mskdsp_add_isolated_test(platformAccess_test)
 set_tests_properties(platformAccess_test PROPERTIES TIMEOUT 45)
 
-add_executable(configSnapshot_test config_snapshot_store_test.cc)
+add_executable(configSnapshot_test config_snapshot_store_test.cc ConfigSnapshotReferences_test.cc)
 target_link_libraries(configSnapshot_test PRIVATE platformAgent GTest::gtest_main)
 # 仅在隔离快照测试中注入原子替换后的目录同步失败，不改变生产文件操作。
 target_link_options(configSnapshot_test PRIVATE "LINKER:--wrap=fsync")

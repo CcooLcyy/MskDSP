@@ -109,6 +109,27 @@ protected:
     data.set_client_id("snapshot-test");
     Save(dir, "ModbusRTU", "mqtt", data);
   }
+  static void SaveBusinessRows(const fs::path &dir) {
+    Save(dir, "IEC104", "links", IEC104Proto::LinksConfig{});
+    Save(dir, "IEC104", "point_tables", IEC104Proto::PointTablesConfig{});
+    Save(dir, "ModbusRTU", "links", ModbusRTUProto::LinksConfig{});
+    Save(dir, "ModbusRTU", "point_tables", ModbusRTUProto::PointTablesConfig{});
+    Mqtt(dir, "rtu.example");
+    Save(dir, "ModbusTCP", "links", ModbusTCPProto::LinksConfig{});
+    Save(dir, "ModbusTCP", "point_tables", ModbusTCPProto::PointTablesConfig{});
+    Save(dir, "DLT645", "links", DLT645Proto::LinksConfig{});
+    Save(dir, "DLT645", "point_tables", DLT645Proto::PointTablesConfig{});
+    DLT645Proto::MqttConfig mqtt;
+    mqtt.set_host("meter.example");
+    mqtt.set_port(1883);
+    mqtt.set_client_id("meter");
+    Save(dir, "DLT645", "mqtt", mqtt);
+    Save(dir, "AGC", "groups", AGCProto::GroupsConfig{});
+    Save(dir, "AGC", "control_profiles", AGCProto::ControlProfilesConfig{});
+    Save(dir, "AVC", "groups", AVCProto::GroupsConfig{});
+    Save(dir, "Calc", "groups", CalcProto::GroupsConfig{});
+    Save(dir, "ControlOrchestrator", "sequences", ControlOrchestratorProto::SequencesConfig{});
+  }
   static void Sql(const fs::path &dir, const char *sql) {
     sqlite3 *db = nullptr;
     ASSERT_EQ(sqlite3_open((dir / "config.db").c_str(), &db), SQLITE_OK);
@@ -267,25 +288,7 @@ TEST_F(SnapshotTest, RoundTripsAllManagedSectionsAndRestoresMissingRows) {
   DataCenterProto::DataCenterState state;
   state.set_schema_version(1);
   Save(source, "DataCenter", "state", state);
-  Save(source, "IEC104", "links", IEC104Proto::LinksConfig{});
-  Save(source, "IEC104", "point_tables", IEC104Proto::PointTablesConfig{});
-  Save(source, "ModbusRTU", "links", ModbusRTUProto::LinksConfig{});
-  Save(source, "ModbusRTU", "point_tables", ModbusRTUProto::PointTablesConfig{});
-  Mqtt(source, "rtu.example");
-  Save(source, "ModbusTCP", "links", ModbusTCPProto::LinksConfig{});
-  Save(source, "ModbusTCP", "point_tables", ModbusTCPProto::PointTablesConfig{});
-  Save(source, "DLT645", "links", DLT645Proto::LinksConfig{});
-  Save(source, "DLT645", "point_tables", DLT645Proto::PointTablesConfig{});
-  DLT645Proto::MqttConfig mqtt;
-  mqtt.set_host("meter.example");
-  mqtt.set_port(1883);
-  mqtt.set_client_id("meter");
-  Save(source, "DLT645", "mqtt", mqtt);
-  Save(source, "AGC", "groups", AGCProto::GroupsConfig{});
-  Save(source, "AGC", "control_profiles", AGCProto::ControlProfilesConfig{});
-  Save(source, "AVC", "groups", AVCProto::GroupsConfig{});
-  Save(source, "Calc", "groups", CalcProto::GroupsConfig{});
-  Save(source, "ControlOrchestrator", "sequences", ControlOrchestratorProto::SequencesConfig{});
+  SaveBusinessRows(source);
   Dial(source, "example", 3);
   ModuleManagerProto::ModuleInfos modules;
   modules.add_module_info()->set_module_name("DataCenter");
@@ -389,11 +392,15 @@ TEST_F(SnapshotTest, LegacySnapshotNeverChangesOrdinaryAccess) {
   EXPECT_FALSE(plan.network_changed);
   const auto bytes = legacy.SerializeAsString();
   const auto digest = plan.current_sha256;
-  for (const auto mask : {0u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u}) {
+  for (const auto mask : {0u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 11u, 4097u, 16385u}) {
     EXPECT_FALSE(store.Preview(bytes, &plan, RestoreScope::Selected(mask)).ok());
     EXPECT_FALSE(store.StageRestore(bytes, digest, RestoreScope::Selected(mask), "forbidden").ok());
   }
   EXPECT_FALSE(store.StageRestore(bytes, digest, RestoreScope::Legacy(true), "legacy-network").ok());
+  ASSERT_TRUE(store.Preview(bytes, &plan, RestoreScope::Selected(9)).ok());
+  ASSERT_TRUE(store.StageRestore(bytes, digest, RestoreScope::Selected(9), "iec-only").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("iec-only", "applied", 9);
   ASSERT_TRUE(store.Preview(bytes, &plan, RestoreScope::Selected(1)).ok());
   ASSERT_TRUE(store.StageRestore(bytes, digest, RestoreScope::Selected(1), "scoped").ok());
   ASSERT_TRUE(store.RecoverPending().ok());
@@ -490,6 +497,255 @@ TEST_P(ScopedSnapshotTest, RestoresOnlyTheSelectedDomains) {
 }
 
 INSTANTIATE_TEST_SUITE_P(IndependentSelection, ScopedSnapshotTest, ::testing::Range(1u, 8u));
+
+class BusinessSnapshotTest : public SnapshotTest, public ::testing::WithParamInterface<uint32_t> {};
+
+// 每次仅导入一个模块的所有记录。来源缺项时移除同一范围，两个方向都不改自启和其他业务。
+TEST_P(BusinessSnapshotTest, AppliesAndRemovesOnlySelectedRecords) {
+  const uint32_t part = GetParam();
+  const auto scope = RestoreScope::Selected(1u | part);
+  const auto blank = Capture(source);
+  SaveBusinessRows(source);
+  Dial(source, "other", 3);
+  Dial(target, "mine", 25);
+  ModuleManagerProto::ModuleInfos modules;
+  modules.add_module_info()->set_module_name("AGC");
+  Save(source, "ModuleManager", "module_start_config", modules);
+  Write(source / "module_manager.jsonc", R"({"auto_start_modules":["AGC"]})");
+  const std::string boot = "{ // 本机设置\n\"auto_start_modules\":[\"IEC104\",\"BoardIO\"]}";
+  Write(target / "module_manager.jsonc", boot);
+  const auto original = Capture(target);
+  const auto desired = Capture(source);
+  auto expected = detail::Parse<wire::Image>(original.payload);
+  const auto from = detail::Parse<wire::Image>(desired.payload);
+  // 独立列出各分区归属，不能使用待测的选择判断来推导期望值。
+  const uint32_t parts[] = {8, 8, 16, 16, 16, 32, 32, 64, 64, 64, 128, 128, 256, 512, 1024};
+  size_t count = 0;
+  for (int slot = detail::IecLinks; slot <= detail::Sequences; ++slot) {
+    if (part & parts[slot - detail::IecLinks]) {
+      *expected.mutable_parts(slot) = from.parts(slot);
+      ++count;
+    }
+  }
+  SnapshotStore store(target);
+  RestorePlan plan;
+  ASSERT_TRUE(store.Preview(desired.payload, &plan, scope).ok());
+  EXPECT_EQ(plan.changes.size(), count);
+  EXPECT_EQ(plan.accepted_scope_mask, 1u | part);
+  EXPECT_TRUE(plan.dispatch_changes.empty());
+  ASSERT_TRUE(store.StageRestore(desired.payload, original.sha256, scope, "partial").ok());
+  EXPECT_FALSE(store.StageRestore(desired.payload, original.sha256, RestoreScope::Selected(1), "partial").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("partial", "applied", 1u | part);
+  EXPECT_EQ(Capture(target).payload, detail::Encode(expected));
+  EXPECT_EQ(Read(target / "module_manager.jsonc"), boot);
+  ASSERT_TRUE(store.StageRestore(blank.payload, Capture(target).sha256, scope, "clear").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  EXPECT_EQ(Capture(target).payload, original.payload);
+  EXPECT_EQ(Read(target / "module_manager.jsonc"), boot);
+}
+
+INSTANTIATE_TEST_SUITE_P(SingleAndCombined, BusinessSnapshotTest,
+                         ::testing::Values(8u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4088u));
+
+// 高级选项只同步已勾选模块。合选专网时蜂窝项独立变更，其他模块顺序和本机附加字段不变。
+TEST_F(SnapshotTest, StartupRequiresOptInAndTracksOnlySelectedModules) {
+  ReadyExtensions(source);
+  ModuleManagerProto::ModuleInfos src, local;
+  for (const char *name : {"ModbusRTU", "AVC", "CellularDialer"}) src.add_module_info()->set_module_name(name);
+  for (const char *name : {"IEC104", "AGC", "BoardIO"}) {
+    auto *item = local.add_module_info();
+    item->set_module_name(name);
+    item->set_lib_name("own");
+  }
+  Save(source, "ModuleManager", "module_start_config", src);
+  Save(target, "ModuleManager", "module_start_config", local);
+  Write(source / "module_manager.jsonc", R"({"auto_start_modules":["ModbusRTU","AVC","CellularDialer"]})");
+  Write(target / "module_manager.jsonc", R"({"custom":1,"auto_start_modules":["IEC104","AGC","BoardIO"]})");
+  const auto incoming = Capture(source);
+  SnapshotStore store(target);
+  RestorePlan plan;
+  const uint32_t parts = 1 | 16 | 128;
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, RestoreScope::Selected(parts)).ok());
+  EXPECT_TRUE(plan.changes.empty());
+  for (const auto mask : {parts | 4096u, parts | 2u}) {
+    const bool dispatch = (mask & 2) != 0;
+    const auto scope = RestoreScope::Selected(mask);
+    ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+    EXPECT_EQ(plan.changes.size(), dispatch ? 0u : 2u);
+    EXPECT_EQ(plan.dispatch_changes.size(), dispatch ? 2u : 0u);
+    ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, scope, std::to_string(mask)).ok());
+    ASSERT_TRUE(store.RecoverPending().ok());
+    Result(std::to_string(mask), "applied", mask);
+    ModuleManagerProto::ModuleInfos restored;
+    ASSERT_TRUE(Load(target, "ModuleManager", "module_start_config", &restored));
+    ASSERT_EQ(restored.module_info_size(), dispatch ? 4 : 3);
+    std::string kept;
+    for (const auto &item : restored.module_info()) {
+      if (item.module_name() == "ModbusRTU" || item.module_name() == "CellularDialer") continue;
+      EXPECT_EQ(item.lib_name(), "own");
+      kept += item.module_name();
+    }
+    EXPECT_EQ(kept, "IEC104BoardIO");
+    const auto boot = Read(target / "module_manager.jsonc");
+    EXPECT_NE(boot.find(R"("custom":1)"), std::string::npos);
+    EXPECT_LT(boot.find("IEC104"), boot.find("BoardIO"));
+    EXPECT_NE(boot.find("ModbusRTU"), std::string::npos);
+    EXPECT_EQ(boot.find("AVC"), std::string::npos);
+    EXPECT_EQ(boot.find("AGC"), std::string::npos);
+    EXPECT_EQ(boot.find("CellularDialer") != std::string::npos, dispatch);
+    ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+    EXPECT_TRUE(plan.changes.empty());
+    EXPECT_TRUE(plan.dispatch_changes.empty());
+  }
+}
+
+// 未选的来源协议点表不参与加载校验。选 RTU 时即使点没有路由，也不能占用系统标签。
+TEST_F(SnapshotTest, RejectsReservedModbusNamesOnlyWhenImportingItsTable) {
+  ModbusRTUProto::PointTablesConfig tables;
+  auto *table = tables.add_point_tables();
+  table->set_conn_name("meter");
+  auto *point = table->add_points();
+  point->set_tag("__communication_state");
+  point->set_function(ModbusRTUProto::FUNCTION_READ_INPUT_REGISTERS);
+  point->set_type(ModbusRTUProto::DATA_TYPE_UINT16);
+  Save(source, "ModbusRTU", "point_tables", tables);
+  const auto desired = Capture(source);
+  SnapshotStore store(target);
+  RestorePlan plan;
+  ASSERT_TRUE(store.Preview(desired.payload, &plan, RestoreScope::Selected(1 | 32)).ok());
+  EXPECT_TRUE(plan.changes.empty());
+  const auto status = store.Preview(desired.payload, &plan, RestoreScope::Selected(1 | 16));
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  EXPECT_NE(status.error_message().find("ModbusRTU/meter/__communication_state"), std::string::npos);
+}
+
+// 选中 RTU 和 AGC 后只换相关路由。IEC104 的本机编号、链路参数、补传批次和无关路由不动。
+TEST_F(SnapshotTest, MergesBusinessDirectoriesAndSelectsRoutesIndependently) {
+  namespace dc = DataCenterProto;
+  const auto prepare = [&](const fs::path &dir, bool old) {
+    dc::DataCenterState state;
+    state.set_schema_version(1);
+    state.mutable_connections()->set_next_conn_id(old ? 100 : 10);
+    const auto add = [&](const std::string &module, const std::string &name, uint32_t id, const std::string &tag) {
+      auto *conn = state.mutable_connections()->add_conns();
+      conn->set_module_name(module);
+      conn->set_conn_name(name);
+      conn->set_conn_id(id);
+      auto *table = state.mutable_conn_tags()->add_conn_tags();
+      table->set_module_name(module);
+      table->set_conn_name(name);
+      table->add_tags(tag);
+      dc::Endpoint endpoint;
+      endpoint.set_module_name(module);
+      endpoint.set_conn_name(name);
+      endpoint.set_tag(tag);
+      return endpoint;
+    };
+    const auto rtu = add("ModbusRTU", "INV", old ? 80 : 2, "__communication_state");
+    const auto iec = add("IEC104", "master", old ? 90 : 1, "__time_sync__");
+    const auto alarm = add("BoardIO", "board", old ? 60 : 3, "alarm");
+    const auto monitor = add("DeviceInfo", "device", old ? 70 : 4, "signal");
+    const auto route = [&](const dc::Endpoint &from, const dc::Endpoint &to) {
+      auto *item = state.mutable_routes()->add_routes();
+      *item->mutable_src() = from;
+      *item->mutable_dst() = to;
+    };
+    route(rtu, old ? alarm : monitor);
+    route(iec, old ? monitor : alarm);
+    Save(dir, "DataCenter", "state", state);
+    IEC104Proto::LinksConfig links;
+    auto *link = links.add_links();
+    link->set_conn_id(old ? 90 : 1);
+    link->set_soe_replay_generation(old ? 777 : 112);
+    auto *cfg = link->mutable_config();
+    cfg->set_conn_name("master");
+    cfg->set_role(IEC104Proto::ROLE_SERVER);
+    cfg->mutable_local()->set_port(old ? 2404 : 2405);
+    Save(dir, "IEC104", "links", links);
+    ModbusRTUProto::LinksConfig serial;
+    auto *device = serial.add_links();
+    device->set_conn_id(old ? 80 : 2);
+    device->mutable_config()->set_conn_name("INV");
+    device->mutable_config()->set_transport_type(ModbusRTUProto::TRANSPORT_SERIAL);
+    Save(dir, "ModbusRTU", "links", serial);
+    Mqtt(dir, old ? "local" : "incoming");
+  };
+  const auto missing = Capture(source);
+  prepare(source, false);
+  prepare(target, true);
+  Save(source, "AGC", "groups", AGCProto::GroupsConfig{});
+  const auto desired = Capture(source);
+  const auto original = detail::ReadConfiguration(target).raw;
+  const auto checkRoutes = [&](const char *rtuTarget, const char *iecTarget) {
+    dc::DataCenterState actual;
+    ASSERT_TRUE(Load(target, "DataCenter", "state", &actual));
+    ASSERT_EQ(actual.routes().routes_size(), 2);
+    EXPECT_EQ(actual.connections().next_conn_id(), 100u);
+    for (const auto &route : actual.routes().routes()) {
+      EXPECT_EQ(route.dst().tag(), route.src().module_name() == "ModbusRTU" ? rtuTarget : iecTarget);
+    }
+    auto after = detail::ReadConfiguration(target).raw;
+    EXPECT_TRUE(detail::Equal(original.parts(detail::IecLinks), after.parts(detail::IecLinks)));
+    EXPECT_TRUE(detail::Equal(original.parts(detail::RtuLinks), after.parts(detail::RtuLinks)));
+  };
+  SnapshotStore store(target);
+  RestorePlan plan;
+  const auto apply = [&](uint32_t mask) {
+    const auto scope = RestoreScope::Selected(mask);
+    auto status = store.Preview(desired.payload, &plan, scope);
+    ASSERT_TRUE(status.ok()) << status.error_message();
+    for (const auto &change : plan.changes) EXPECT_EQ(change.find("IEC104"), std::string::npos);
+    ASSERT_TRUE(store.StageRestore(desired.payload, plan.current_sha256, scope, std::to_string(mask)).ok());
+    ASSERT_TRUE(store.RecoverPending().ok());
+    Result(std::to_string(mask), "applied", mask);
+  };
+  ASSERT_NO_FATAL_FAILURE(apply(1 | 16));
+  EXPECT_EQ(plan.changes.size(), 1u);
+  checkRoutes("alarm", "signal");
+  ASSERT_NO_FATAL_FAILURE(apply(1 | 16 | 128 | 2048 | 8192));
+  EXPECT_EQ(plan.changes.size(), 2u);
+  checkRoutes("signal", "signal");
+  ASSERT_NO_FATAL_FAILURE(apply(1 | 2048));
+  EXPECT_EQ(plan.changes.size(), 1u);
+  checkRoutes("signal", "alarm");
+  const auto restored = Capture(target);
+  auto status = store.Preview(missing.payload, &plan, RestoreScope::Selected(1 | 16));
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  EXPECT_NE(status.error_message().find("ModbusRTU/INV/__communication_state"), std::string::npos);
+  EXPECT_FALSE(store.StageRestore(missing.payload, restored.sha256, RestoreScope::Selected(1 | 16), "conflict").ok());
+  EXPECT_EQ(Capture(target).payload, restored.payload);
+
+  // 连同相关路由一起删除后可以重新导入。目标分配新编号，原来的 IEC104 和无关路由始终不动。
+  const auto subset = RestoreScope::Selected(1 | 16 | 2048 | 8192);
+  for (const auto &item : {missing, desired}) {
+    const bool clear = item.sha256 == missing.sha256;
+    ASSERT_TRUE(store.Preview(item.payload, &plan, subset).ok());
+    EXPECT_EQ(plan.changes.size(), 4u);
+    ASSERT_TRUE(store.StageRestore(item.payload, plan.current_sha256, subset, clear ? "remove-rtu" : "add-rtu").ok());
+    ASSERT_TRUE(store.RecoverPending().ok());
+    Result(clear ? "remove-rtu" : "add-rtu", "applied", *subset.mask);
+    dc::DataCenterState state;
+    ASSERT_TRUE(Load(target, "DataCenter", "state", &state));
+    ASSERT_EQ(state.routes().routes_size(), clear ? 1 : 2);
+    EXPECT_EQ(state.connections().conns_size(), clear ? 3 : 4);
+    EXPECT_EQ(state.conn_tags().conn_tags_size(), clear ? 3 : 4);
+    EXPECT_EQ(state.connections().next_conn_id(), clear ? 100u : 101u);
+    for (const auto &route : state.routes().routes()) {
+      EXPECT_EQ(route.dst().tag(), route.src().module_name() == "IEC104" ? "alarm" : "signal");
+    }
+    ModbusRTUProto::LinksConfig serial;
+    ASSERT_EQ(Load(target, "ModbusRTU", "links", &serial), !clear);
+    if (!clear) {
+      ASSERT_EQ(serial.links_size(), 1);
+      EXPECT_EQ(serial.links(0).conn_id(), 100u);
+    }
+    const auto after = detail::ReadConfiguration(target).raw;
+    EXPECT_TRUE(detail::Equal(original.parts(detail::IecLinks), after.parts(detail::IecLinks)));
+    ASSERT_TRUE(store.Preview(item.payload, &plan, subset).ok());
+    EXPECT_TRUE(plan.changes.empty());
+  }
+}
 
 // 只改变蜂窝拨号位置时，单选保持目标顺序，合选两个范围时明确提示位置变化。
 TEST_F(SnapshotTest, OnlyCombinedSelectionReordersDialerAmongBusinessModules) {
@@ -744,6 +1000,31 @@ TEST_F(SnapshotTest, RebindsLinksWithoutOverwritingLocalConnections) {
     EXPECT_EQ(item.conn_id(), item.module_name() == "LocalOnly" ? 1u : links.links(0).conn_id());
   }
   EXPECT_EQ(Capture(target).sha256, incoming.sha256);
+
+  // 旧设备可能仅有链路而缺少对应目录。即使导出时临时编号恰好相同，补齐目录后仍须绑定新编号。
+  auto *registry = state.mutable_connections();
+  if (registry->conns(0).module_name() == "ModbusTCP") registry->mutable_conns()->SwapElements(0, 1);
+  registry->mutable_conns()->RemoveLast();
+  registry->set_next_conn_id(20);
+  Save(target, "DataCenter", "state", state);
+  const auto scope = RestoreScope::Selected(1 | 32);
+  RestorePlan plan;
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+  ASSERT_EQ(plan.changes.size(), 1u);
+  EXPECT_NE(plan.changes.front().find("目录"), std::string::npos);
+  ASSERT_TRUE(store.StageRestore(incoming.payload, plan.current_sha256, scope, "rebind").ok());
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("rebind", "applied", *scope.mask);
+  ASSERT_TRUE(Load(target, "DataCenter", "state", &state));
+  ASSERT_TRUE(Load(target, "ModbusTCP", "links", &links));
+  ASSERT_EQ(state.connections().conns_size(), 2);
+  ASSERT_EQ(links.links_size(), 1);
+  EXPECT_EQ(state.connections().conns(0).conn_id(), 1u);
+  EXPECT_EQ(state.connections().conns(1).conn_id(), 20u);
+  EXPECT_EQ(links.links(0).conn_id(), 20u);
+  EXPECT_TRUE(links.links(0).pending_delete());
+  ASSERT_TRUE(store.Preview(incoming.payload, &plan, scope).ok());
+  EXPECT_TRUE(plan.changes.empty());
 }
 
 // 验证快照拒绝无法识别的 IEC104 通信模式，防止恢复后设备无法加载链路。
@@ -904,7 +1185,7 @@ TEST_F(SnapshotTest, RejectsInvalidPersistedMasksAndAcceptsOriginalPendingFormat
   task.set_identity_digest(detail::ReadIdentity(target));
   task.set_expected_digest(original.sha256);
   task.set_payload(desired.payload);
-  for (const auto mask : {0u, 4u, 8u, 15u}) {
+  for (const auto mask : {0u, 4u, 8u, 18u, 4097u, 8209u, 10241u, 16385u}) {
     task.set_scope_mask(mask);
     task.set_request_id("invalid-" + std::to_string(mask));
     detail::WriteRecord(target, detail::kPending, task);
@@ -978,6 +1259,44 @@ TEST_F(SnapshotTest, InterruptedRollbackKeepsItsScopeWithoutThePendingFile) {
   ASSERT_TRUE(store.RecoverPending().ok());
   Result("undo", "rolled_back", 2);
   EXPECT_EQ(Capture(target).payload, original.payload);
+}
+
+// 仅回退实际写入的 RTU 记录。中断后修改的未选业务、自启和未写入的共享目录不被覆盖。
+TEST_F(SnapshotTest, InterruptedPartialRestoreOnlyRollsBackItsOwnWrites) {
+  Mqtt(target, "before");
+  Mqtt(source, "restored");
+  SnapshotStore store(target);
+  const auto scope = RestoreScope::Selected(1 | 16);
+  ASSERT_TRUE(store.StageRestore(Capture(source).payload, Capture(target).sha256, scope, "rtu-undo").ok());
+  failDirectoryAfterFile = detail::Digest("rtu-undo") + ".result";
+  ASSERT_FALSE(store.RecoverPending().ok());
+  const auto journal = target / detail::kPrivateDirectory;
+  ASSERT_TRUE(fs::remove(journal / (detail::Digest("rtu-undo") + ".result")));
+  ASSERT_TRUE(fs::remove(journal / detail::kPending));
+  DataCenterProto::DataCenterState state;
+  state.set_schema_version(1);
+  auto *conn = state.mutable_connections()->add_conns();
+  conn->set_module_name("IEC104");
+  conn->set_conn_name("master");
+  conn->set_conn_id(32);
+  Save(target, "DataCenter", "state", state);
+  Save(target, "IEC104", "point_tables", IEC104Proto::PointTablesConfig{});
+  Write(target / "module_manager.jsonc", R"({"auto_start_modules":["IEC104"]})");
+  const auto expected = detail::ReadConfiguration(target).raw;
+  Mqtt(target, "third-value");
+  EXPECT_FALSE(store.RecoverPending().ok());
+  Result("rtu-undo", "rollback_failed", *scope.mask);
+  ModbusRTUProto::MqttConfig mqtt;
+  ASSERT_TRUE(Load(target, "ModbusRTU", "mqtt", &mqtt));
+  EXPECT_EQ(mqtt.host(), "third-value");
+  Mqtt(target, "restored");
+  ASSERT_TRUE(store.RecoverPending().ok());
+  Result("rtu-undo", "rolled_back", *scope.mask);
+  ASSERT_TRUE(Load(target, "ModbusRTU", "mqtt", &mqtt));
+  EXPECT_EQ(mqtt.host(), "before");
+  const auto after = detail::ReadConfiguration(target).raw;
+  for (const auto slot : {detail::State, detail::IecPoints, detail::Boot})
+    EXPECT_TRUE(detail::Equal(expected.parts(slot), after.parts(slot)));
 }
 
 // 验证多次暂存同一请求不会重复写入，已完成请求再次提交不得重放。
