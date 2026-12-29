@@ -53,6 +53,10 @@ class AccountLocked(Unauthorized):
 class AuthenticationUncertain(Unauthorized):
     reason = 'authentication_uncertain'
 
+    def __init__(self, detail='认证结果不确定'):
+        super().__init__(detail)
+        self.detail = detail
+
 
 class LicenseRequired(Unauthorized):
     reason = 'license_required'
@@ -64,6 +68,63 @@ class PasswordExpired(Unauthorized):
 
 class Busy(Exception):
     """检测到前台操作，留待下一轮。"""
+
+
+class _TransferInterrupted(ConnectionError):
+    """仅由收发套接字的代码产生，不能把本机文件错误当成装置断流。"""
+
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _fault_detail(error):
+    # 只返回预定义分类。第三方异常、解码失败的字节和登录时间均可能含敏感数据。
+    if isinstance(error, (_TransferInterrupted, AuthenticationUncertain)):
+        return error.detail
+    if isinstance(error, Busy):
+        return '维护避让'
+    if isinstance(error, Unauthorized):
+        return {
+            'tls_certificate_failed': '证书校验失败',
+            'tls_handshake_failed': 'TLS握手失败',
+            'credentials_rejected': '凭据被拒绝',
+            'account_locked': '账号锁定',
+            'license_required': '需要激活',
+            'password_expired': '密码过期',
+        }.get(error.reason, '认证结果不确定')
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return '通信超时'
+    if isinstance(error, (ConnectionError, ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+        return '连接中断'
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return '证书校验失败'
+    if isinstance(error, ssl.SSLError):
+        return 'TLS通信异常'
+    if isinstance(error, UnicodeError):
+        return '编码无效'
+    if isinstance(error, ValueError):
+        return '格式或内容校验失败'
+    return '系统读写异常'
+
+
+def _report_failure(role, stage, accepted, error, recoverable, started):
+    LOG.warning('纵密采集异常，角色=%s，阶段=%s，登录已确认=%s，原因=%s，处理=%s，耗时毫秒=%d',
+                '安全操作员' if role == 2 else '系统管理员', stage, '是' if accepted else '否',
+                _fault_detail(error), '等待下轮采集' if recoverable else '暂停自动认证',
+                (time.monotonic() - started) * 1000)
+
+
+@contextlib.contextmanager
+def _observe(role, stage, *, accepted=True):
+    """记录登录流程以外的失败。原始错误仍由采集服务按既有规则发布状态。"""
+    started = time.monotonic()
+    try:
+        yield
+    except (Unauthorized, OSError, ValueError) as failure:
+        protected = isinstance(failure, (Unauthorized, ssl.SSLCertVerificationError))
+        _report_failure(role, stage, accepted, failure, not protected, started)
+        raise
 
 
 def require(expression: bool) -> None:
@@ -375,15 +436,29 @@ class Reader:
             self.check(self.stream)
             self.next_check = time.monotonic() + 1
 
+    def _transfer(self, operation, argument):
+        try:
+            self.stream.settimeout(remaining(self.deadline))
+            return operation(argument)
+        except (TimeoutError, socket.timeout):
+            raise _TransferInterrupted('通信超时') from None
+        except (ssl.SSLEOFError, ssl.SSLZeroReturnError):
+            raise _TransferInterrupted('TLS连接中断') from None
+        except ConnectionResetError:
+            raise _TransferInterrupted('连接被重置') from None
+        except BrokenPipeError:
+            raise _TransferInterrupted('连接已断开') from None
+        except ConnectionError:
+            raise _TransferInterrupted('连接中断') from None
+
     def read(self, size):
         result = bytearray()
         while len(result) < size:
             if self.next_check is not None and time.monotonic() >= self.next_check:
                 self.yield_to_maintenance()
-            self.stream.settimeout(remaining(self.deadline))
-            chunk = self.stream.recv(size - len(result))
+            chunk = self._transfer(self.stream.recv, size - len(result))
             if not chunk:
-                raise ConnectionError('纵密应答已截断')
+                raise _TransferInterrupted('应答提前结束')
             result.extend(chunk)
         return bytes(result)
 
@@ -395,8 +470,33 @@ class Reader:
     def send(self, command, length, data):
         require(command in (12, 4, 5, 6))
         LOG.debug('发送纵密只读协议帧，命令=%d，长度=%d', command, 8 + len(data))
-        self.stream.settimeout(remaining(self.deadline))
-        self.stream.sendall(struct.pack('>ii', command, length) + data)
+        self._transfer(self.stream.sendall, struct.pack('>ii', command, length) + data)
+
+    def _read_login_reply(self):
+        command, reply = self.pair()
+        if command != 12:
+            raise AuthenticationUncertain('登录应答命令不符')
+        if reply == 0:
+            # 与上位机按相同边界识别拒绝和锁定。不记录原文，也不按装置秒数重试。
+            length = self.read(1)[0]
+            if length == 0:
+                raise CredentialsRejected()
+            if length > 127:
+                raise AuthenticationUncertain('锁定应答长度无效')
+            self.read(length)
+            raise AccountLocked()
+        if reply == 1:
+            raise LicenseRequired()
+        if reply != 17:
+            # 和上位机使用相同的已知结果分类，仅用于诊断，不切换登录方式。
+            detail = {-2: 'UKey不可用', -1: 'PIN被拒绝', -4: 'UKey尝试次数超限'}
+            raise AuthenticationUncertain(detail.get(reply, '未知登录结果'))
+        _, update, length = self.read(3)
+        if update not in (0, 2):
+            raise AuthenticationUncertain('登录标志无效')
+        if length != 14:
+            raise AuthenticationUncertain('登录时间长度无效')
+        return update, self.read(length)
 
     def login(self, account, role, gate):
         name = account['username'].encode('ascii')
@@ -408,49 +508,63 @@ class Reader:
         self.yield_to_maintenance()
         # 在登录结果确定前，断电或应答中断不能被当作一次可重试的让行。
         self.next_check = None
+        started = time.monotonic()
+        stage = '登录请求发送'
+        # 轮次截止时尚未发包，不留下需要人工核查的登录标记。
+        remaining(self.deadline)
         # 发包前落盘。认证拒绝、断电或应答不明确都保留标记，不能定时盲重试。
         accepted = False
         gate(True)
         try:
             self.send(12, len(name), data)
-            command, reply = self.pair()
-            require(command == 12)
-            if reply == 0:
-                # 与上位机按相同边界识别拒绝和锁定。不记录原文，也不按装置秒数重试。
-                length = self.read(1)[0]
-                if length == 0:
-                    raise CredentialsRejected()
-                require(length <= 127)
-                self.read(length)
-                raise AccountLocked()
-            if reply == 1:
-                raise LicenseRequired()
-            require(reply == 17)
-            _, update, length = self.read(3)
-            require(update in (0, 2) and length == 14)
-            value = self.read(length).decode('ascii')
-            require(value.isdigit())
-            datetime.datetime.strptime(value, '%Y%m%d%H%M%S')
+            stage = '登录应答读取'
+            update, timestamp = self._read_login_reply()
+            stage = '登录应答校验'
+            try:
+                require(timestamp.isdigit())
+                datetime.datetime.strptime(timestamp.decode('ascii'), '%Y%m%d%H%M%S')
+            except ValueError:
+                raise AuthenticationUncertain('登录时间无效') from None
             if update == 2:
                 raise PasswordExpired()
             accepted = True
-            validate_accounts(self.download('account.txt'), account['username'], role)
-            version, newline, _ = self.download('version.txt').decode('utf-8').partition('\n')
+            # 先核对已经收齐的身份资料，不能让回执断流掩盖角色错误。
+            stage = '账号资料下载'
+            accounts = self._download_body('account.txt')
+            stage = '账号资料校验'
+            validate_accounts(accounts, account['username'], role)
+            stage = '账号资料回执'
+            self.send(6, 0, b'')
+            stage = '版本资料下载'
+            raw_version = self._download_body('version.txt')
+            stage = '版本资料校验'
+            version, newline, _ = raw_version.decode('utf-8').partition('\n')
             version = version.rstrip('\r')
             require(newline and 0 < len(version) <= 128 and re.fullmatch(r'[ -~]+', version))
             require(version.replace('wireless', '').strip())
-        except Busy as failure:
-            # 只有已明确接受登录后的维护避让可以解除本次认证保护。
-            if not accepted:
-                raise AuthenticationUncertain() from failure
-            gate(False)
-            raise
-        except (OSError, ValueError) as failure:
-            raise AuthenticationUncertain() from failure
+            stage = '版本资料回执'
+            self.send(6, 0, b'')
+        except (Busy, Unauthorized, OSError, ValueError) as failure:
+            # 只在本轮完整确认该角色登录后放行明确的断流或维护避让。
+            # 不重发、不换角色。由现有定时器在下一轮重新执行所有前置检查。
+            recoverable = accepted and isinstance(failure, (Busy, _TransferInterrupted))
+            if recoverable:
+                gate(False)
+            if isinstance(failure, AuthenticationUncertain):
+                stage = '登录应答校验'
+            _report_failure(role, stage, accepted, failure, recoverable, started)
+            if recoverable or isinstance(failure, (Unauthorized, ssl.SSLCertVerificationError)):
+                raise
+            raise AuthenticationUncertain() from None
         self.allowed = set(TABLE_FILES.values()) if role == 2 else {'certlist.txt'}
         gate(False)
 
     def download(self, path):
+        body = self._download_body(path)
+        self.send(6, 0, b'')
+        return body
+
+    def _download_body(self, path):
         require(path in self.allowed)
         self.yield_to_maintenance()
         base = path.rsplit('/', 1)[-1].encode('ascii')
@@ -470,38 +584,48 @@ class Reader:
             if command == 6:
                 require(0 <= count <= limit and (path != 'version.txt' or count > 0))
                 require(data or path in TABLE_FILES.values() or path == 'certlist.txt')
-                self.send(6, 0, b'')
                 return bytes(data)
             require(command == 5 and (1 if login else 0) <= count <= 1452 and len(data) + count <= limit)
             data.extend(self.read(count))
 
 
+@contextlib.contextmanager
+def _session(config, context, deadline, gate, check, role):
+    check()
+    with contextlib.ExitStack() as stack:
+        with _observe(role, '管理连接', accepted=False):
+            channel = stack.enter_context(connection(config['tls'], context, deadline, check))
+        reader = Reader(channel, deadline, check)
+        reader.login(config['operator' if role == 2 else 'administrator'], role, gate)
+        yield reader
+
+
 def collect(config, context, gate, check):
     deadline = time.monotonic() + 75
-    check()
-    with connection(config['tls'], context, deadline, check) as channel:
-        operator = Reader(channel, deadline, check)
-        operator.login(config['operator'], 2, gate)
-        tables = {kind: operator.download(filename) for kind, filename in TABLE_FILES.items()}
+    with _session(config, context, deadline, gate, check, 2) as operator:
+        with _observe(2, '业务表读取'):
+            tables = {kind: operator.download(filename) for kind, filename in TABLE_FILES.items()}
         # 原协议没有原子导出命令，复读比对，避免一轮中跨越人工配置变更。
-        for key, filename in TABLE_FILES.items():
-            require(tables[key] == operator.download(filename))
-    check()
-    with connection(config['tls'], context, deadline, check) as channel:
-        administrator = Reader(channel, deadline, check)
-        administrator.login(config['administrator'], 1, gate)
-        directory = administrator.download('certlist.txt')
-        paths = catalog(directory)
-        validate_tables(tables, paths.keys())
-        administrator.allowed.update(paths.values())
-        certificates = {}
-        total = sum(len(raw) for raw in tables.values())
-        for name, path in sorted(paths.items()):
-            raw = administrator.download(path)
-            total += len(raw)
-            require(total <= 24 * 1024 * 1024)
-            validate_certificate(raw)
-            certificates[name] = raw
-        require(directory == administrator.download('certlist.txt'))
+        with _observe(2, '业务表复核'):
+            for key, filename in TABLE_FILES.items():
+                require(tables[key] == operator.download(filename))
+    with _session(config, context, deadline, gate, check, 1) as administrator:
+        with _observe(1, '证书目录读取'):
+            directory = administrator.download('certlist.txt')
+            paths = catalog(directory)
+        with _observe(1, '业务表与证书关联校验'):
+            validate_tables(tables, paths.keys())
+        with _observe(1, '证书读取'):
+            administrator.allowed.update(paths.values())
+            certificates = {}
+            total = sum(len(raw) for raw in tables.values())
+            for name, path in sorted(paths.items()):
+                raw = administrator.download(path)
+                total += len(raw)
+                require(total <= 24 * 1024 * 1024)
+                validate_certificate(raw)
+                certificates[name] = raw
+        with _observe(1, '证书目录复核'):
+            require(directory == administrator.download('certlist.txt'))
     LOG.info('纵密配置只读采集完成，业务表=%d，加密网关证书=%d', len(tables), len(certificates))
     return tables, certificates

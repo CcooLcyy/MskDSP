@@ -62,17 +62,21 @@ def transfer(name, data):
     return frame(4, 1, bytes([len(response)]) + response) + blocks + frame(6, 1)
 
 
-def auth(role, role_override=None, expired=False):
+def auth_reply(expired=False):
+    return frame(12, 17, bytes((0, 2 if expired else 0, 14)) + b'20241223123456')
+
+
+def auth(role, role_override=None, expired=False, version=b'V1.0\n'):
     account = f'fixture{role},{role_override or role},fixture,0,0,0,0,0,\n'.encode()
-    return (frame(12, 17, bytes((0, 2 if expired else 0, 14)) + b'20241223123456')
-            + transfer('account.txt', account) + transfer('version.txt', b'V1.0\n'))
+    return auth_reply(expired) + transfer('account.txt', account) + transfer('version.txt', version)
 
 
 class Channel:
     """每次只交付三个字节，模拟 TLS 拆包。"""
 
-    def __init__(self, source):
+    def __init__(self, source, disconnect=None):
         self.source = bytearray(source)
+        self.disconnect = disconnect
         self.sent = []
 
     def settimeout(self, value):
@@ -80,6 +84,8 @@ class Channel:
             raise AssertionError('超时参数必须为正数')
 
     def recv(self, count):
+        if not self.source and self.disconnect is not None:
+            raise self.disconnect
         n = min(3, count)
         data = bytes(self.source[:n])
         del self.source[:n]
@@ -93,6 +99,23 @@ class Channel:
 
     def __exit__(self, *errors):
         pass
+
+
+def empty_sessions():
+    tables = b''.join(transfer(name, b'') for name in SOURCES.values())
+    return [Channel(auth(2) + tables * 2), Channel(auth(1) + transfer('certlist.txt', b'') * 2)]
+
+
+def broken_ack(source):
+    channel = Channel(source)
+
+    def send(packet):
+        channel.sent.append(packet)
+        if packet == frame(6, 0):
+            raise BrokenPipeError('内部敏感测试文字')
+
+    channel.sendall = send
+    return channel
 
 
 class ProtocolTest(unittest.TestCase):
@@ -352,6 +375,14 @@ class ProtocolTest(unittest.TestCase):
         gate.assert_called_once_with(True)
         connect.assert_called_once()
 
+    def test_expired_deadline_before_login_leaves_no_authentication_guard(self):
+        channel = Channel(b'')
+        gate = mock.Mock()
+        with self.assertRaises(TimeoutError):
+            protocol.Reader(channel, time.monotonic() - 1).login(CREDENTIALS['operator'], 2, gate)
+        gate.assert_not_called()
+        self.assertFalse(channel.sent)
+
     def test_long_download_rechecks_activity_without_waiting_for_next_file(self):
         channel = Channel(transfer('ip.txt', b'x' * 180))
         check = mock.Mock(side_effect=[None, host.Busy()])
@@ -384,9 +415,7 @@ class ProtocolTest(unittest.TestCase):
             self.assertNotIn(b'device.csr', b''.join(channel.sent))
 
     def test_empty_tables_and_empty_catalog_are_complete(self):
-        tables = b''.join(transfer(name, b'') for name in SOURCES.values())
-        channels = [Channel(auth(2) + tables * 2), Channel(auth(1) + transfer('certlist.txt', b'') * 2)]
-        with mock.patch.object(protocol, 'connection', side_effect=channels):
+        with mock.patch.object(protocol, 'connection', side_effect=empty_sessions()):
             data, certificates = protocol.collect(self.authorization, object(), mock.Mock(), mock.Mock())
         self.assertEqual(data, dict.fromkeys(SOURCES, b''))
         self.assertEqual(certificates, {})
@@ -466,8 +495,10 @@ class ProtocolTest(unittest.TestCase):
     def test_changed_between_reads_never_becomes_complete(self):
         before = b''.join(transfer(filename, TABLES[kind]) for kind, filename in SOURCES.items())
         first = Channel(auth(2) + before + transfer('ip.txt', b'changed'))
-        with mock.patch.object(protocol, 'connection', return_value=first), self.assertRaises(ValueError):
+        with mock.patch.object(protocol, 'connection', return_value=first), \
+                self.assertLogs(level='WARNING') as logs, self.assertRaises(ValueError):
             protocol.collect(self.authorization, object(), mock.Mock(), mock.Mock())
+        self.assertIn('阶段=业务表复核', ''.join(logs.output))
 
 
 class HostTest(unittest.TestCase):
@@ -1410,6 +1441,119 @@ class HostTest(unittest.TestCase):
                 connect.assert_called_once()
                 self.assertEqual([struct.unpack('>i', packet[:4])[0] for packet in channel.sent], [12])
 
+    def assert_collection_warning(self, logs, role, stage, confirmed, action, reason):
+        label = '安全操作员' if role == 2 else '系统管理员'
+        warnings = [record.getMessage() for record in logs.records
+                    if record.levelname == 'WARNING' and f'角色={label}' in record.getMessage()
+                    and f'阶段={stage}' in record.getMessage()]
+        self.assertEqual(len(warnings), 1, logs.output)
+        self.assertIn('登录已确认=' + ('是' if confirmed else '否'), warnings[0])
+        self.assertIn('处理=' + action, warnings[0])
+        self.assertIn('原因=' + reason, warnings[0])
+        self.assertRegex(warnings[0], r'耗时毫秒=\d+')
+        output = ''.join(logs.output)
+        self.assertNotRegex(output, r'[a-fA-F0-9]{64}')
+        for secret in ('内部敏感测试文字', 'private-material', '20241223123456', 'fixture1', 'fixture2',
+                       'operator-fixture', 'admin-fixture', 'primary.pem'):
+            self.assertNotIn(secret, output)
+        self.assertNotIn(stage, self.output.read_text())
+
+    def test_interrupted_login_download_waits_for_next_full_collection(self):
+        self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
+        with mock.patch.object(protocol, 'tls_context'), \
+                mock.patch.object(protocol, 'connection', side_effect=empty_sessions()):
+            self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+        for role in (2, 1):
+            # 应答最后一字节已到达。第二个角色断流时，第一份业务表也不能单独发布。
+            partial = auth_reply() + transfer('account.txt', b'private-material')[:-1]
+            for stage, detail, failed in (
+                    ('账号资料下载', '应答提前结束', Channel(auth_reply())),
+                    ('账号资料下载', '连接被重置', Channel(partial, ConnectionResetError('内部敏感测试文字'))),
+                    ('账号资料下载', 'TLS连接中断', Channel(partial, ssl.SSLEOFError('内部敏感测试文字'))),
+                    ('账号资料回执', '连接已断开', broken_ack(auth(role))),
+                    ('版本资料下载', '通信超时', Channel(auth(role)[:-1], TimeoutError('内部敏感测试文字'))),
+                    ('版本资料下载', '连接已断开', Channel(auth(role)[:-1], BrokenPipeError('内部敏感测试文字')))):
+                attempt = ([empty_sessions()[0]] if role == 1 else []) + [failed]
+                retry = empty_sessions()
+                previous = self.good.read_bytes()
+                with self.subTest(role=role, stage=stage, fault=type(failed.disconnect).__name__), \
+                        mock.patch.object(protocol, 'tls_context'), \
+                        mock.patch.object(protocol, 'connection', side_effect=attempt + retry) as connect:
+                    with self.assertLogs(level='DEBUG') as logs:
+                        result = service.collect_once(self.host)
+                    self.assertEqual(result['device_state'], 'unavailable')
+                    self.assertEqual(result['addresses'], ADDRESSES)
+                    self.assertEqual((result['tables'], result['certificates']), ({}, []))
+                    self.assertEqual(json.loads(self.output.read_text()), result)
+                    self.assertEqual(self.good.read_bytes(), previous)
+                    self.assertFalse(self.host.blocked.exists())
+                    self.assertEqual(connect.call_count, len(attempt))
+                    self.assert_collection_warning(logs, role, stage, True, '等待下轮采集', detail)
+                    self.assertEqual(service.collect_once(self.host)['device_state'], 'ready')
+                    self.assertEqual(connect.call_count, len(attempt) + 2)
+                    for session in attempt + retry:
+                        self.assertEqual(sum(packet[:4] == b'\0\0\0\x0c' for packet in session.sent), 1)
+
+    def test_unconfirmed_reply_or_invalid_login_material_keeps_authentication_guard(self):
+        for role in (2, 1):
+            interrupted = Channel(b'')
+            interrupted.sendall = mock.Mock(side_effect=BrokenPipeError('内部敏感测试文字'))
+            for stage, confirmed, detail, failed in (
+                    ('登录请求发送', False, '连接已断开', interrupted),
+                    ('登录应答读取', False, '应答提前结束', Channel(auth_reply()[:-1])),
+                    ('登录应答校验', False, '登录应答命令不符', Channel(frame(4, 17))),
+                    ('登录应答校验', False, '未知登录结果', Channel(frame(12, 77))),
+                    ('登录应答校验', False, 'UKey不可用', Channel(frame(12, -2))),
+                    ('登录应答校验', False, 'PIN被拒绝', Channel(frame(12, -1))),
+                    ('登录应答校验', False, 'UKey尝试次数超限', Channel(frame(12, -4))),
+                    ('登录应答校验', False, '登录标志无效', Channel(frame(12, 17, bytes((0, 3, 14))))),
+                    ('登录应答校验', False, '登录时间长度无效', Channel(frame(12, 17, bytes((0, 0, 9))))),
+                    ('登录应答校验', False, '登录时间无效', Channel(auth_reply()[:-14] + b'20241323123456')),
+                    ('账号资料校验', True, '格式或内容校验失败', broken_ack(auth(role, role_override=3 - role))),
+                    ('版本资料校验', True, '格式或内容校验失败', Channel(auth(role, version=b'private-material'))),
+                    ('账号资料下载', True, '格式或内容校验失败', Channel(auth_reply() + frame(4, 2))),
+                    ('账号资料下载', True, '系统读写异常', Channel(auth_reply(), OSError(errno.EIO, '内部敏感测试文字'))),
+                    ('账号资料下载', True, 'TLS通信异常', Channel(auth_reply(), ssl.SSLError('内部敏感测试文字'))),
+                    ('账号资料下载', True, '证书校验失败', Channel(auth_reply(), ssl.SSLCertVerificationError('内部敏感测试文字')))):
+                self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
+                attempt = ([empty_sessions()[0]] if role == 1 else []) + [failed]
+                with self.subTest(role=role, stage=stage, fault=detail), \
+                        mock.patch.object(protocol, 'tls_context'), \
+                        mock.patch.object(protocol, 'connection', side_effect=attempt) as connect:
+                    with self.assertLogs(level='DEBUG') as logs:
+                        result = service.collect_once(self.host)
+                    self.assertEqual(result['device_state'], 'unauthorized')
+                    self.assertTrue(self.host.blocked.exists())
+                    if not confirmed:
+                        self.assertEqual(self.host.block_reason(), 'authentication_uncertain')
+                    self.assert_collection_warning(logs, role, stage, confirmed, '暂停自动认证', detail)
+                    self.assertEqual(service.collect_once(self.host)['device_state'], 'unauthorized')
+                    self.assertEqual(connect.call_count, len(attempt))
+                    if failed is interrupted:
+                        interrupted.sendall.assert_called_once()
+                    self.assertNotIn(b'ip.txt', b''.join(failed.sent))
+                    self.assertNotIn(b'certlist.txt', b''.join(failed.sent))
+
+    def test_connection_and_business_download_diagnostics_do_not_publish_partial_data(self):
+        self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
+        for role, stage, failed in (
+                (2, '管理连接', TimeoutError('内部敏感测试文字')),
+                (2, '业务表读取', Channel(auth(2))),
+                (1, '证书目录读取', Channel(auth(1))),
+                (1, '证书读取', Channel(auth(1) + transfer('certlist.txt', CATALOG)))):
+            sessions = ([empty_sessions()[0]] if role == 1 else []) + [failed]
+            with self.subTest(stage=stage), mock.patch.object(protocol, 'tls_context'), \
+                    mock.patch.object(protocol, 'connection', side_effect=sessions) as connect, \
+                    self.assertLogs(level='DEBUG') as logs:
+                current = service.collect_once(self.host)
+                self.assertEqual(current['device_state'], 'unavailable')
+                self.assertEqual((current['tables'], current['certificates']), ({}, []))
+                self.assertFalse(self.host.blocked.exists())
+                self.assertEqual(connect.call_count, len(sessions))
+            connected = isinstance(failed, Channel)
+            self.assert_collection_warning(logs, role, stage, connected, '等待下轮采集',
+                                           '应答提前结束' if connected else '通信超时')
+
     def test_failed_tls_verification_is_not_retried_on_next_scheduled_collection(self):
         for failure, reason in ((protocol.Unauthorized(), 'authentication_failed'),
                                 (protocol.HandshakeFailed(), 'tls_handshake_failed'),
@@ -1636,8 +1780,7 @@ class HostTest(unittest.TestCase):
 
     def test_exclusive_lock_covers_both_connections_and_releases_after_close(self):
         self.authorize({'version': 1, **CREDENTIALS, 'tls': {}})
-        tables = b''.join(transfer(name, b'') for name in SOURCES.values())
-        sessions = iter([Channel(auth(2) + tables * 2), Channel(auth(1) + transfer('certlist.txt', b'') * 2)])
+        sessions = iter(empty_sessions())
         lock = self.conf / '.vertical-maintenance.lock'
         intent = self.conf / '.vertical-maintenance.intent'
         observed = []
