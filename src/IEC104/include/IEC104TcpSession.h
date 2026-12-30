@@ -143,8 +143,8 @@ private:
   uint16_t sendAckedSeq_ = 0;
   uint16_t recvSeqExpected_ = 0;
   size_t sendUnacked_ = 0;
-  // 仅在本次数据传输中生效，累计确认推进前只允许忽略一次越界 S 帧。
-  bool ignoredOutOfRangeSFrame_ = false;
+  // 同一轮只允许首次越界触发自动切换，兼容模式可持续忽略，直至真实累计确认推进。
+  uint64_t ignoredSFramesSinceAck_ = 0;
   size_t recvSinceLastAck_ = 0;
   bool dataTransferActive_ = false;
   // 仅为跨线程查询与周期发送门控提供原子镜像，其余会话状态仍由 io_ 线程维护。
@@ -297,7 +297,7 @@ private:
   static FrameType frameType(const std::vector<uint8_t>& apdu);
   static Apci parseApci(const IEC104Proto::APCIParameters& in);
 
-  void handleAck(uint16_t remoteAckSeq, bool canRestoreTolerance);
+  void handleAck(uint16_t remoteAckSeq, bool validControl);
   void setDataTransferActive(bool active, const char* reason);
   bool isMasterStation() const;
   void sendAutoInterrogation(uint8_t qoi);

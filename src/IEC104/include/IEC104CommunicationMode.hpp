@@ -27,7 +27,7 @@ public:
     if (retired_) {
       return previous;
     }
-    // 人工切回原配置也必须立即退出自动兼容。切换不补回越界 S 帧的容错机会。
+    // 人工切回原配置也必须立即退出自动兼容。本轮连续越界记录由会话保留。
     configured_ = mode;
     if (status_.has_active_mode()) {
       if (status_.active_mode() == IEC104Proto::COMMUNICATION_MODE_COMPATIBLE && mode != status_.active_mode()) {
@@ -83,14 +83,17 @@ private:
     }
   }
 
-  // 调用方已确定本次异常可以容错。切换和计数一次完成，迟到的旧会话不能污染新会话。
-  std::optional<CompatibilityUse> useCompatibility(uint64_t generation, const char *reason) {
+  // 在同一把锁内校验实际模式、切换并计次。连续越界期间尊重人工切回标准的选择。
+  std::optional<CompatibilityUse> useCompatibility(uint64_t generation, const char *reason, bool allowAutoSwitch) {
     std::lock_guard lock(mu_);
     if (retired_ || generation != generation_ || !status_.has_active_mode()) {
       return std::nullopt;
     }
     const bool switched = status_.active_mode() == IEC104Proto::COMMUNICATION_MODE_STANDARD;
     if (switched) {
+      if (!allowAutoSwitch) {
+        return std::nullopt;
+      }
       status_.set_active_mode(IEC104Proto::COMMUNICATION_MODE_COMPATIBLE);
       status_.set_automatic(true);
       status_.set_last_auto_switch_unix_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
