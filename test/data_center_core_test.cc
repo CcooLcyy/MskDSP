@@ -346,6 +346,40 @@ TEST_P(AgcPowerRoutingTest, AmbiguousAndUnrelatedRoutesKeepOrdinaryValues) {
   }
 }
 
+// 独立回显上送到 104，原命令仍一对一写入且写后反馈仍返回相同成员。
+TEST_P(AgcPowerRoutingTest, MemberEchoToIec104PreservesDispatchAndLinkedFeedback) {
+  Publish(Command());
+  ASSERT_EQ(updates.size(), 1u);
+  ASSERT_TRUE(updates.front().has_agc_dispatch());
+  const auto revision = updates.front().agc_dispatch().route_revision();
+  DataCenterProto::UpsertRoutesRequest add;
+  *add.add_routes() = MakeRoute(1, "AGC单机命令回显/成员设点", 4, "调度命令返回值");
+  ASSERT_TRUE(core.UpsertRoutes(add).ok());
+
+  Publish(Command());
+  ASSERT_EQ(updates.size(), 1u);
+  EXPECT_EQ(updates.front().dst_conn_id(), 2u);
+  ASSERT_TRUE(updates.front().has_agc_dispatch());
+  EXPECT_EQ(updates.front().agc_dispatch().route_revision(), revision);
+  auto echo = Command();
+  echo.set_tag("AGC单机命令回显/成员设点");
+  echo.clear_agc_dispatch();
+  Publish(echo);
+  ASSERT_EQ(updates.size(), 1u);
+  EXPECT_EQ(updates.front().dst_conn_id(), 4u);
+  EXPECT_EQ(updates.front().dst_tag(), "调度命令返回值");
+  EXPECT_EQ(updates.front().value().decimal_value(), "42.5");
+  EXPECT_FALSE(updates.front().has_agc_dispatch());
+  EXPECT_FALSE(updates.front().has_agc_feedback());
+
+  Publish(Feedback(revision));
+  ASSERT_EQ(updates.size(), 2u);
+  for (const auto &update : updates) {
+    EXPECT_EQ(update.has_agc_feedback(), update.dst_conn_id() == 1);
+    if (update.has_agc_feedback()) EXPECT_EQ(update.agc_feedback().token(), "批次甲");
+  }
+}
+
 // 验证：新控制组和设备复用旧编号、点名及路由方向时，历史命令和反馈不转移给新连接。
 TEST_P(AgcPowerRoutingTest, ReusedConnectionIdsDoNotInheritAFormerPair) {
   auto connections = core.DumpConnectionsConfig();

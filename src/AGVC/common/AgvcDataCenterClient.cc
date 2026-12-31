@@ -1,5 +1,6 @@
 #include "AgvcDataCenterClient.h"
 
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <utility>
@@ -185,6 +186,15 @@ grpc::Status DataCenterClient::PublishDecimal(
   DataCenterProto::PointValue pointValue;
   pointValue.set_decimal_value(decimal->ToFixedString());
   return PublishValue(connId, tag, pointValue, quality, tsMs, dispatch);
+}
+
+grpc::Status DataCenterClient::PublishCommandEchoes(const DataCenterProto::BatchPublishRequest& request) {
+  if (request.points().empty()) return grpc::Status::OK;
+  auto stub = getStub();
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(100));
+  DataCenterProto::Empty response;
+  return stub->BatchPublish(&context, request, &response);
 }
 
 grpc::Status DataCenterClient::GetLatest(

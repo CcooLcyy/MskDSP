@@ -88,6 +88,8 @@ private:
 
     // 由配置派生的缓存 tags（供订阅线程使用）。
     std::string cmdTag;
+    // 按成员索引缓存的只读输出，不加入控制组订阅。
+    std::vector<std::string> memberCommandEchoTags;
     std::unordered_map<std::string, std::vector<size_t>> memberIndexesByMeasTag;
     std::unordered_map<std::string, std::vector<size_t>> memberIndexesByCommunicationTag;
     struct MemberMaintenanceRuntime {
@@ -224,6 +226,7 @@ private:
 
   static bool pointValueToDecimal(const DataCenterProto::PointValue &v, Decimal *out);
 
+  static std::unordered_set<std::string> collectConfiguredTags(const AGCProto::GroupConfig &config);
   static std::unordered_set<std::string> collectAllTags(const AGCProto::GroupConfig &config);
   static void rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets = true);
 

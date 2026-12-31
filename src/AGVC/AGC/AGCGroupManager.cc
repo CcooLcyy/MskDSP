@@ -502,6 +502,21 @@ grpc::Status GroupManager::UpsertGroup(const AGCProto::UpsertGroupRequest &reque
         return makePreconditionFailed("控制组处于待删除状态");
       }
 
+      // 数据总线按标签名保留路由，旧写点若直接变成回显，可能继续向设备写入。
+      const auto conflict = [](const auto &echoes, const AGCProto::GroupConfig &other) -> std::string {
+        const auto configured = collectConfiguredTags(other);
+        for (const auto &tag : echoes) {
+          if (!tag.empty() && configured.contains(tag)) return tag;
+        }
+        return {};
+      };
+      auto reused = conflict(it->second.memberCommandEchoTags, request.config());
+      if (reused.empty()) reused = conflict(MemberCommandEchoTags(request.config()), it->second.config);
+      if (!reused.empty()) {
+        LOG_WARNING("AGC 控制组更新存在回显与业务标签复用，组名={}，标签={}", groupName, reused);
+        return makePreconditionFailed(std::format("标签「{}」不能直接在业务点和单机命令回显之间切换，请先移除原标签再配置", reused));
+      }
+
       it->second.config = request.config();
       rebuildTagCache(&it->second);
       it->second.controlProfile = makeDefaultControlProfileLocked(it->second);
@@ -1499,7 +1514,7 @@ bool GroupManager::pointValueToDecimal(const DataCenterProto::PointValue &v, Dec
   }
 }
 
-std::unordered_set<std::string> GroupManager::collectAllTags(const AGCProto::GroupConfig &config) {
+std::unordered_set<std::string> GroupManager::collectConfiguredTags(const AGCProto::GroupConfig &config) {
   std::unordered_set<std::string> tags;
   for (const auto &point : DefaultPointDefinitions()) {
     tags.emplace(point.tag);
@@ -1544,11 +1559,27 @@ std::unordered_set<std::string> GroupManager::collectAllTags(const AGCProto::Gro
   return tags;
 }
 
+std::unordered_set<std::string> GroupManager::collectAllTags(const AGCProto::GroupConfig &config) {
+  auto tags = collectConfiguredTags(config);
+  const auto echoes = MemberCommandEchoTags(config);
+  for (size_t i = 0; i < echoes.size(); ++i) {
+    const auto &member = config.members(static_cast<int>(i));
+    if (!echoes[i].empty()) {
+      tags.emplace(echoes[i]);
+    } else if (member.controllable()) {
+      LOG_WARNING("AGC 跳过单机命令回显，设点不唯一或回显标签已被占用: 组名={}, 成员={}, 设点={}",
+                  config.group_name(), member.member_name(), member.p_set().signal().tag());
+    }
+  }
+  return tags;
+}
+
 void GroupManager::rebuildTagCache(GroupRuntime *g, bool resetPublishedTargets) {
   if (g == nullptr) {
     return;
   }
   g->cmdTag.clear();
+  g->memberCommandEchoTags = MemberCommandEchoTags(g->config);
   g->memberIndexesByMeasTag.clear();
   g->memberIndexesByCommunicationTag.clear();
   g->maintenanceInputByTag.clear();
@@ -2396,6 +2427,7 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     return true;
   }
 
+  DataCenterProto::BatchPublishRequest echoes;
   for (size_t i = 0; i < memberCount && i < memberPublish.size() && i < memberPublishKw.size(); ++i) {
     if (!memberPublish[i]) {
       continue;
@@ -2409,6 +2441,7 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
     bool shouldPublish = false;
     bool refreshPublish = false;
     bool uniqueMeasurement = false;
+    std::string echoTag;
     const bool delta = member.p_set().mode() == AGCProto::VALUE_MODE_DELTA;
     Decimal publishKw = memberPublishKw[i];
     PowerObservation observation;
@@ -2416,14 +2449,17 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
       std::lock_guard<std::mutex> lock(mu_);
       auto it = groupsByName_.find(groupName);
       if (it == groupsByName_.end() || it->second.state != AGCProto::GROUP_STATE_RUNNING ||
-          !it->second.functionEnabled || it->second.controlRevision != expectedRevision) {
+          !it->second.functionEnabled || it->second.connId != connId) {
         LOG_DEBUG("AGC 中止发布过期成员设点: group_name={}, revision={}, trigger={}", groupName, expectedRevision, trigger);
         return false;
       }
 
       auto &runtime = it->second;
-      if (refreshMemberAvailabilityLocked(&runtime)) {
-        return false;
+      if (runtime.controlRevision != expectedRevision || refreshMemberAvailabilityLocked(&runtime)) {
+        // 本线程和并发限值刷新均可发现成员过期。停止余下控制写，但保留本轮已发出的命令回显。
+        if (runtime.state != AGCProto::GROUP_STATE_RUNNING) return false;
+        allSucceeded = false;
+        break;
       }
       if ((!runtime.memberAvailable.empty() && !runtime.memberAvailable[i]) ||
           isMemberMaintenanceBlocked(runtime, i)) continue;
@@ -2447,6 +2483,7 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
                        now - runtime.lastMemberSetpointPublishedAt[i] >= refreshInterval;
       shouldPublish = valueChanged || refreshPublish;
       if (shouldPublish) {
+        if (i < runtime.memberCommandEchoTags.size()) echoTag = runtime.memberCommandEchoTags[i];
         const auto measurement = runtime.memberIndexesByMeasTag.find(member.p_meas().tag());
         uniqueMeasurement = measurement != runtime.memberIndexesByMeasTag.end() && measurement->second.size() == 1;
       }
@@ -2534,20 +2571,29 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
         if (delta) target->set_absolute_target_kw_decimal(memberTargetKw[i].ToFixedString());
       }
     }
+    const auto value = publishKw.ToFixedString();
     observation.sentAtMs = measurementNowMs();
-    auto status = dataCenter_.PublishDecimal(connId, tag, publishKw.ToFixedString(), quality, 0, &dispatch);
+    auto status = dataCenter_.PublishDecimal(connId, tag, value, quality, observation.sentAtMs, &dispatch);
     if (!status.ok()) {
       allSucceeded = false;
       LOG_ERROR("AGC 发布成员设点失败: group_name={}, member_name={}, tag={}, value_kw={}, trigger={}, 原因={}",
                 groupName,
                 member.member_name(),
                 tag,
-                publishKw.ToFixedString(),
+                value,
                 trigger,
                 status.error_message());
       continue;
     }
     const auto publishedAt = std::chrono::steady_clock::now();
+    if (!echoTag.empty()) {
+      auto *echo = echoes.add_points();
+      echo->set_conn_id(connId);
+      echo->set_tag(std::move(echoTag));
+      echo->mutable_value()->set_decimal_value(value);
+      echo->set_quality(quality);
+      echo->set_ts_ms(observation.sentAtMs);
+    }
 
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -2590,17 +2636,26 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
               groupName,
               member.member_name(),
               tag,
-              publishKw.ToFixedString(),
+              value,
               trigger,
               refreshPublish,
               refreshInterval.count(),
               dispatch.token());
   }
 
-  if (publishedCount != 0) {
+  const auto recordFeedback = [&] {
     std::lock_guard lock(mu_);
     const auto it = groupsByName_.find(groupName);
-    if (it == groupsByName_.end() || it->second.controlRevision != expectedRevision) return false;
+    if (it == groupsByName_.end() || it->second.state != AGCProto::GROUP_STATE_RUNNING ||
+        !it->second.functionEnabled || it->second.connId != connId) {
+      echoes.Clear();
+      allSucceeded = false;
+      return;
+    }
+    if (it->second.controlRevision != expectedRevision) {
+      allSucceeded = false;
+      return;
+    }
     nextRound.startedAt = std::chrono::steady_clock::now();
     nextRound.incomplete = !allSucceeded;
     if (!feedbackAdjustment) {
@@ -2634,6 +2689,17 @@ bool GroupManager::publishMemberSetpoints(const std::string &groupName,
              groupName, roundId, publishedCount, allSucceeded, trigger,
              std::chrono::duration_cast<std::chrono::milliseconds>(nextRound.startedAt - commandNow).count());
     it->second.powerFeedback = std::move(nextRound);
+  };
+  if (publishedCount != 0) recordFeedback();
+  // 调用方持有本组输出锁，停止和换配置须等待本轮结束。控制写及反馈登记完成后再批量发布回显。
+  if (!echoes.points().empty()) {
+    const auto status = dataCenter_.PublishCommandEchoes(echoes);
+    if (!status.ok()) {
+      LOG_WARNING("AGC 单机命令回显发布未确认，保留原控制结果: 组名={}, 轮次={}, 回显数={}, 原因={}",
+                  groupName, roundId, echoes.points_size(), status.error_message());
+    } else {
+      LOG_DEBUG("AGC 已发布单机命令回显: 组名={}, 轮次={}, 回显数={}", groupName, roundId, echoes.points_size());
+    }
   }
   if (skippedCount > 0) {
     LOG_DEBUG("AGC 已跳过未变化成员设点: group_name={}, revision={}, 跳过数={}, 发布数={}, trigger={}",

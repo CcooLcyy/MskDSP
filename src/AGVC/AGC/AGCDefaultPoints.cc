@@ -1,6 +1,8 @@
 #include "AGCDefaultPoints.h"
 
 #include <array>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace AGC {
 namespace {
@@ -95,6 +97,35 @@ void FillDefaultPointInfos(google::protobuf::RepeatedPtrField<AGCProto::DefaultP
     info->set_name(point.name.data(), static_cast<int>(point.name.size()));
     info->set_description(point.description.data(), static_cast<int>(point.description.size()));
   }
+}
+
+std::vector<std::string> MemberCommandEchoTags(const AGCProto::GroupConfig &config) {
+  // 连未启用的基准标签也保留给原配置，避免切换模式时复用同一业务名称。
+  std::unordered_set<std::string_view> occupied{
+      config.p_cmd().signal().tag(), config.p_cmd().base_tag(), config.outputs().p_total_meas().tag(),
+      config.outputs().p_total_target().tag(), config.outputs().p_total_error().tag()};
+  for (const auto &point : DefaultPointDefinitions()) occupied.emplace(point.tag);
+  std::unordered_map<std::string_view, size_t> setpointCounts;
+  for (const auto &member : config.members()) {
+    ++setpointCounts[member.p_set().signal().tag()];
+    occupied.emplace(member.p_set().signal().tag());
+    occupied.emplace(member.p_set().base_tag());
+    occupied.emplace(member.p_meas().tag());
+    occupied.emplace(member.communication_state().tag());
+    occupied.emplace(member.maintenance_status().tag());
+    occupied.emplace(member.increase_block_input().tag());
+    occupied.emplace(member.decrease_block_input().tag());
+  }
+
+  std::vector<std::string> tags(static_cast<size_t>(config.members_size()));
+  for (int i = 0; i < config.members_size(); ++i) {
+    const auto &member = config.members(i);
+    const auto &setpoint = member.p_set().signal().tag();
+    if (!member.controllable() || setpoint.empty() || setpointCounts.at(setpoint) != 1) continue;
+    const auto echo = "AGC单机命令回显/" + setpoint;
+    if (!occupied.contains(echo)) tags[static_cast<size_t>(i)] = echo;
+  }
+  return tags;
 }
 
 mskdsp::numeric::Decimal20 ComputeInstalledCapacityKw(const AGCProto::GroupConfig &config) {

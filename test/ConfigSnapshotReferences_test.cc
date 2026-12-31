@@ -189,6 +189,50 @@ TEST(ConfigSnapshotReferences, ChecksUnselectedPeerOnlyForRelatedRoutes) {
   ExpectConflict(original, merged, related, "ModbusTCP/网关/设点");
 }
 
+// 回显随可控成员派生，只允许作来源。给调度增加回显不能拆散原有写后回读。
+TEST(ConfigSnapshotReferences, RestoresMemberEchoSeparatelyFromControlAndFeedback) {
+  auto original = snap::Blank();
+  AddRtu(original, "甲");
+  AGCProto::GroupsConfig groups;
+  auto *group = groups.add_persisted_groups()->mutable_config();
+  group->set_group_name("总控");
+  auto *member = group->add_members();
+  member->set_member_name("一号机");
+  member->set_controllable(true);
+  member->mutable_p_set()->mutable_signal()->set_tag("给定");
+  member->mutable_p_meas()->set_tag("反馈");
+  Put(original, snap::Agc, groups);
+  IEC104Proto::LinksConfig links;
+  links.add_links()->mutable_config()->set_conn_name("调度");
+  Put(original, snap::IecLinks, links);
+  IEC104Proto::PointTablesConfig tables;
+  auto *table = tables.add_point_tables();
+  table->set_conn_name("调度");
+  auto *point = table->add_points();
+  point->set_tag("调度命令返回值");
+  point->set_ioa(16397);
+  point->set_type(IEC104Proto::POINT_TYPE_FLOAT);
+  point->set_business_type(IEC104Proto::POINT_BUSINESS_TYPE_TELEMETRY);
+  Put(original, snap::IecPoints, tables);
+  dc::DataCenterState state;
+  Route(state, Point(state, "AGC", "总控", "给定"), Point(state, "ModbusRTU", "甲", "设点"));
+  Route(state, Point(state, "ModbusRTU", "甲", "实测"), Point(state, "AGC", "总控", "反馈"));
+  Put(original, snap::State, state);
+  auto merged = original;
+  const auto echo = Point(state, "AGC", "总控", "AGC单机命令回显/给定");
+  const auto target = Point(state, "IEC104", "调度", "调度命令返回值");
+  Route(state, echo, target);
+  Put(merged, snap::State, state);
+  EXPECT_NO_THROW(Check(original, merged, RestoreScope::kRoutes));
+  auto disabled = merged;
+  member->set_controllable(false);
+  Put(disabled, snap::Agc, groups);
+  ExpectConflict(merged, disabled, RestoreScope::kAgc, "AGC/总控/AGC单机命令回显/给定");
+  Route(state, target, echo);
+  Put(merged, snap::State, state);
+  ExpectConflict(original, merged, RestoreScope::kRoutes, "AGC/总控/AGC单机命令回显/给定", "读写方向");
+}
+
 // 局部替换不能破坏已有写后回读，原本按普通路由传输或整组从备份恢复的配置不要求配对。
 TEST(ConfigSnapshotReferences, ProtectsExistingRtuFeedbackOnlyDuringPartialRestore) {
   auto original = snap::Blank();

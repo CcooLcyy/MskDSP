@@ -40,6 +40,8 @@ public:
   grpc::Status PublishDecimal(uint32_t connId, const std::string& tag, std::string value,
                               DataCenterProto::Quality quality, int64_t tsMs,
                               const DataCenterProto::AgcPowerDispatch* dispatch = nullptr);
+  // 成员回显独立批量上送，限制占用控制线程的时长。
+  grpc::Status PublishCommandEchoes(const DataCenterProto::BatchPublishRequest& request);
 
   grpc::Status GetLatest(uint32_t connId, const std::vector<std::string>& tags, DataCenterProto::GetLatestResponse* out);
   std::unique_ptr<grpc::ClientReaderInterface<DataCenterProto::PointUpdate>> Subscribe(

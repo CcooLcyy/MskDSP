@@ -151,6 +151,13 @@ void CheckGroups(const Image &merged, const PairedMembers &paired, const Control
     VisitGroups(Parse<AGCProto::GroupsConfig>(merged.parts(Agc).value()), [&](const auto &group) {
       const auto tag = [&](Name name) { refs.Found({"AGC", group.group_name(), name}); };
       for (const auto &point : AGC::DefaultPointDefinitions()) tag(point.tag);
+      // 回显只能用作来源，不能把它计入下面检查的设点写入路由。
+      const auto pending = refs.pending.size();
+      for (const auto &echo : AGC::MemberCommandEchoTags(group)) {
+        if (!echo.empty()) refs.Found({"AGC", group.group_name(), echo}, Source);
+      }
+      if (refs.pending.size() != pending)
+        LOG_DEBUG("已核对 AGC 单机命令回显来源，控制组={}，点数={}", group.group_name(), pending - refs.pending.size());
       value("AGC", group.group_name(), group.p_cmd());
       tag(group.outputs().p_total_meas().tag());
       tag(group.outputs().p_total_target().tag());

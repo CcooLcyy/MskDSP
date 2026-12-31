@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "AGCDefaultPoints.h"
 #include "AGCGroupManager.h"
 #include "AgcWriteRegistry.h"
 #include "DataCenter_mock.grpc.pb.h"
@@ -503,7 +504,136 @@ void DeliverPowerSample(FakeDataCenterState &state, const DataCenterProto::Point
   if (edit) edit(update);
   state.DeliverUpdate(update);
 }
+
+// 在同步命令返回或控制组停止后核对每一笔已成功的命令，包含重复值刷新和补偿。
+void ExpectMemberEchoes(const FakeDataCenterState &state, uint32_t connId, const std::string &tag) {
+  SCOPED_TRACE(tag);
+  const auto commands = state.GetPublishedUpdates(connId, tag);
+  const auto echoes = state.GetPublishedUpdates(connId, "AGC单机命令回显/" + tag);
+  ASSERT_FALSE(commands.empty());
+  ASSERT_EQ(echoes.size(), commands.size());
+  for (size_t i = 0; i < commands.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto &command = commands[i];
+    const auto &echo = echoes[i];
+    EXPECT_TRUE(command.has_agc_dispatch());
+    EXPECT_FALSE(echo.has_agc_dispatch());
+    EXPECT_FALSE(echo.has_agc_feedback());
+    EXPECT_EQ(echo.src_conn_id(), connId);
+    ASSERT_TRUE(echo.value().has_decimal_value());
+    EXPECT_EQ(echo.value().decimal_value(), command.value().decimal_value());
+    EXPECT_EQ(echo.quality(), command.quality());
+    EXPECT_GT(echo.ts_ms(), 0);
+    EXPECT_EQ(echo.ts_ms(), command.ts_ms());
+  }
+}
 }  // namespace
+
+// 验证：按设点原名生成回显，跳过不可控、空设点、重复设点及与旧配置冲突的位置。
+TEST(AgcGroupManagerTest, MemberEchoTagsRespectOriginalNamesAndSkipAmbiguousMembers) {
+  auto request = MakeFourMemberGroupReq("g-echo-tags");
+  auto &config = *request.mutable_config();
+  config.mutable_members(0)->mutable_p_set()->mutable_signal()->set_tag(" 逆变器/设定 ");
+  config.mutable_members(1)->set_controllable(false);
+  config.mutable_members(3)->clear_p_set();
+  EXPECT_THAT(AGC::MemberCommandEchoTags(config),
+              ::testing::ElementsAre("AGC单机命令回显/ 逆变器/设定 ", "", "AGC单机命令回显/INV3_P_SET", ""));
+  config.mutable_members(2)->mutable_p_set()->mutable_signal()->set_tag("INV2_P_SET");
+  EXPECT_THAT(AGC::MemberCommandEchoTags(config), ::testing::ElementsAre("AGC单机命令回显/ 逆变器/设定 ", "", "", ""));
+  config.mutable_members(1)->set_controllable(true);
+  config.mutable_p_cmd()->set_base_tag("AGC单机命令回显/ 逆变器/设定 ");
+  EXPECT_THAT(AGC::MemberCommandEchoTags(config), ::testing::ElementsAre("", "", "", ""));
+  config.mutable_p_cmd()->clear_base_tag();
+  config.mutable_outputs()->mutable_p_total_error()->set_tag("AGC单机命令回显/ 逆变器/设定 ");
+  EXPECT_THAT(AGC::MemberCommandEchoTags(config), ::testing::ElementsAre("", "", "", ""));
+}
+
+// 验证：原有量测标签优先，更新控制组后只使用新设点的回显标签。
+TEST(AgcGroupManagerTest, MemberEchoCannotOverwriteAnExistingMeasurementOrReuseOldConfiguration) {
+  constexpr auto kGroup = "g-echo-update";
+  FakeDataCenterState state;
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(MakeStub(&state));
+  auto request = MakeGroupReq(kGroup);
+  request.mutable_config()->mutable_members(1)->mutable_p_meas()->set_tag("AGC单机命令回显/INV1_P_SET");
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  const auto id = info.conn_id();
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, id, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+  EXPECT_EQ(state.GetPublishCount(id, "INV1_P_SET"), 1u);
+  EXPECT_EQ(state.GetPublishCount(id, "AGC单机命令回显/INV1_P_SET"), 0u);
+  ExpectMemberEchoes(state, id, "INV2_P_SET");
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  request.set_create_only(false);
+  request.mutable_config()->mutable_members(0)->mutable_p_set()->mutable_signal()->set_tag("新设点");
+  ASSERT_TRUE(manager.UpsertGroup(request, &info).ok());
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, id, "P_CMD", 90).status(), DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  EXPECT_EQ(state.GetPublishCount(id, "AGC单机命令回显/INV1_P_SET"), 0u);
+  ExpectMemberEchoes(state, id, "新设点");
+}
+
+// 验证：同名旧写点和新回显不能在一次更新中互换用途，避免沿用另一种点的路由。
+TEST(AgcGroupManagerTest, PreventsSwitchingAnExistingTagBetweenWriteAndEcho) {
+  constexpr auto kGroup = "g-echo-role";
+  for (const bool firstIsEcho : {false, true}) {
+    SCOPED_TRACE(firstIsEcho);
+    FakeDataCenterState state;
+    GroupManager manager("AGC");
+    manager.setDataCenterStub(MakeStub(&state));
+    auto normal = MakeGroupReq(kGroup);
+    auto custom = normal;
+    custom.mutable_config()->mutable_members(1)->mutable_p_set()->mutable_signal()->set_tag("AGC单机命令回显/INV1_P_SET");
+    const auto &initial = firstIsEcho ? normal : custom;
+    auto replacement = firstIsEcho ? custom : normal;
+    AGCProto::GroupInfo info;
+    ASSERT_TRUE(manager.UpsertGroup(initial, &info).ok());
+    ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+    replacement.set_create_only(false);
+    const auto status = manager.UpsertGroup(replacement, &info);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+    EXPECT_NE(status.error_message().find("AGC单机命令回显/INV1_P_SET"), std::string::npos);
+    ASSERT_TRUE(manager.GetGroup(kGroup, &info).ok());
+    EXPECT_EQ(info.config().members(1).p_set().signal().tag(), initial.config().members(1).p_set().signal().tag());
+  }
+}
+
+// 验证：所有控制写优先于单次回显批次，批次失败不改变命令结果、不重发设备写或旧回显。
+TEST(AgcGroupManagerTest, MemberEchoBatchFailureDoesNotRetryOrDelayIndividualSetpoints) {
+  constexpr auto kGroup = "g-echo-batch";
+  FakeDataCenterState state;
+  auto stub = MakeStub(&state);
+  EXPECT_CALL(*stub, BatchPublish(_, _, _))
+      .WillOnce(Invoke([&state](grpc::ClientContext *context, const DataCenterProto::BatchPublishRequest &batch,
+                                DataCenterProto::Empty *) {
+        EXPECT_LT(context->deadline(), std::chrono::system_clock::now() + std::chrono::seconds(1));
+        EXPECT_EQ(batch.points_size(), 2);
+        for (const auto &echo : batch.points()) {
+          EXPECT_EQ(state.GetPublishCount(echo.conn_id(), "INV1_P_SET"), 1u);
+          EXPECT_EQ(state.GetPublishCount(echo.conn_id(), "INV2_P_SET"), 1u);
+        }
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE, "模拟回显批次失败");
+      }))
+      .WillOnce(::testing::DoDefault());
+  GroupManager manager("AGC");
+  manager.setDataCenterStub(stub);
+  AGCProto::GroupInfo info;
+  ASSERT_TRUE(manager.UpsertGroup(MakeGroupReq(kGroup), &info).ok());
+  const auto id = info.conn_id();
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, id, "P_CMD", 75).status(), DataCenterProto::COMMAND_ACCEPTED);
+    EXPECT_EQ(state.GetPublishCount(id, "INV1_P_SET"), 1u);
+    EXPECT_EQ(state.GetPublishCount(id, "INV2_P_SET"), 1u);
+    EXPECT_EQ(state.GetPublishCount(id, "AGC单机命令回显/INV1_P_SET"), 0u);
+    EXPECT_EQ(state.GetPublishCount(id, "AGC单机命令回显/INV2_P_SET"), 0u);
+  }
+  ASSERT_EQ(ExecuteDoubleCommand(&manager, kGroup, id, "P_CMD", 90).status(), DataCenterProto::COMMAND_ACCEPTED);
+  ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  EXPECT_EQ(state.GetPublishCount(id, "AGC单机命令回显/INV1_P_SET"), 1u);
+  EXPECT_EQ(state.GetPublishCount(id, "AGC单机命令回显/INV2_P_SET"), 1u);
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "AGC单机命令回显/INV1_P_SET", 30));
+  EXPECT_TRUE(WaitForLatestDouble(state, id, "AGC单机命令回显/INV2_P_SET", 60));
+}
 
 // 验证：十进制配置和 PointValue 经 GroupManager 控制链后仍发布固定 20 位 decimal_value。
 TEST(AgcGroupManagerTest, DecimalPointValueRemainsExactThroughRealControlChain) {
@@ -533,6 +663,8 @@ TEST(AgcGroupManagerTest, DecimalPointValueRemainsExactThroughRealControlChain) 
   EXPECT_TRUE(WaitForLatestDecimal(state, info.conn_id(), "P_TARGET", "0.30000000000000000000"));
 
   ASSERT_TRUE(manager.StopGroup("g-decimal-chain").ok());
+  ExpectMemberEchoes(state, info.conn_id(), "INV1_P_SET");
+  ExpectMemberEchoes(state, info.conn_id(), "INV2_P_SET");
 }
 
 // 验证：同步十进制命令响应同时返回精确文本和兼容 double 字段，限值文本不丢失精度。
@@ -793,6 +925,8 @@ TEST(AgcGroupManagerTest, DirectionBlocksFollowAcceptedTargetOnPartialPublishFai
   EXPECT_TRUE(WaitForLatestDouble(state, info.conn_id(), "INV2_P_SET", 100));
   ExpectDirectionBlocksNow(state, info.conn_id(), true, false);
   ASSERT_TRUE(manager.StopGroup("g-block-partial").ok());
+  ExpectMemberEchoes(state, info.conn_id(), "INV1_P_SET");
+  ExpectMemberEchoes(state, info.conn_id(), "INV2_P_SET");
 }
 
 // 验证：首次成员设点发布失败不影响总目标到上限的闭锁值和质量。
@@ -1102,6 +1236,8 @@ TEST(AgcGroupManagerTest, TaggedPowerRepliesRollMeasurementsAndRecoverWithoutBli
   EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), 3u);
   EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 1u);
   ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+  ExpectMemberEchoes(state, connId, "INV1_P_SET");
+  ExpectMemberEchoes(state, connId, "INV2_P_SET");
 }
 
 // 验证：首笔实测按成员倍率和偏移换算后命中整数写点的实际编码值，即可参与补偿。
@@ -1565,6 +1701,8 @@ TEST(AgcGroupManagerTest, AbsoluteSetpointRefreshRespectsGroupIntervalAndFeedbac
     EXPECT_EQ(state.GetPublishCount(connId, "INV1_P_SET"), writes.size() + 1);
     EXPECT_EQ(state.GetPublishCount(connId, "INV2_P_SET"), 2u);
     ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+    ExpectMemberEchoes(state, connId, "INV1_P_SET");
+    ExpectMemberEchoes(state, connId, "INV2_P_SET");
   }
 }
 
@@ -1674,6 +1812,7 @@ TEST(AgcGroupManagerTest, DirectionBlocksUseAbsoluteTargetWhenPublishedDeltaIsZe
   EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC增闭锁", true, DataCenterProto::QUALITY_GOOD));
   EXPECT_TRUE(WaitForLatestBoolWithQuality(state, info.conn_id(), "AGC减闭锁", false, DataCenterProto::QUALITY_GOOD));
   ASSERT_TRUE(manager.StopGroup("g-block-delta").ok());
+  ExpectMemberEchoes(state, info.conn_id(), "INV1_P_SET");
 }
 
 // 验证：闭锁遥信发布失败后，相同设定值重试即使不重发成员设点也能补发闭锁。
@@ -2223,6 +2362,8 @@ TEST(AgcGroupManagerTest, UpsertGroupRegistersBaseTagToDataCenterConnTags) {
         EXPECT_TRUE(tags.contains("INV1_P_SET"));
         EXPECT_TRUE(tags.contains("INV2_P_MEAS"));
         EXPECT_TRUE(tags.contains("INV2_P_SET"));
+        EXPECT_TRUE(tags.contains("AGC单机命令回显/INV1_P_SET"));
+        EXPECT_TRUE(tags.contains("AGC单机命令回显/INV2_P_SET"));
         EXPECT_TRUE(tags.contains("P_TOTAL"));
         EXPECT_TRUE(tags.contains("理论可调有功下限"));
         EXPECT_TRUE(tags.contains("理论可调有功上限"));
@@ -2797,6 +2938,13 @@ TEST(AgcGroupManagerTest, RestorePersistedGroupsLoadsGroupConfigFromLocalStore) 
 
   GroupManager reader("AGC", configDbPath);
   reader.setDataCenterStub(stub);
+  EXPECT_CALL(*stub, UpsertConnTags(_, _, _))
+      .WillOnce(Invoke([](grpc::ClientContext *, const DataCenterProto::UpsertConnTagsRequest &request,
+                          DataCenterProto::Empty *) {
+        EXPECT_THAT(request.tags(), ::testing::Contains("AGC单机命令回显/INV1_P_SET"));
+        EXPECT_THAT(request.tags(), ::testing::Contains("AGC单机命令回显/INV2_P_SET"));
+        return grpc::Status::OK;
+      }));
   ASSERT_TRUE(reader.LoadPersistedConfig().ok());
 
   AGCProto::GroupInfo got;
@@ -2808,6 +2956,8 @@ TEST(AgcGroupManagerTest, RestorePersistedGroupsLoadsGroupConfigFromLocalStore) 
   EXPECT_TRUE(got.last_error().empty());
   EXPECT_NE(got.conn_id(), 0u);
   ASSERT_TRUE(reader.StopGroup("g-persist").ok());
+  EXPECT_EQ(state.GetPublishCount(got.conn_id(), "AGC单机命令回显/INV1_P_SET"), 0u);
+  EXPECT_EQ(state.GetPublishCount(got.conn_id(), "AGC单机命令回显/INV2_P_SET"), 0u);
 }
 
 // 验证：恢复旧配置后自动启动控制组内功能，回读显式返回刷新能力和 0，保留原落盘配置。
@@ -3387,6 +3537,8 @@ TEST(AgcGroupManagerTest, CommunicationTimeoutRefreshesDirectionBlocksWithoutNew
     ASSERT_TRUE(WaitForLatestDouble(state, connId, "当前可调有功上限", 140));
     EXPECT_TRUE(WaitForLatestBoolWithQuality(state, connId, "AGC增闭锁", false, DataCenterProto::QUALITY_GOOD));
     ASSERT_TRUE(manager.StopGroup(kGroup).ok());
+    ExpectMemberEchoes(state, connId, "INV1_P_SET");
+    ExpectMemberEchoes(state, connId, "INV2_P_SET");
   }
 }
 
@@ -3454,6 +3606,8 @@ TEST(AgcGroupManagerTest, CommunicationQualityFlagsAndAllOfflineSuppressSetpoint
   EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV1_P_SET"), first);
   EXPECT_EQ(state.GetPublishCount(info.conn_id(), "INV2_P_SET"), second);
   ASSERT_TRUE(manager.StopGroup("g-health-all-offline").ok());
+  ExpectMemberEchoes(state, info.conn_id(), "INV1_P_SET");
+  ExpectMemberEchoes(state, info.conn_id(), "INV2_P_SET");
 }
 
 // 验证：通信输入不得占用任意成员的量测/设点或组命令标签，有效期边界被校验。
